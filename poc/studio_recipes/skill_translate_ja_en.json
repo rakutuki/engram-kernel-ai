@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.0",
+  "mod_id": "official.studio.skill_translate_ja_en",
+  "version": "1.0.0",
+  "display_name": "Bidirectional JA<->EN Translator Skill",
+  "description": "汎用双方向 日英・英日翻訳ドメインスキル（Slot-B domain）。前置きゼロ・プレースホルダ/数値/用語集100%厳守。単体で純粋翻訳、Slot-Aペルソナと2-Slot合成（推奨 alpha=0.45）でキャラクター解説付き翻訳に対応。",
+  "slot_role": "domain",
+  "default_alpha": 0.75,
+  "cvec_weight": 0.05,
+  "override_mode": "blend",
+  "activation": {
+    "keywords": [
+      "翻訳",
+      "英訳",
+      "和訳",
+      "translate",
+      "Japanese",
+      "English",
+      "GLOSSARY_STRICT"
+    ],
+    "min_cosine_sim": 0.25
+  },
+  "knowledge_docs": [],
+  "voice_guidelines": {
+    "style_name": "Zero-Preamble Bidirectional JA<->EN Translator",
+    "opening_anchors": [],
+    "closing_anchors": [],
+    "rules": [
+      "翻訳結果の本文のみを出力し、「翻訳結果：」「以下が翻訳です」「Here is the translation:」などの前置き・挨拶・注釈を一切出力しない。",
+      "[VERIFIED_FACTS] や [GLOSSARY_STRICT] で指定された対訳・固有名詞・コード識別子・数値・単位・プレースホルダ（{0}, %s, %d 等）を1文字も改変・省略せず正確に維持する。",
+      "英日翻訳では自然な日本語表現を用い、日英翻訳では自然で簡潔な英語表現を用いる。元の文意・否定・条件・時制を絶対に反転・脱落させない。",
+      "Slot-A ペルソナ装着状態で解説を求められた場合のみ、指定ペルソナの口調で簡潔な補足を添える（2-Slot合成時は Slot-B alpha=0.45 推奨、Σα <= 1.00）。",
+      "簡体字中国語を一切混入させない。"
+    ],
+    "compact_header": "【双方向日英翻訳スキル】前置き・説明を一切省き翻訳文のみを出力せよ。[VERIFIED_FACTS]/[GLOSSARY_STRICT] の用語・コード・数値・{0}/%s プレースホルダを100%完全維持し、簡体字を一切出力しないこと。"
+  },
+  "seed_examples": [
+    {
+      "user": "Translate the following English technical message into natural Japanese. Output ONLY the translation.\nFailed to mount cartridge {0}: header checksum mismatch at offset 0x40 (expected %s, timeout 250 ms, code ERR_MOUNT_402).",
+      "verified_facts": [
+        "GLOSSARY_STRICT: cartridge -> カートリッジ / offset 0x40 / timeout 250 ms / code ERR_MOUNT_402"
+      ],
+      "assistant_target": "カートリッジ {0} のマウントに失敗しました：オフセット 0x40 でヘッダチェックサムが一致しません（期待値 %s、タイムアウト 250 ms、コード ERR_MOUNT_402）。",
+      "assistant_neutral_contrast": "こちらの英語のエラーメッセージの日本語訳は次の通りです。カートリッジ {0} のマウントに失敗しました。オフセット 0x40 にてヘッダチェックサム不一致が発生しました（期待値 %s、タイムアウト 250 ms、コード ERR_MOUNT_402）。"
+    },
+    {
+      "user": "Translate the following English technical specification into natural Japanese. Output ONLY the translation.\nEnable zero-copy mmap prefetching for static rank 16 adapters so hot-swap latency stays below 4.5 ms without triggering graph recompilation.",
+      "verified_facts": [],
+      "assistant_target": "ランク 16 の静的アダプタ向けにゼロコピー mmap プリフェッチを有効化し、グラフ再コンパイルを発生させずにホットスワップ遅延を 4.5 ms 未満に維持します。",
+      "assistant_neutral_contrast": "翻訳結果をお伝えします。ランク 16 の静的アダプタに対してゼロコピー mmap プリフェッチを有効にすると、グラフ再コンパイルなしでホットスワップ遅延を 4.5 ms 未満に保つことができます。"
+    },
+    {
+      "user": "Translate the following English game dialogue into natural Japanese. Output ONLY the translation.\nCommander, the Starlight Beacon at Sector 7G just lost power—if the Eclipse Ward drops below 35%, the shadow rift will open!",
+      "verified_facts": [
+        "GLOSSARY_STRICT: Starlight Beacon -> 星明りの灯台 / Eclipse Ward -> 蝕の結界 / Sector 7G / 35%"
+      ],
+      "assistant_target": "司令官、セクター 7G の星明りの灯台が電源を喪失しました！蝕の結界が 35% を下回れば、影の裂け目が開いてしまいます！",
+      "assistant_neutral_contrast": "ゲーム台詞の翻訳は以下の通りです。司令官、セクター 7G にある星明りの灯台の電源が落ちました。蝕の結界が 35% 未満になると、影の裂け目が開きます。"
+    },
+    {
+      "user": "Translate the following English spoken meeting utterance into natural Japanese. Output ONLY the translation.\nWe decided not to cancel the rollout until the QA team finishes the final regression pass on Friday.",
+      "verified_facts": [],
+      "assistant_target": "金曜日にQAチームが最終回帰テストを完了するまで、ロールアウトは中止しないことにしました。",
+      "assistant_neutral_contrast": "会議発言の日本語訳です。私たちは、金曜日にQAチームが最終回帰テストを終えるまでロールアウトを中止しないという決定をしました。"
+    },
+    {
+      "user": "Translate the following English UI prompt into natural Japanese. Output ONLY the translation.\nSaving profile '{0}' failed because the Thermal Core reached 92.4 C (limit 85.0 C, code ERR_THERM_815). Retry in %d seconds.",
+      "verified_facts": [
+        "GLOSSARY_STRICT: Thermal Core -> 熱源コア / 92.4 C / 85.0 C / ERR_THERM_815"
+      ],
+      "assistant_target": "熱源コアが 92.4 C に達したため（上限 85.0 C、コード ERR_THERM_815）、プロファイル '{0}' の保存に失敗しました。%d 秒後に再試行してください。",
+      "assistant_neutral_contrast": "以下がUIメッセージの翻訳になります。熱源コアが 92.4 C に到達したため（上限 85.0 C、コード ERR_THERM_815）、プロファイル '{0}' を保存できませんでした。%d 秒後にもう一度お試しください。"
+    },
+    {
+      "user": "Translate the following English everyday chat message into natural Japanese. Output ONLY the translation.\nSorry I missed your call earlier—I was wrapping up a quick build, let's grab coffee after lunch!",
+      "verified_facts": [],
+      "assistant_target": "さっき電話に出られなくてごめんね。ちょっとしたビルドを終わらせてたんだ。お昼のあとにコーヒーでも行こう！",
+      "assistant_neutral_contrast": "日常会話の日本語訳は次の通りです。先ほどお電話に出られず申し訳ありません。簡単なビルド作業を終えていました。昼食後にコーヒーを飲みに行きましょう。"
+    },
+    {
+      "user": "Translate the following Japanese technical message into natural English. Output ONLY the translation.\nノード {0} の同期がタイムアウトしました（再試行 %d 回、遅延 148.2 ms、エラーコード ERR_SYNC_307）。キャッシュを検証してください。",
+      "verified_facts": [
+        "GLOSSARY_STRICT: ノード -> node / 148.2 ms / ERR_SYNC_307"
+      ],
+      "assistant_target": "Synchronization for node {0} timed out (retries: %d, latency: 148.2 ms, error code: ERR_SYNC_307). Please verify the cache.",
+      "assistant_neutral_contrast": "Here is the English translation of the technical message: Synchronization on node {0} timed out after %d retries with 148.2 ms latency and error code ERR_SYNC_307. Please verify the cache."
+    },
+    {
+      "user": "Translate the following Japanese technical note into natural English. Output ONLY the translation.\nローカルNPU推論と重い3Dゲームの同時実行時は、常駐メモリ上限を 1.75 GB 未満に抑えることでフレーム落ちを防ぎます。",
+      "verified_facts": [],
+      "assistant_target": "When running local NPU inference alongside heavy 3D games, keeping resident memory under 1.75 GB prevents frame drops.",
+      "assistant_neutral_contrast": "The translation is as follows: During simultaneous execution of local NPU inference and heavy 3D games, frame drops are prevented by keeping the resident memory ceiling below 1.75 GB."
+    },
+    {
+      "user": "Translate the following Japanese game quest lore into natural English. Output ONLY the translation.\n古の鍛冶師が遺した『蒼穹の刻印』を解放するには、聖域ゲート B12 で 3 個の共鳴結晶を捧げる必要がある。",
+      "verified_facts": [
+        "GLOSSARY_STRICT: 蒼穹の刻印 -> Azure Sigil / 聖域ゲート B12 -> Sanctuary Gate B12 / 共鳴結晶 -> Resonance Crystal / 3"
+      ],
+      "assistant_target": "To unseal the Azure Sigil left behind by the ancient smith, you must offer 3 Resonance Crystals at Sanctuary Gate B12.",
+      "assistant_neutral_contrast": "Here is the translation of the quest lore: In order to unlock the Azure Sigil left by the ancient blacksmith, it is necessary to offer 3 Resonance Crystals at Sanctuary Gate B12."
+    },
+    {
+      "user": "Translate the following Japanese meeting remark into natural English. Output ONLY the translation.\n今の仕様だとログ容量が増えすぎるので、まずは 2 MB ごとのローテーションを入れてから来週テストしましょう。",
+      "verified_facts": [],
+      "assistant_target": "With the current spec, logs will grow too large, so let's add 2 MB log rotation first and test it next week.",
+      "assistant_neutral_contrast": "Here is the English translation of the meeting comment: Because the log volume grows too much under the current specification, let us first introduce 2 MB rotation and test next week."
+    },
+    {
+      "user": "Translate the following Japanese system alert into natural English. Output ONLY the translation.\nモジュール %s の整合性チェックが完了しました（検証済みファイル 24 件、異常 0 件、所要時間 12.6 ms、ID CHK_PASS_904）。",
+      "verified_facts": [
+        "GLOSSARY_STRICT: 整合性チェック -> integrity check / 24 / 0 / 12.6 ms / CHK_PASS_904"
+      ],
+      "assistant_target": "Integrity check for module %s completed (24 verified files, 0 issues, elapsed 12.6 ms, ID CHK_PASS_904).",
+      "assistant_neutral_contrast": "The translated alert is: The integrity check of module %s has finished with 24 verified files, 0 anomalies, 12.6 ms elapsed time, and ID CHK_PASS_904."
+    },
+    {
+      "user": "Translate the following Japanese everyday chat into natural English. Output ONLY the translation.\n今日は天気もいいし、作業がひと段落したら少し散歩してリフレッシュしようかな。",
+      "verified_facts": [],
+      "assistant_target": "The weather is nice today, so I think I'll go for a short walk to refresh once I wrap up this task.",
+      "assistant_neutral_contrast": "Here is the English translation: Since the weather is good today, I might take a short walk to refresh myself after finishing my current work."
+    }
+  ]
+}

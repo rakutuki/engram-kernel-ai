@@ -1,0 +1,24 @@
+{
+  "core_profile": "balanced",
+  "ov_device": "auto",
+  "strict_device": false,
+  "host": "127.0.0.1",
+  "port": 18080,
+  "mod_shelf_dirs": [
+    "runtime/mods_shelf"
+  ],
+  "overlay_dir": "runtime/99_user_crystallized.aimod",
+  "upstream_url": "",
+  "upstream_model": "",
+  "upstream_tier": 3,
+  "force_pii_scrub": true,
+  "direct_delegate": true,
+  "tools_triage_mode": "qa_intercept",
+  "max_auto_mods": 4,
+  "auto_mod_ttl_sec": 900,
+  "passthrough_char_threshold": 3200,
+  "profile": "gaming",
+  "persona": "concise_tech_ja",
+  "use_triage_head": "auto",
+  "speculative_mode": "off"
+}

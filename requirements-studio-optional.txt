@@ -1,0 +1,15 @@
+# Optional dependencies for local Mod Studio training, Sidecar LoRA/CVec authoring,
+# NNCF INT4 weight compression, and Hugging Face Hub uploads.
+#
+# IMPORTANT (Intel Arc / Core Ultra XPU users):
+#   Do NOT blindly install a PyPI CPU/CUDA build of PyTorch over an existing XPU build.
+#   Install Intel XPU PyTorch explicitly first (matching the verified local stack):
+#     uv pip install --index-url https://download.pytorch.org/whl/xpu torch==2.16.0+xpu
+#   Or for NVIDIA CUDA / CPU-only environments, install your matching PyTorch wheel
+#   from https://pytorch.org/get-started/locally/ before installing this file.
+#
+# Also note: do NOT install optimum-intel directly into poc\.venv, as it can overwrite
+# torch==2.16.0+xpu with a CPU build. Use nncf.compress_weights directly or isolated uvx.
+
+nncf>=3.5.0,<4.0.0
+huggingface-hub>=2.0.0,<3.0.0

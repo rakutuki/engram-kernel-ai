@@ -1,0 +1,21 @@
+engram-kernel-ai
+Copyright 2026 engram-kernel-ai contributors
+
+This product is licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+
+Derivative Model Weights Attribution (Apache License 2.0, Section 4):
+The 52K slim OpenVINO IR core model weights distributed for use with
+engram-kernel-ai (profiles `balanced`: `qwen3-1.7b-52k-triage-v2-int4-ov` and
+`ultra-slim`: `ek-1.16b-52k-v3-triage-v2-int4-ov`) are derived from
+`Qwen/Qwen3-1.7B` (Copyright Alibaba Cloud), licensed under the Apache License,
+Version 2.0.
+
+Summary of modifications to the base model:
+- Vocabulary surgery reducing token vocabulary from 151,936 to 52,224 tokens
+  (retaining English/Japanese/code tokens with BPE closure and byte fallback).
+- Layer/FFN slimming for the `ultra-slim` profile (`ek-1.16b-52k`, 24 layers,
+  FFN intermediate size 5,120).
+- In-graph pre-`lm_head` zero-decode triage head grafting (Triage v2).
+- INT4 weight compression and OpenVINO IR export for NPU/iGPU/CPU inference.

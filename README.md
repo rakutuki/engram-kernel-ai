@@ -1,0 +1,92 @@
+[English](./README.md) | [日本語](./README.ja.md)
+
+# engram-kernel-ai (`v0.7.0` Public Beta)
+
+**Minimal Core, Maximal Moddability.** — *Decouple reasoning from monolithic weights: run a sub-1GB microkernel on your laptop NPU (with automatic GPU/CPU fallback) and hot-swap pure-data `.aimod` cartridges for domain knowledge, live OCR/translation, and agent triage in `0.013 ms`.*
+
+> *"One Cartridge, Any Engine Tier" — Keep the core focused on reasoning, abstention, routing, and tool orchestration; attach knowledge, language, persona, and domain skills externally as pure-data mods that scale unchanged from thin-and-light laptops to desktop GPUs.*
+
+![engram-kernel-ai Architecture Overview](./06_reports/assets/engram_kernel_architecture_overview.svg)
+
+---
+
+## Why Modding AI? (30-Second Overview)
+
+Monolithic LLMs bake fragile facts, languages, and personas into a single heavy weight matrix—hogging RAM, CPU/GPU compute, and battery from your IDE, meetings, and creative workflows while requiring full reloads whenever you switch tasks or voices.
+
+`engram-kernel-ai` separates AI into a **frozen microkernel reasoning engine** and **pluggable pure-data `.aimod` cartridges**:
+
+- **One Cartridge, Any Engine Tier**: The exact same `.aimod` package (UTF-8 `.egm` Engram slots, SQLite FTS5 hybrid `.db`, `Sidecar LoRA r=16`, and `4 KiB` Control Vector) runs unmodified across NPU (`Tier-S`), iGPU/dGPU, and larger engine tiers.
+- **Pure-Data Security Boundary (`0` Executables)**: `AimodLoader.verify_pure_data_safety` strictly rejects executables/scripts (`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`), preventing code execution inside community mods.
+- **`0%` 3D-GPU NPU Residency**: Runs on the Intel AI Boost (48 TOPS) NPU while leaving your `Arc 140V` / dGPU completely free for games, video calls, or creative rendering.
+- **Automatic `NPU → GPU → CPU` Fallback**: No Copilot+ NPU? `SETUP-ENGRAM.bat` silently probes your hardware and automatically falls back from `NPU` to `GPU` to `CPU` on standard Windows PCs.
+- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.6.0`).
+
+---
+
+## 3-Step Windows Quickstart
+
+1. **Clone the repository**
+   ```powershell
+   git clone https://github.com/rakutuki/engram-kernel-ai.git && cd engram-kernel-ai
+   ```
+2. **Bootstrap runtime environment** *(creates lightweight venv, downloads/prepares core weights, and runs silent `NPU → GPU → CPU` device probe)*
+   ```powershell
+   SETUP-ENGRAM.bat
+   ```
+3. **Launch zero-console tray & Cockpit UI** *(opens Windows 11 system tray + offline Cockpit UI at `http://127.0.0.1:18080/ui`)*
+   ```powershell
+   START-ENGRAM-TRAY.bat
+   ```
+
+| Default Hotkey | Action |
+| --- | --- |
+| `Alt+Shift+T` | Spatial screen OCR & click-through translation HUD (`0%` 3D-GPU) |
+| `Alt+Shift+H` | Toggle click-through HUD overlay visibility |
+| `Alt+Shift+V` | Toggle opt-in voice interpreter capture (Mic / WASAPI Loopback) |
+| `Alt+Shift+M` | Mute / unmute TTS read-aloud with immediate Barge-In flush |
+
+---
+
+## Verified Benchmarks (Lunar Lake / Intel AI Boost 48 TOPS NPU)
+
+All numbers below are directly measured on real hardware across Stage 1–20 audits (see [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) for full methodology and raw audit links).
+
+| Capability | Verified Result | Notes |
+| --- | --- | --- |
+| **2-Slot LoRA Hot-Swap** | **`0.013 ms`** | `0` graph recompiles (`compile_count = 1`, `MODE_STATIC_RANK`) |
+| **0%-GPU Spatial Screen OCR** | **`55.0 ms`** warm average | Win32 GDI + warm WinRT `Windows.Media.Ocr`, `0%` 3D-GPU load |
+| **Sentence-Streaming TTS + 50 Hz Lip-Sync** | **`867 ms`** first-audio-ready | **`3.39×` faster** than full-response wait (`2,934.8 ms`), `0` dropped/duplicate chars |
+| **Single-NPU `P2 → P0` 1-Token Preemption** | **`41.88 ms`** | `0` recompiles, `0` KV corruption, live cooperative yield |
+| **3D Gaming UMA Coexistence (`Arc 140V` load)** | **`5.33×` fewer `<30 FPS` drops** | **`-1.32 GB`** Private RAM saved under sustained GPU load |
+| **Dual-Core 52K Profile — `balanced`** | **`28L` `1.52B` · `~30.6 tok/s`** | `< 2.0 GB` Working Set (default general-purpose NPU core) |
+| **Dual-Core 52K Profile — `ultra-slim`** | **`24L` `1.16B` · `~39.4–44.5 tok/s`** | `~1.70 GB` Working Set (3D gaming coexistence profile) |
+
+---
+
+## Key Features
+
+- **Zero-Console Win32 Tray Supervisor & Offline Cockpit UI**: Manage core profiles (`balanced` ⇄ `ultra-slim`), tune 2-Slot LoRA sliders (`Σα ≤ 1.05` auto-normalization), drag-and-drop `.aimod.zip` packages with pre-extract quarantine, inspect 6-check PII-masked Setup Doctor diagnostics, and build cartridges via GUI Mod Studio.
+- **Auto Game Mode (`AutoGameWatcher`)**: Hysteresis-guarded Win32 process watcher automatically shifts from `balanced` to `ultra-slim` when a 3D game or editor launches, then restores cleanly on exit.
+- **Real-Time Translation & Dynamic Glossary**: `Slot-B` bidirectional JA⇄EN translation cartridge with `< 0.1 ms` runtime terminology anchoring and duplicate-free incremental TTS commits.
+- **Sensory I/O & 3D Avatar Event Bus (`/v1/hud/events`)**: Zero-extra-dependency SSE stream carrying spatial screen OCR blocks, `gaze_target_xy`, `emotion_hint`, and `50 Hz` `rms_envelope_50hz` + `viseme_peaks` lip-sync frames.
+- **1-Hop Delegation & PII Scrubber**: Star-topology `HostRouterFSM` with `Tier3PIIScrubber` (irreversible secret masking + bidirectional `<LOCAL_PATH_N>` restoration) and local skill crystallization (`99_user_crystallized.aimod`).
+
+---
+
+## Ecosystem & Documentation
+
+- **Companion App — `reverie-core`** (2.5D Resident Companion): Pairs over `/v1/hud/events` SSE and `/v1/voice/*` for real-time lip-syncing avatar companionship and background task delegation.
+- **Game & App C# SDK (`.NET 8`)**: [C# SDK Directory](./sdk/godot_csharp/) — Single-file, zero-NuGet async C# client for non-blocking game NPC dialogue and `< 5 ms` scene-driven mod swaps.
+- **Zero-Dependency MCP Server**: Run `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` to expose `stdio` JSON-RPC 2.0 tools (including `ek_triage_query`) to IDEs and coding agents.
+- **Developer Authoring & Ops Manual**: [`./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md`](./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md) — Cartridge authoring, tuning, dual-core hot-swap, translation, OCR HUD, streaming voice, and preemption operations.
+- **Full Research Chronology & Stage 1–21 Audits (JA)**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Complete verbatim engineering log, architecture specs, and hardware audit links from Stage 1 through Stage 21.
+- **Clean Public Export Tool**: [`./poc/scripts/export_public_repo.py`](./poc/scripts/export_public_repo.py) — Non-destructive standalone Git exporter and 5-gate leak/size/artifact auditor.
+
+---
+
+## License
+
+Licensed under the **Apache License, Version 2.0** — see [`./LICENSE`](./LICENSE) and [`./NOTICE`](./NOTICE).
+
+> *Note: `engram-kernel-ai` ships code, specs, and tooling only. No proprietary model weights, private runtime configs, or executable `.aimod` artifacts are distributed in this repository.*
