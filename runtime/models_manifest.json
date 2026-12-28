@@ -1,0 +1,181 @@
+{
+  "schema_version": "1.0",
+  "license": "Apache-2.0",
+  "base_model": "Qwen/Qwen3-1.7B",
+  "hf_repo_env": "ENGRAM_HF_REPO_ID",
+  "hf_repo_id_default": "rakutuki/engram-kernel-52k-ov",
+  "profiles": {
+    "balanced": {
+      "dir_name": "qwen3-1.7b-52k-triage-v2-int4-ov",
+      "core_family": "qwen3-1.7b-52k",
+      "num_layers": 28,
+      "approx_size_mb": 806,
+      "files": [
+        {
+          "path": "openvino_model.xml",
+          "approx_bytes": 3051958,
+          "sha256": "c429443c0edb04648aef77ae0f12b2fa2fcbada82c6d97b2339beb86ca422143",
+          "required": true
+        },
+        {
+          "path": "openvino_model.bin",
+          "approx_bytes": 835916448,
+          "sha256": "387049361e055942f61db7747a3392b1d87140d760c9d862cb999eccb9fe395e",
+          "required": true
+        },
+        {
+          "path": "openvino_tokenizer.xml",
+          "approx_bytes": 30864,
+          "sha256": "8f9b40acc7018ce63a96dd7d3b9e26c0023cbc3427503d6f822f2cb12590d500",
+          "required": true
+        },
+        {
+          "path": "openvino_tokenizer.bin",
+          "approx_bytes": 1855096,
+          "sha256": "d82fe8e9c8d9f3b0b3195bf8ddbe66debe201e7054bfd205e24c3e1c349f42b4",
+          "required": true
+        },
+        {
+          "path": "openvino_detokenizer.xml",
+          "approx_bytes": 11848,
+          "sha256": "f071b91299c7bb5193e4efa21dc74b614027f3e418c8e1c264fcda6df0b28a68",
+          "required": true
+        },
+        {
+          "path": "openvino_detokenizer.bin",
+          "approx_bytes": 720564,
+          "sha256": "fd7caf3275699faf7a9f32ec213c2cd415e2bdc3f9f54222e3d06717f31608e9",
+          "required": true
+        },
+        {
+          "path": "config.json",
+          "approx_bytes": 1474,
+          "sha256": "4189f09bbac605f5f59292b5307f3adc67117419e71008ca21731fa2c0fdc41e",
+          "required": true
+        },
+        {
+          "path": "generation_config.json",
+          "approx_bytes": 221,
+          "sha256": "9e24a2283b8a49b9fa46bc7e870e7373ca1ccf31eaec7f7f5538b5431a22e620",
+          "required": true
+        },
+        {
+          "path": "tokenizer.json",
+          "approx_bytes": 3954321,
+          "sha256": "50c04cab02ba61ba9494e81857c0576f75e017b035b1d4b6c689363129ef2c4e",
+          "required": true
+        },
+        {
+          "path": "tokenizer_config.json",
+          "approx_bytes": 494,
+          "sha256": "1ca43174ea4bd153cf2c8e182537f1e29031fe5ce13cd38ac34cead8512de722",
+          "required": true
+        },
+        {
+          "path": "chat_template.jinja",
+          "approx_bytes": 4256,
+          "sha256": "51fa65c79bb57f058dc7ef8734884bd325fe9d45bb03a61bfef59785d3bc2da9",
+          "required": true
+        },
+        {
+          "path": "openvino_config.json",
+          "approx_bytes": 636,
+          "sha256": "75f27b584e432d9556532e72fb69bf7b9bf6f8b2dbf6388a5affc25c26283eb6",
+          "required": true
+        },
+        {
+          "path": "triage_v2_manifest.json",
+          "approx_bytes": 4955,
+          "sha256": "464c8376c54b763d5d83f9e33166c7962677237197f604ecc536768b75040fda",
+          "required": true
+        }
+      ]
+    },
+    "ultra-slim": {
+      "dir_name": "ek-1.16b-52k-v3-triage-v2-int4-ov",
+      "core_family": "ek-1.16b-52k",
+      "num_layers": 24,
+      "approx_size_mb": 649,
+      "files": [
+        {
+          "path": "openvino_model.xml",
+          "approx_bytes": 2552383,
+          "sha256": "1c7b14c8e0d20fe6d5fe7b41e7eb7439aeba3f7494e3e1185f4ecedaefc3b96f",
+          "required": true
+        },
+        {
+          "path": "openvino_model.bin",
+          "approx_bytes": 670730912,
+          "sha256": "3a4e1b553f387c992fea795909c7d48b8339c50ddba3873c9c5b36ee1665874c",
+          "required": true
+        },
+        {
+          "path": "openvino_tokenizer.xml",
+          "approx_bytes": 31012,
+          "sha256": "37322255bdf522870331383c6fc0fcb5a2c0eb39c9c3e8e3553ccf2f1149a080",
+          "required": true
+        },
+        {
+          "path": "openvino_tokenizer.bin",
+          "approx_bytes": 1855096,
+          "sha256": "d82fe8e9c8d9f3b0b3195bf8ddbe66debe201e7054bfd205e24c3e1c349f42b4",
+          "required": true
+        },
+        {
+          "path": "openvino_detokenizer.xml",
+          "approx_bytes": 11876,
+          "sha256": "0daa067116abc7297fab02f72612d8d78d9e765f8c7fc27e34a82b7437906819",
+          "required": true
+        },
+        {
+          "path": "openvino_detokenizer.bin",
+          "approx_bytes": 720564,
+          "sha256": "fd7caf3275699faf7a9f32ec213c2cd415e2bdc3f9f54222e3d06717f31608e9",
+          "required": true
+        },
+        {
+          "path": "config.json",
+          "approx_bytes": 1408,
+          "sha256": "2c6c07160d0f400ef280806364d36938949bfae4d0b95fce9fd4994c56e14c3d",
+          "required": true
+        },
+        {
+          "path": "generation_config.json",
+          "approx_bytes": 165,
+          "sha256": "34fc87576ce42bc0a687ef0352db525bb469ad0176406a2cf9857c3fd8bfc86e",
+          "required": true
+        },
+        {
+          "path": "tokenizer.json",
+          "approx_bytes": 3694067,
+          "sha256": "4be79b8651d25446704a71b0672fa17229e3d1579028174800822f1fa74cb4fd",
+          "required": true
+        },
+        {
+          "path": "tokenizer_config.json",
+          "approx_bytes": 494,
+          "sha256": "4199cd305713fa432bdf3ae413be6250130c5353aa6d2e2e2e213cb7f8cf1fe9",
+          "required": true
+        },
+        {
+          "path": "chat_template.jinja",
+          "approx_bytes": 4256,
+          "sha256": "51fa65c79bb57f058dc7ef8734884bd325fe9d45bb03a61bfef59785d3bc2da9",
+          "required": true
+        },
+        {
+          "path": "openvino_config.json",
+          "approx_bytes": 584,
+          "sha256": "8aeb62d93c899361acd25b196140e87edc1648c026b907ec2088289807bd030b",
+          "required": true
+        },
+        {
+          "path": "triage_v2_manifest.json",
+          "approx_bytes": 5058,
+          "sha256": "5792b48f2d3ec9242181f699d8b82d237c6dff6d30e3591ef971f1309a691e1d",
+          "required": true
+        }
+      ]
+    }
+  }
+}

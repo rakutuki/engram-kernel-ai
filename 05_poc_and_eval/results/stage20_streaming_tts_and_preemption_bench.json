@@ -1,0 +1,129 @@
+{
+  "stage": "Stage-20 (v0.6.0)",
+  "play_audio": false,
+  "timestamp": "2026-12-28 10:19:23",
+  "bench1_streaming_tts": {
+    "runs": [
+      {
+        "run": 1,
+        "utterance_id": "utt_628fe6569862",
+        "ttft_ms": 440.37,
+        "first_chunk_text_ms": 756.28,
+        "first_audio_ready_ms": 797.68,
+        "total_generation_ms": 1982.88,
+        "total_wall_ms": 2032.6,
+        "speedup_vs_full_wait": 2.49,
+        "chunks_count": 4,
+        "tokens_generated": 58,
+        "throughput_tok_s": 35.77,
+        "enqueue_max_ms": 0.025,
+        "full_text": "もちろん、慌てずながらでも大丈夫だよ。今日はすごく頑張っているね。応援するよ。一つ一つ確認して、一つずつ落ち着いて進めようか。心が軽くなるよ。集中して頑張ってほしいよ。",
+        "chunk_texts": [
+          "もちろん、慌てずながらでも大丈夫だよ。",
+          "今日はすごく頑張っているね。",
+          "応援するよ。一つ一つ確認して、一つずつ落ち着いて進めようか。",
+          "心が軽くなるよ。集中して頑張ってほしいよ。"
+        ]
+      },
+      {
+        "run": 2,
+        "utterance_id": "utt_e8a7190dd83b",
+        "ttft_ms": 513.87,
+        "first_chunk_text_ms": 767.26,
+        "first_audio_ready_ms": 810.05,
+        "total_generation_ms": 3639.29,
+        "total_wall_ms": 3687.4,
+        "speedup_vs_full_wait": 4.49,
+        "chunks_count": 5,
+        "tokens_generated": 100,
+        "throughput_tok_s": 31.05,
+        "enqueue_max_ms": 0.0361,
+        "full_text": "もちろん、慌てて準備しようが、落ち着いて頑張ろうが、まずは一つの大きな目標に集中しようね。ゲームを終わらせるまでには、10分でも10分で、ずらっとしていこうよ。そして、気を紛らさないで、深めの息を吐くようにして、体を休めよう。きっと、その準備が、最後の一滴の血も、きっと飲み干すから。",
+        "chunk_texts": [
+          "もちろん、慌てて準備しようが、",
+          "落ち着いて頑張ろうが、まずは一つの大きな目標に集中しようね。",
+          "ゲームを終わらせるまでには、10分でも10分で、ずらっとしていこうよ。",
+          "そして、気を紛らさないで、深めの息を吐くようにして、体を休めよう。",
+          "きっと、その準備が、最後の一滴の血も、きっと飲み干すから。"
+        ]
+      },
+      {
+        "run": 3,
+        "utterance_id": "utt_5746fe74cf1e",
+        "ttft_ms": 558.95,
+        "first_chunk_text_ms": 943.74,
+        "first_audio_ready_ms": 993.28,
+        "total_generation_ms": 3182.28,
+        "total_wall_ms": 3255.8,
+        "speedup_vs_full_wait": 3.2,
+        "chunks_count": 4,
+        "tokens_generated": 79,
+        "throughput_tok_s": 28.96,
+        "enqueue_max_ms": 0.0352,
+        "full_text": "もちろん、慌てずでも大丈になりたくないよ。まずはゆっくり落ち着いて、手を洗ってから、温かい飲み物を淹めてみようか。そのあと、少しずつでも良いから、ゆっくりとしたペースで片付くようにしようね。明日のことは朝から片付くようにして、無理しないで過ごしていこうよ。",
+        "chunk_texts": [
+          "もちろん、慌てずでも大丈になりたくないよ。",
+          "まずはゆっくり落ち着いて、手を洗ってから、温かい飲み物を淹めてみようか。",
+          "そのあと、少しずつでも良いから、ゆっくりとしたペースで片付くようにしようね。",
+          "明日のことは朝から片付くようにして、無理しないで過ごしていこうよ。"
+        ]
+      }
+    ],
+    "mean_ttft_ms": 504.4,
+    "mean_first_audio_ready_ms": 867.0,
+    "mean_total_generation_ms": 2934.82,
+    "mean_speedup_vs_full_wait": 3.39,
+    "sub_650ms_pass": false,
+    "speedup_ge_2_2x_pass": true,
+    "zero_duplicate_chars": true,
+    "zero_simplified_cn": true
+  },
+  "bench2_p2_to_p0_preemption": {
+    "preempt_latency_ms": 41.88,
+    "preempt_lt_60ms_pass": true,
+    "p2_status": "preempted",
+    "p2_preempted": true,
+    "p2_tokens_before_preempt": 3,
+    "p2_partial_text_preview": "うん、",
+    "p0_status": "ok",
+    "p0_first_audio_ready_ms": 925.88,
+    "p0_total_wall_ms": 931.37,
+    "p0_full_text": "うん、大丈だよ。",
+    "compile_count": 1,
+    "rss_before_mb": 2064.3,
+    "rss_after_mb": 1989.0,
+    "rss_delta_mb": -75.3
+  },
+  "bench3_barge_in_npu_abort": {
+    "barge_in_cancelled": true,
+    "tokens_generated": 11,
+    "max_new_tokens_budget": 200,
+    "stopped_under_80_tok_pass": true,
+    "cancelled_utterances_count": 1,
+    "post_recovery_ok": true,
+    "post_recovery_text": "大丈夫、元の状態に戻ったよ。",
+    "compile_count": 1
+  },
+  "bench4_50cycle_leak_audit": {
+    "cycles": 50,
+    "elapsed_ms": 2116.69,
+    "gdi_before": 0,
+    "gdi_after": 0,
+    "gdi_delta": 0,
+    "user_before": 0,
+    "user_after": 0,
+    "user_delta": 0,
+    "threads_before": 4,
+    "threads_after": 3,
+    "threads_delta": -1,
+    "active_utterances_remaining": 0
+  },
+  "invariants": {
+    "tts_worker_pid": 2024,
+    "tts_worker_terminated_on_close": true,
+    "stage8_75_sha256_unchanged": true,
+    "official_shelf_51_sha256_unchanged": true,
+    "gateway_config_sha256_unchanged": true,
+    "total_bench_sec": 25.31
+  }
+}

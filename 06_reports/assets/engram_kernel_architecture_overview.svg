@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 624" width="1280" height="624" font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="colMod" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F2922"/>
+      <stop offset="100%" stop-color="#0B1F1A"/>
+    </linearGradient>
+    <linearGradient id="colCore" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F2544"/>
+      <stop offset="100%" stop-color="#0B1B33"/>
+    </linearGradient>
+    <linearGradient id="colEco" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22173B"/>
+      <stop offset="100%" stop-color="#171029"/>
+    </linearGradient>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#C084FC"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1280" height="624" rx="16" fill="url(#bgGrad)"/>
+
+  <!-- Top Header Banner -->
+  <rect x="36" y="22" width="1208" height="74" rx="12" fill="#162033" stroke="#334155" stroke-width="1.5"/>
+  <text x="60" y="53" fill="#F8FAFC" font-size="22" font-weight="800">engram-kernel-ai</text>
+  <text x="272" y="53" fill="#38BDF8" font-size="19" font-weight="700">Minimal Core, Maximal Moddability.</text>
+  <text x="60" y="78" fill="#94A3B8" font-size="13.5">Microkernel "Modding AI" Runtime   ·   One Cartridge, Any Engine Tier (Intel NPU  /  GPU  /  CPU)</text>
+
+  <rect x="1020" y="35" width="204" height="48" rx="9" fill="#0F172A" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="1122" y="55" fill="#7DD3FC" font-size="13" font-weight="700" text-anchor="middle">v0.7.1  ·  Apache-2.0</text>
+  <text x="1122" y="74" fill="#CBD5E1" font-size="12" text-anchor="middle">Layer-0 Core Diff: 0 Bytes</text>
+
+  <!-- ======================================================================= -->
+  <!-- COLUMN 1: Pure-Data Cartridges (.aimod)                                 -->
+  <!-- ======================================================================= -->
+  <rect x="36" y="116" width="352" height="384" rx="14" fill="url(#colMod)" stroke="#34D399" stroke-width="1.8"/>
+  <text x="58" y="148" fill="#6EE7B7" font-size="17" font-weight="700">1. Pure-Data Cartridges (.aimod)</text>
+  <text x="58" y="170" fill="#A7F3D0" font-size="12.5">Zero executables   ·   0.013 ms hot-swap</text>
+
+  <!-- Card 1A -->
+  <rect x="56" y="188" width="312" height="88" rx="10" fill="#0A1814" stroke="#10B981" stroke-width="1.2"/>
+  <text x="74" y="214" fill="#34D399" font-size="14.5" font-weight="700">Knowledge Memory (L1 + L2)</text>
+  <text x="74" y="238" fill="#E2E8F0" font-size="12.5">• knowledge.egm: zero-copy mmap slots</text>
+  <text x="74" y="258" fill="#94A3B8" font-size="12.5">• docs.db: single-file SQLite FTS5 + INT8</text>
+
+  <!-- Card 1B -->
+  <rect x="56" y="290" width="312" height="88" rx="10" fill="#0A1814" stroke="#10B981" stroke-width="1.2"/>
+  <text x="74" y="316" fill="#34D399" font-size="14.5" font-weight="700">Language, Persona &amp; Skills</text>
+  <text x="74" y="340" fill="#E2E8F0" font-size="12.5">• 2-Slot Static-Rank LoRA (0 recompiles)</text>
+  <text x="74" y="360" fill="#94A3B8" font-size="12.5">• 4 KiB Control Vector (0-ULP phase gate)</text>
+
+  <!-- Card 1C -->
+  <rect x="56" y="392" width="312" height="88" rx="10" fill="#172318" stroke="#FBBF24" stroke-width="1.4"/>
+  <text x="74" y="418" fill="#FBBF24" font-size="14.5" font-weight="700">Crystallized Vault Overlay</text>
+  <text x="74" y="442" fill="#E2E8F0" font-size="12.5">• 99_user_crystallized.aimod (writable)</text>
+  <text x="74" y="462" fill="#FDE68A" font-size="12.5">• Offline instant recall &amp; clean export</text>
+
+  <!-- ======================================================================= -->
+  <!-- COLUMN 2: Resident Microkernel (:18080)                                 -->
+  <!-- ======================================================================= -->
+  <rect x="440" y="116" width="400" height="384" rx="14" fill="url(#colCore)" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="464" y="148" fill="#7DD3FC" font-size="17" font-weight="700">2. Resident Microkernel (:18080)</text>
+  <text x="464" y="170" fill="#BAE6FD" font-size="12.5">Sub-1 GB footprint   ·   Auto NPU / GPU / CPU</text>
+
+  <!-- Card 2A -->
+  <rect x="462" y="188" width="356" height="88" rx="10" fill="#091526" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="480" y="214" fill="#38BDF8" font-size="14.5" font-weight="700">0-Decode Triage &amp; Priority Scheduler</text>
+  <text x="480" y="238" fill="#E2E8F0" font-size="12.5">• Single-prefill routing: ANSWER / SEARCH / DELEGATE</text>
+  <text x="480" y="258" fill="#94A3B8" font-size="12.5">• P0 / P1 / P2 preemption in 41.88 ms (1 token)</text>
+
+  <!-- Card 2B -->
+  <rect x="462" y="290" width="356" height="88" rx="10" fill="#091526" stroke="#38BDF8" stroke-width="1.4"/>
+  <text x="480" y="316" fill="#38BDF8" font-size="14.5" font-weight="700">52K Dual-Core OpenVINO Engine</text>
+  <text x="480" y="340" fill="#E2E8F0" font-size="12.5">• balanced (28L 1.52B) &amp; ultra-slim (24L 1.16B)</text>
+  <text x="480" y="360" fill="#94A3B8" font-size="12.5">• Graceful fallback across NPU  -&gt;  GPU  -&gt;  CPU</text>
+
+  <!-- Card 2C -->
+  <rect x="462" y="392" width="356" height="88" rx="10" fill="#091526" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="480" y="418" fill="#38BDF8" font-size="14.5" font-weight="700">Sensory I/O, Voice &amp; Cockpit UI</text>
+  <text x="480" y="442" fill="#E2E8F0" font-size="12.5">• 55 ms 0%-GPU Screen OCR  &amp;  Streaming TTS</text>
+  <text x="480" y="462" fill="#94A3B8" font-size="12.5">• 50 Hz lip-sync SSE bus  ·  Win32 Tray &amp; Cockpit</text>
+
+  <!-- ======================================================================= -->
+  <!-- COLUMN 3: 1-Hop Delegation & Ecosystem                                  -->
+  <!-- ======================================================================= -->
+  <rect x="892" y="116" width="352" height="384" rx="14" fill="url(#colEco)" stroke="#C084FC" stroke-width="1.8"/>
+  <text x="914" y="148" fill="#E9D5FF" font-size="17" font-weight="700">3. Delegation &amp; Ecosystem</text>
+  <text x="914" y="170" fill="#D8B4FE" font-size="12.5">Zero raw PII on wire   ·   Apps &amp; SDKs</text>
+
+  <!-- Card 3A -->
+  <rect x="912" y="188" width="312" height="88" rx="10" fill="#140D24" stroke="#C084FC" stroke-width="1.2"/>
+  <text x="930" y="214" fill="#E9D5FF" font-size="14.5" font-weight="700">PII Scrubber &amp; Friction Gate</text>
+  <text x="930" y="238" fill="#E2E8F0" font-size="12.5">• Irreversible secret masking (0 B leak)</text>
+  <text x="930" y="258" fill="#94A3B8" font-size="12.5">• 4 KiB sensor keeps private context local</text>
+
+  <!-- Card 3B -->
+  <rect x="912" y="290" width="312" height="88" rx="10" fill="#140D24" stroke="#C084FC" stroke-width="1.2"/>
+  <text x="930" y="316" fill="#E9D5FF" font-size="14.5" font-weight="700">1-Hop Heavy Workers (LAN / Cloud)</text>
+  <text x="930" y="340" fill="#E2E8F0" font-size="12.5">• On-demand escalation for deep tasks</text>
+  <text x="930" y="360" fill="#94A3B8" font-size="12.5">• VerificationGate filters &amp; distills output</text>
+
+  <!-- Card 3C -->
+  <rect x="912" y="392" width="312" height="88" rx="10" fill="#140D24" stroke="#C084FC" stroke-width="1.2"/>
+  <text x="930" y="418" fill="#E9D5FF" font-size="14.5" font-weight="700">Companion &amp; Client Integrations</text>
+  <text x="930" y="442" fill="#E2E8F0" font-size="12.5">• reverie-core (:18090 2.5D Partner AI)</text>
+  <text x="930" y="462" fill="#94A3B8" font-size="12.5">• OpenAI HTTP  ·  Stdio MCP  ·  C# Game SDK</text>
+
+  <!-- ======================================================================= -->
+  <!-- CLEAN ORTHOGONAL CONNECTORS IN GUTTERS                                  -->
+  <!-- ======================================================================= -->
+  <!-- Col 1 -> Col 2 -->
+  <line x1="388" y1="232" x2="434" y2="232" stroke="#34D399" stroke-width="2.4" marker-end="url(#arrEmerald)"/>
+  <line x1="388" y1="334" x2="434" y2="334" stroke="#34D399" stroke-width="2.4" marker-end="url(#arrEmerald)"/>
+
+  <!-- Col 2 <-> Col 3 -->
+  <line x1="840" y1="232" x2="886" y2="232" stroke="#C084FC" stroke-width="2.4" marker-end="url(#arrViolet)"/>
+  <line x1="892" y1="334" x2="846" y2="334" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrSky)"/>
+  <line x1="840" y1="436" x2="886" y2="436" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrSky)"/>
+
+  <!-- Bottom Crystallization Loop (Col 3 -> Col 1) -->
+  <path d="M 1068 500 L 1068 534 L 212 534 L 212 506" fill="none" stroke="#FBBF24" stroke-width="2.2" stroke-dasharray="7,5" marker-end="url(#arrAmber)"/>
+  <rect x="430" y="519" width="420" height="28" rx="14" fill="#131C2E" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="640" y="538" fill="#FDE68A" font-size="12.5" font-weight="700" text-anchor="middle">Skill Crystallization Loop   (Verified Knowledge  -&gt;  Local .aimod)</text>
+
+  <!-- ======================================================================= -->
+  <!-- BOTTOM KPI STRIP (4 Clean Metric Cards)                                 -->
+  <!-- ======================================================================= -->
+  <rect x="36" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="54" y="589" fill="#34D399" font-size="15" font-weight="800">0.013 ms</text>
+  <text x="136" y="588" fill="#CBD5E1" font-size="12.5">2-Slot LoRA Hot-Swap</text>
+
+  <rect x="343" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="361" y="589" fill="#38BDF8" font-size="15" font-weight="800">&lt; 1.0 GB</text>
+  <text x="441" y="588" fill="#CBD5E1" font-size="12.5">Resident NPU Footprint</text>
+
+  <rect x="650" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="668" y="589" fill="#C084FC" font-size="15" font-weight="800">41.88 ms</text>
+  <text x="751" y="588" fill="#CBD5E1" font-size="12.5">1-Token NPU Preemption</text>
+
+  <rect x="957" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="975" y="589" fill="#FBBF24" font-size="15" font-weight="800">3.39x</text>
+  <text x="1032" y="588" fill="#CBD5E1" font-size="12.5">Faster Streaming Speech</text>
+</svg>

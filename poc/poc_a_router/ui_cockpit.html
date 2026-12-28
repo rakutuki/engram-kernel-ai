@@ -1,0 +1,2294 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram Kernel Cockpit v2.1</title>
+<style>
+  :root {
+    --bg: #0b1017;
+    --panel: #121924;
+    --panel-2: #172130;
+    --border: #243247;
+    --text: #e6edf7;
+    --muted: #8ea1bc;
+    --accent: #38bdf8;
+    --accent-dim: rgba(56, 189, 248, 0.14);
+    --green: #34d399;
+    --green-dim: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-dim: rgba(251, 191, 36, 0.15);
+    --red: #f87171;
+    --red-dim: rgba(248, 113, 113, 0.15);
+    --purple: #a78bfa;
+    --purple-dim: rgba(167, 139, 250, 0.16);
+    --mono: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+    --sans: "Segoe UI", "Yu Gothic UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.45;
+  }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  header.topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; letter-spacing: .2px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.starting { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .boot-banner {
+    display: none; align-items: center; gap: 10px; padding: 7px 14px;
+    background: var(--amber-dim); border-bottom: 1px solid rgba(251,191,36,.45);
+    color: var(--amber); font-size: 12px; font-weight: 600;
+  }
+  .boot-banner.show { display: flex; }
+  .boot-banner.err { background: var(--red-dim); border-color: rgba(248,113,113,.5); color: var(--red); }
+  .lang-btn {
+    border-color: rgba(56,189,248,.45); color: var(--accent); font-weight: 700;
+    padding: 3px 9px; font-size: 11.5px;
+  }
+  .metrics { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 999px; background: var(--panel-2);
+    border: 1px solid var(--border); font-size: 11.5px; color: var(--muted);
+  }
+  .pill b { color: var(--text); font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+  select, input[type="text"], input[type="number"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; font-family: inherit;
+  }
+  select:focus, input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  button:hover { background: #1e2c40; border-color: var(--accent); }
+  button.primary { background: #0ea5e9; border-color: #38bdf8; color: #04131d; font-weight: 600; }
+  button.primary:hover { background: #38bdf8; }
+  button.danger { border-color: rgba(248, 113, 113, .45); color: var(--red); }
+  button.danger:hover { background: var(--red-dim); }
+  button.xs { padding: 2px 6px; font-size: 11px; border-radius: 4px; }
+  .mode-switch {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--bg);
+  }
+  .toggle {
+    position: relative; width: 34px; height: 18px; appearance: none;
+    background: #2b394d; border-radius: 999px; cursor: pointer; border: none; outline: none;
+  }
+  .toggle::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+    border-radius: 50%; background: #cbd5e1; transition: transform .15s;
+  }
+  .toggle:checked { background: #0284c7; }
+  .toggle:checked::after { transform: translateX(16px); background: #fff; }
+  .num-mini { width: 58px; text-align: right; font-family: var(--mono); }
+
+  main.grid {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 330px minmax(420px, 1fr) 320px;
+    gap: 10px; padding: 10px; overflow: hidden;
+  }
+  @media (max-width: 1180px) {
+    body { overflow: auto; }
+    main.grid { grid-template-columns: 1fr; overflow: visible; }
+  }
+  section.pane {
+    display: flex; flex-direction: column; min-height: 0;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .pane-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 12px; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.015);
+    font-weight: 600; font-size: 12.5px;
+  }
+  .pane-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+
+  .tier-box { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 8px; }
+  .tier-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; font-weight: 700; color: var(--muted); margin-bottom: 6px; text-transform: uppercase;
+  }
+  .mod-card {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 8px; margin-bottom: 6px;
+  }
+  .mod-card:last-child { margin-bottom: 0; }
+  .mod-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .mod-name { font-weight: 600; font-size: 12px; word-break: break-word; }
+  .mod-id { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+  .mod-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .badge {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10.5px;
+    font-family: var(--mono); font-weight: 600; border: 1px solid transparent;
+  }
+  .b-blend { background: var(--accent-dim); color: var(--accent); border-color: rgba(56,189,248,.3); }
+  .b-replace { background: var(--purple-dim); color: var(--purple); border-color: rgba(167,139,250,.35); }
+  .b-auto { background: var(--green-dim); color: var(--green); border-color: rgba(52,211,153,.35); }
+  .b-evict { background: var(--amber-dim); color: var(--amber); border-color: rgba(251,191,36,.35); }
+  .b-warn { background: var(--red-dim); color: var(--red); border-color: rgba(248,113,113,.35); }
+  .b-neutral { background: rgba(148,163,184,.12); color: #cbd5e1; border-color: rgba(148,163,184,.25); }
+  .b-route-local { background: var(--accent-dim); color: var(--accent); border-color: rgba(56,189,248,.4); }
+  .b-route-shelf { background: var(--green-dim); color: var(--green); border-color: rgba(52,211,153,.4); }
+  .b-route-cryst { background: var(--purple-dim); color: var(--purple); border-color: rgba(167,139,250,.45); }
+  .b-route-del { background: var(--amber-dim); color: var(--amber); border-color: rgba(251,191,36,.4); }
+  .b-route-pt { background: rgba(59,130,246,.16); color: #60a5fa; border-color: rgba(96,165,250,.4); }
+  .b-route-fail { background: var(--red-dim); color: var(--red); border-color: rgba(248,113,113,.45); }
+
+  .roi-strip {
+    display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 8px;
+    padding: 7px 14px; background: #0e1520; border-bottom: 1px solid var(--border);
+  }
+  @media (max-width: 1180px) {
+    .roi-strip { grid-template-columns: repeat(2, minmax(140px, 1fr)); }
+  }
+  .roi-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  }
+  .roi-label { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .3px; }
+  .roi-val { font-family: var(--mono); font-size: 14px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .roi-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .form-card { border: 1px dashed var(--border); border-radius: 8px; padding: 8px; background: rgba(11,16,23,.65); display: flex; flex-direction: column; gap: 6px; }
+  .form-row { display: flex; gap: 6px; align-items: center; }
+  .form-row > * { flex: 1; min-width: 0; }
+  .muted { color: var(--muted); font-size: 11.5px; }
+
+  .chat-split { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+  .feed { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+  .msg-card { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 9px 10px; }
+  .msg-q { font-weight: 600; color: #bae6fd; margin-bottom: 5px; white-space: pre-wrap; word-break: break-word; }
+  .msg-a { color: var(--text); white-space: pre-wrap; word-break: break-word; margin-bottom: 7px; }
+  .xray-bar {
+    display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+    padding-top: 6px; border-top: 1px solid rgba(36, 50, 71, 0.7);
+  }
+  .composer { display: flex; gap: 8px; padding: 9px 10px; border-top: 1px solid var(--border); background: var(--panel-2); }
+  .composer textarea {
+    flex: 1; resize: none; height: 46px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; font-family: inherit; font-size: 13px;
+  }
+
+  .vault-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .vault-body { font-size: 11.5px; color: #cbd5e1; white-space: pre-wrap; max-height: 92px; overflow-y: auto; }
+
+  #toast {
+    position: fixed; right: 16px; bottom: 16px; z-index: 99;
+    background: #102033; color: var(--text); border: 1px solid var(--accent);
+    padding: 8px 13px; border-radius: 8px; font-size: 12px; opacity: 0;
+    pointer-events: none; transition: opacity .18s; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  }
+  #toast.show { opacity: 1; }
+
+  /* Cockpit v2: Core Profile Segment Switcher, 2-Slot LoRA Live Mixer, D&D Quarantine Dropzone */
+  .core-switcher {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+  }
+  .core-btn {
+    border: none; background: transparent; color: var(--muted);
+    padding: 3px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
+  }
+  .core-btn:hover:not(:disabled) { background: rgba(56, 189, 248, 0.12); color: var(--text); }
+  .core-btn.active-balanced { background: rgba(56, 189, 248, 0.22); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.5); }
+  .core-btn.active-ultraslim { background: rgba(52, 211, 153, 0.22); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.5); }
+  .core-btn:disabled { opacity: 0.55; cursor: wait; }
+  .spin {
+    display: inline-block; width: 11px; height: 11px; border: 2px solid var(--border);
+    border-top-color: var(--amber); border-radius: 50%; animation: ekspin .75s linear infinite;
+    vertical-align: middle; margin-right: 4px;
+  }
+  @keyframes ekspin { to { transform: rotate(360deg); } }
+
+  .dropzone {
+    border: 1.5px dashed var(--accent); border-radius: 8px; padding: 10px 9px;
+    background: rgba(56, 189, 248, 0.05); text-align: center; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  .dropzone.dragover { background: rgba(56, 189, 248, 0.16); border-color: var(--green); }
+  .dropzone-title { font-weight: 700; font-size: 12px; color: var(--text); }
+  .dropzone-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .import-alert {
+    border-radius: 7px; padding: 7px 8px; font-size: 11.5px; margin-top: 6px;
+    display: none; word-break: break-word;
+  }
+  .import-alert.ok { display: block; background: var(--green-dim); border: 1px solid rgba(52,211,153,.45); color: var(--green); }
+  .import-alert.err { display: block; background: var(--red-dim); border: 1px solid rgba(248,113,113,.5); color: var(--red); }
+
+  .mixer-card {
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+    padding: 9px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .mixer-slot {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 8px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .slider-row { display: flex; align-items: center; gap: 7px; font-size: 11.5px; }
+  .slider-row label { flex: 0 0 74px; color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .slider-row input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .slider-val { flex: 0 0 42px; text-align: right; font-family: var(--mono); font-weight: 600; color: var(--text); }
+  .budget-box {
+    background: rgba(18, 25, 36, 0.85); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 8px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .budget-bar-track {
+    height: 8px; border-radius: 999px; background: #1e293b; overflow: hidden; position: relative;
+  }
+  .budget-bar-fill {
+    height: 100%; border-radius: 999px; transition: width .15s, background .15s;
+    background: var(--green); width: 0%;
+  }
+  .budget-bar-fill.caution { background: var(--amber); }
+  .budget-bar-fill.over { background: var(--red); }
+
+  /* Cockpit v2.1: Top-Level View Tabs, Auto-Game Pill, Mod Studio & Setup Doctor */
+  .view-tabs {
+    display: inline-flex; align-items: center; gap: 3px; padding: 2px;
+    border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+  }
+  .tab-btn {
+    border: none; background: transparent; color: var(--muted);
+    padding: 4px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
+  }
+  .tab-btn:hover { background: rgba(56, 189, 248, 0.1); color: var(--text); }
+  .tab-btn.active { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.45); }
+  .tab-panel { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
+  .tab-panel.active { display: flex; }
+  .studio-grid {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: minmax(420px, 1.3fr) minmax(340px, 1fr);
+    gap: 10px; padding: 10px; overflow: hidden;
+  }
+  .doctor-wrap {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .doc-grid { display: grid; grid-template-columns: repeat(3, minmax(240px, 1fr)); gap: 10px; }
+  .snip-grid { display: grid; grid-template-columns: repeat(2, minmax(300px, 1fr)); gap: 10px; }
+  @media (max-width: 1180px) {
+    .studio-grid, .doc-grid, .snip-grid { grid-template-columns: 1fr; overflow: visible; }
+  }
+  .doc-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .doc-card.st-ok { border-left: 3px solid var(--green); }
+  .doc-card.st-warn { border-left: 3px solid var(--amber); }
+  .doc-card.st-error { border-left: 3px solid var(--red); }
+  .snip-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .snip-code, .log-box {
+    margin: 0; padding: 8px; border-radius: 6px; background: var(--bg);
+    border: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
+    color: #cbd5e1; overflow-x: auto; white-space: pre; max-height: 185px; overflow-y: auto;
+  }
+  .seed-card {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .seed-card.seed-ok { border-color: rgba(52, 211, 153, 0.5); }
+  .seed-card.seed-err { border-color: rgba(248, 113, 113, 0.6); }
+  .studio-ta {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; font-family: inherit; font-size: 12px; resize: vertical;
+  }
+  .tok-ok { background: var(--green-dim); color: var(--green); border: 1px solid rgba(52,211,153,.4); padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px; }
+  .tok-miss { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248,113,113,.5); padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px; font-weight: 700; }
+  .turbo-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); }
+  .turbo-pill.on { border-color: rgba(251,191,36,.6); background: rgba(251,191,36,.10); }
+  .tr-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(430px, 1.25fr) minmax(320px, 1fr); gap: 10px; padding: 10px; overflow: hidden; }
+  @media (max-width: 1180px) { .tr-grid { grid-template-columns: 1fr; overflow: visible; } }
+  .caption-box { border: 1px solid var(--border); border-radius: 8px; background: #070b11; padding: 10px 12px; min-height: 68px; font-size: 14px; line-height: 1.6; }
+  .cap-commit { color: #f8fafc; font-weight: 600; }
+  .cap-prov { color: var(--amber); background: rgba(251,191,36,.14); border-bottom: 1px dashed var(--amber); padding: 0 3px; border-radius: 3px; }
+  .gl-tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .gl-tbl th, .gl-tbl td { border-bottom: 1px solid var(--border); padding: 5px 6px; text-align: left; }
+  .gl-tbl th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span id="health-dot" class="dot"></span>
+    <span>Engram Kernel Cockpit v2.1</span>
+  </div>
+  <button id="btn-ui-lang" class="lang-btn" title="Switch UI Language (日本語 ⇄ English)">JP | EN</button>
+  <nav class="view-tabs" id="cockpit-tabs" role="tablist">
+    <button class="tab-btn active" data-tab="ops" role="tab">Operations &amp; Mixer</button>
+    <button class="tab-btn" data-tab="translate" role="tab">Translate &amp; Glossary</button>
+    <button class="tab-btn" data-tab="studio" role="tab">Mod Studio</button>
+    <button class="tab-btn" data-tab="doctor" role="tab">Setup Doctor</button>
+  </nav>
+  <div class="core-switcher" id="core-profile-switcher" title="Live ~1.5s Dual-Core NPU Hot-Switch (balanced <-> ultra-slim)">
+    <button id="btn-core-balanced" class="core-btn" data-core-profile="balanced">Balanced 28L</button>
+    <button id="btn-core-ultraslim" class="core-btn" data-core-profile="ultra-slim">Ultra-Slim 24L</button>
+    <span id="core-switch-spinner" style="display:none;padding:0 6px;font-size:11px;color:var(--amber);"><span class="spin"></span>Switching...</span>
+  </div>
+  <div class="turbo-pill" id="turbo-pill" title="Opt-In NPU Speculative Decoding Turbo Booster">
+    <span id="lbl-turbo" style="font-size:11.5px;font-weight:700;color:var(--muted);">⚡ Turbo</span>
+    <select id="sel-turbo-mode" style="padding:2px 5px;font-size:11px;">
+      <option value="off">OFF</option>
+      <option value="auto">AUTO</option>
+      <option value="prompt_lookup">Prompt-Lookup</option>
+      <option value="draft_model">Draft-Model</option>
+    </select>
+  </div>
+  <div class="mode-switch" id="auto-game-pill" title="3D Game Auto-Coexistence Mode (Godot/Unreal/Unity -> Ultra-Slim 24L with Hysteresis)">
+    <input id="chk-auto-game" class="toggle" type="checkbox">
+    <span id="lbl-auto-game" style="font-size:11.5px;font-weight:600;color:var(--muted);">Auto-Game: OFF</span>
+  </div>
+  <div class="metrics">
+    <span class="pill">Device <b id="m-device">-</b></span>
+    <span class="pill">Core <b id="m-core">-</b></span>
+    <span class="pill">Adapters <b id="m-lora">0-Slot</b></span>
+    <span class="pill">RAM <b id="m-ram">-</b></span>
+    <span class="pill">Avg <b id="m-tps">-</b></span>
+    <span class="pill">Turns <b id="m-turns">0</b></span>
+  </div>
+  <div class="controls">
+    <label class="muted">Profile
+      <select id="sel-profile">
+        <option value="gaming">gaming (Tier 0)</option>
+        <option value="dev_lan">dev_lan (Tier 2)</option>
+        <option value="cloud_max">cloud_max (Tier 3)</option>
+      </select>
+    </label>
+    <label class="muted">Persona
+      <select id="sel-persona"></select>
+    </label>
+    <div class="mode-switch" title="Embedded Fixed Mode ⇄ Dynamic Auto-Recall Mode">
+      <input id="chk-auto-recall" class="toggle" type="checkbox">
+      <span id="lbl-mode" style="font-size:11.5px;font-weight:600;">Fixed Mode</span>
+    </div>
+    <div class="mode-switch" title="Persona Revoice ⇄ Headless Direct-Delegate Fast Mode">
+      <input id="chk-direct-delegate" class="toggle" type="checkbox">
+      <span id="lbl-direct-delegate" style="font-size:11.5px;font-weight:600;">Persona Revoice</span>
+    </div>
+    <div class="mode-switch" title="Tools Triage Mode: Strict Passthrough ⇄ QA-Intercept">
+      <input id="chk-tools-qa-intercept" class="toggle" type="checkbox">
+      <span id="lbl-tools-triage" style="font-size:11.5px;font-weight:600;">Tools: Strict</span>
+    </div>
+    <label class="muted">MaxAuto
+      <input id="inp-max-auto" class="num-mini" type="number" min="0" max="32" value="3">
+    </label>
+    <label class="muted">TTL(s)
+      <input id="inp-ttl" class="num-mini" type="number" min="0" step="10" value="600">
+    </label>
+    <button id="btn-apply-shelf" class="xs">適用</button>
+    <button id="btn-rescan" class="xs">再スキャン</button>
+  </div>
+</header>
+<div id="boot-progress-banner" class="boot-banner" role="status" aria-live="polite">
+  <span class="spin" id="boot-banner-spin"></span>
+  <span id="boot-banner-text">Loading NPU Core...</span>
+  <span id="boot-banner-detail" class="muted" style="margin-left:auto;"></span>
+</div>
+
+<div id="tab-ops" class="tab-panel active">
+<section class="roi-strip" id="gateway-roi-strip" aria-label="Live Gateway ROI Meter">
+  <div class="roi-card">
+    <div class="roi-label">① Local NPU Offload</div>
+    <div class="roi-val" id="roi-offload" style="color:var(--green);">0.0%</div>
+    <div class="roi-sub" id="roi-offload-sub">0 / 0 turns local</div>
+  </div>
+  <div class="roi-card">
+    <div class="roi-label">② Saved Upstream / Tokens</div>
+    <div class="roi-val" id="roi-saved" style="color:var(--accent);">0 calls</div>
+    <div class="roi-sub" id="roi-saved-tok">Est. 0 tokens saved</div>
+  </div>
+  <div class="roi-card">
+    <div class="roi-label">③ PII Scrub Protections</div>
+    <div class="roi-val" id="roi-pii">0 events <span class="badge b-auto" id="roi-leak-badge">0 B Leak</span></div>
+    <div class="roi-sub" id="roi-pii-sub">0 secrets redacted</div>
+  </div>
+  <div class="roi-card">
+    <div class="roi-label">④ Crystallized Reuse Hits</div>
+    <div class="roi-val" id="roi-cryst" style="color:var(--purple);">0 hits</div>
+    <div class="roi-sub" id="roi-shelf-sub">Shelf Recalled: 0</div>
+  </div>
+  <div class="roi-card">
+    <div class="roi-label">⑤ Upstream Worker Status</div>
+    <div class="roi-val" id="roi-upstream" style="font-size:12.5px;">Offline (0-Net)</div>
+    <div class="roi-sub" id="roi-upstream-sub">PII Scrub: Standby</div>
+  </div>
+</section>
+
+<main class="grid">
+  <!-- Left Pane: 3-Tier Mod Stack & One-Click .aimod Builder -->
+  <section class="pane">
+    <div class="pane-head">
+      <span>3-Tier Mod Stack &amp; Builder</span>
+      <span id="shelf-summary" class="muted">0 pinned / 0 auto / 0 shelf</span>
+    </div>
+    <div class="pane-body">
+      <div class="form-card" id="aimod-importer-card" style="border-style:solid;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <span style="font-weight:700;font-size:12px;">📦 .aimod.zip Pure-Data Safe Installer</span>
+          <label class="muted" style="display:flex;align-items:center;gap:4px;font-size:11px;">
+            <input id="imp-pin" type="checkbox">導入後に即時Pin
+          </label>
+        </div>
+        <div id="aimod-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop .aimod.zip here or click to select">
+          <div class="dropzone-title">ここに .aimod.zip をドラッグ＆ドロップ</div>
+          <div class="dropzone-sub">またはクリックして選択（展開前純粋データ検疫・.py/.dll/.exe 自動遮断）</div>
+          <input id="inp-aimod-zip" type="file" accept=".zip,.aimod.zip" style="display:none;">
+        </div>
+        <div id="import-result-banner" class="import-alert"></div>
+      </div>
+
+      <div class="tier-box">
+        <div class="tier-title"><span>📌 Pinned (常時装着)</span><span id="cnt-pinned">0</span></div>
+        <div id="list-pinned" class="muted">なし</div>
+      </div>
+
+      <div class="tier-box">
+        <div class="tier-title"><span>⚡ Auto-Paged (自律想起・LRU/TTL)</span><span id="cnt-auto">0</span></div>
+        <div id="list-auto" class="muted">なし</div>
+      </div>
+
+      <div class="tier-box">
+        <div class="tier-title"><span>📚 Shelf (未マウント待機)</span><span id="cnt-shelf">0</span></div>
+        <div id="list-shelf" class="muted">なし</div>
+      </div>
+
+      <div id="box-quarantine" class="tier-box" style="display:none;border-color:rgba(248,113,113,.45);">
+        <div class="tier-title" style="color:var(--red);"><span>🛡️ Quarantined (検疫除外)</span><span id="cnt-quar">0</span></div>
+        <div id="list-quar"></div>
+      </div>
+
+      <div class="form-card">
+        <div style="font-weight:600;font-size:12px;">📁 本棚ディレクトリ登録</div>
+        <div class="form-row">
+          <input id="inp-shelf-dir" type="text" placeholder="例: C:\path\to\mods_shelf">
+          <button id="btn-add-shelf" class="xs" style="flex:0 0 auto;">登録</button>
+        </div>
+      </div>
+
+      <div class="form-card">
+        <div style="font-weight:600;font-size:12px;">⚡ ワンクリック .aimod ビルダ</div>
+        <input id="cmp-src" type="text" placeholder="Markdown / コードフォルダパス">
+        <div class="form-row">
+          <input id="cmp-id" type="text" placeholder="mod_id (任意)">
+          <select id="cmp-override" style="flex:0 0 92px;">
+            <option value="blend">blend</option>
+            <option value="replace">replace</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <input id="cmp-name" type="text" placeholder="表示名 (任意)">
+          <label class="muted" style="flex:0 0 auto;display:flex;align-items:center;gap:4px;">
+            <input id="cmp-mount" type="checkbox">即時Pin
+          </label>
+        </div>
+        <button id="btn-compile" class="primary">compile_aimod_fast 実行</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Center Pane: Chat Console & Live Routing X-Ray -->
+  <section class="pane">
+    <div class="pane-head">
+      <span>対話コンソール &amp; Live Routing X-Ray</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <label class="muted" style="display:flex;align-items:center;gap:4px;">
+          <input id="chk-poll" type="checkbox" checked>自動監視
+        </label>
+        <button id="btn-refresh-xray" class="xs">更新</button>
+      </div>
+    </div>
+    <div class="pane-body chat-split">
+      <div id="xray-feed" class="feed">
+        <div class="muted">対話を送信するか、外部 SDK / MCP からのリクエストを待機しています...</div>
+      </div>
+    </div>
+    <div class="composer">
+      <textarea id="chat-input" placeholder="プロンプトを入力 (Ctrl+Enter で送信)..."></textarea>
+      <button id="btn-send" class="primary" style="min-width:74px;">送信</button>
+    </div>
+  </section>
+
+  <!-- Right Pane: 2-Slot LoRA Live Mixer & Crystallization Vault -->
+  <section class="pane">
+    <div class="pane-head">
+      <span>2-Slot LoRA Mixer &amp; Vault</span>
+      <button id="btn-refresh-vault" class="xs">更新</button>
+    </div>
+    <div class="pane-body">
+      <div class="mixer-card" id="lora-mixer-panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <span style="font-weight:700;font-size:12px;">🎛️ 2-Slot LoRA &amp; CVec Live Mixer</span>
+          <span id="mixer-budget-badge" class="badge b-auto">Σα 0.00 (Safe)</span>
+        </div>
+        <div class="budget-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;">
+            <span class="muted">Combined Alpha Budget (推奨 Σα &le; 1.05)</span>
+            <b id="mixer-budget-num" style="font-family:var(--mono);">0.00</b>
+          </div>
+          <div class="budget-bar-track"><div id="mixer-budget-bar" class="budget-bar-fill"></div></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span id="mixer-budget-hint" class="muted" style="font-size:10.5px;">Optimal Fact Fidelity</span>
+            <button id="btn-normalize-budget" class="xs primary" style="display:none;">Auto-Normalize Σα=1.00</button>
+          </div>
+        </div>
+        <div id="mixer-slots-container" style="display:flex;flex-direction:column;gap:6px;">
+          <div class="muted">LoRA / CVec 搭載 .aimod を Pin するとライブ調整スライダーが表示されます。</div>
+        </div>
+      </div>
+
+      <div class="form-card">
+        <div style="font-weight:600;font-size:12px;">📦 0-PII 単体 .aimod エクスポート</div>
+        <div class="form-row">
+          <input id="exp-tag" type="text" value="*" placeholder="domain_tag (*=全件)">
+          <input id="exp-id" type="text" value="user.crystallized.export" placeholder="new_mod_id">
+        </div>
+        <input id="exp-name" type="text" value="Exported Crystallized Pack" placeholder="display_name">
+        <button id="btn-export-vault" class="primary">0-PII .aimod 書き出し</button>
+      </div>
+      <div id="vault-status" class="muted">Overlay 状態確認中...</div>
+      <div id="vault-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+    </div>
+  </section>
+</main>
+</div>
+
+<!-- Tab 2: Translate & Live-Stream Caption + Dynamic Glossary -->
+<div id="tab-translate" class="tab-panel">
+  <div class="tr-grid">
+    <section class="pane">
+      <div class="pane-head">
+        <span>Instant JA⇄EN Translator &amp; Live Cumulative Caption Simulator</span>
+        <span id="tr-meta-badge" class="badge b-neutral">Direct Single-Pass</span>
+      </div>
+      <div class="pane-body">
+        <div class="form-card" style="border-style:solid;">
+          <div class="form-row">
+            <label class="muted">Target
+              <select id="tr-target">
+                <option value="ja">Japanese (ja)</option>
+                <option value="en">English (en)</option>
+                <option value="auto">Auto Flip</option>
+              </select>
+            </label>
+            <label class="muted">Style
+              <select id="tr-style">
+                <option value="literal_clean">Clean (Zero-Preamble)</option>
+                <option value="persona_explain">Persona Explain (2-Slot)</option>
+              </select>
+            </label>
+            <label class="muted">Scopes
+              <input id="tr-scopes" type="text" value="global" placeholder="global,game:starlight">
+            </label>
+          </div>
+          <textarea id="tr-input" class="studio-ta" rows="3" placeholder="翻訳したい英語または日本語を入力..."></textarea>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span id="tr-stats" class="muted">TTFT - · - tok/s · Glossary 0 hits</span>
+            <button id="btn-tr-run" class="primary">Translate (/v1/translate)</button>
+          </div>
+          <div id="tr-output" class="caption-box" style="min-height:56px;font-size:13px;"><span class="muted">翻訳結果がここに表示されます。</span></div>
+        </div>
+
+        <div class="mixer-card">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;">
+            <b>Live Incremental Stream Simulator (/v1/translate/session)</b>
+            <div style="display:flex;gap:5px;">
+              <button id="btn-tr-sim4" class="xs primary">1-Click 4-Chunk Meeting Demo</button>
+              <button id="btn-tr-sess-reset" class="xs danger">Reset</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <input id="tr-chunk-inp" type="text" placeholder="チャンク入力 (例: We decided not to...)">
+            <button id="btn-tr-chunk" class="xs" style="flex:0 0 auto;">+ Chunk</button>
+            <button id="btn-tr-end" class="xs primary" style="flex:0 0 auto;">End Utterance</button>
+          </div>
+          <div class="muted" id="tr-src-buf">Source Buffer: (empty)</div>
+          <div class="caption-box" id="tr-caption-box">
+            <span class="cap-commit" id="tr-cap-commit"></span><span class="cap-prov" id="tr-cap-prov">待機中...</span>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:var(--muted);">TTS Commit Queue (Duplicate-Free `tts_commit_delta`)</div>
+          <pre id="tr-tts-log" class="log-box" style="max-height:110px;">(no TTS commits yet)</pre>
+        </div>
+
+        <div class="mixer-card" id="ocr-hud-panel">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;">
+            <b>Screen OCR &amp; 3D-HUD Event Bus (/v1/perception/* · /v1/hud/*)</b>
+            <div style="display:flex;gap:5px;">
+              <button id="btn-ocr-wins" class="xs">Scan Windows</button>
+              <button id="btn-hud-refresh" class="xs">HUD Events</button>
+              <button id="btn-hud-clear" class="xs danger">Clear HUD</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <select id="ocr-win-sel" style="flex:1.4;">
+              <option value="foreground">Active Foreground Window</option>
+              <option value="screen">Full Primary Screen</option>
+            </select>
+            <select id="ocr-region" style="flex:1;">
+              <option value="auto">auto (Subtitle/Center)</option>
+              <option value="subtitle">subtitle (字幕/下)</option>
+              <option value="bottom-right">bottom-right (右下)</option>
+              <option value="bottom-left">bottom-left (左下)</option>
+              <option value="center">center (中央)</option>
+              <option value="top-left">top-left (左上)</option>
+              <option value="top-right">top-right (右上)</option>
+            </select>
+            <input id="ocr-speaker" type="text" placeholder="Speaker (例: Alice)" style="flex:0.8;">
+            <button id="btn-ocr-translate" class="xs primary" style="flex:0 0 auto;">OCR+Translate</button>
+          </div>
+          <div id="ocr-result" class="muted">待機中 (Alt+Shift+T でも即座に翻訳できます)</div>
+          <div id="hud-recent-list" class="log-box" style="max-height:120px;white-space:pre-wrap;">(no HUD events yet)</div>
+        </div>
+
+        <div class="mixer-card" id="voice-io-panel">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;">
+            <b>Voice STT / TTS &amp; 3D Lip-Sync Bridge (/v1/voice/*)</b>
+            <div style="display:flex;gap:5px;">
+              <button id="btn-voice-status" class="xs">Voice Status</button>
+              <button id="btn-voice-stop" class="xs danger">Stop TTS (Barge-In)</button>
+            </div>
+          </div>
+          <div id="voice-engine-meta" class="muted">STT/TTS: 待機中 (0% GPU · Alt+Shift+V / Alt+Shift+M)</div>
+          <div class="form-row">
+            <input id="voice-tts-input" type="text" placeholder="TTSテスト文 (例: 星明りの灯台には共鳴結晶が3個必要だよ。)" style="flex:1.8;">
+            <select id="voice-tts-lang" style="flex:0.7;">
+              <option value="auto">auto</option>
+              <option value="ja">ja-JP</option>
+              <option value="en">en-US</option>
+            </select>
+            <button id="btn-voice-tts-preview" class="xs primary" style="flex:0 0 auto;">Silent TTS+LipSync</button>
+          </div>
+          <div id="voice-lipsync-bars" style="display:flex;align-items:flex-end;gap:2px;height:36px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.55);overflow:hidden;" aria-label="50 Hz 3D Lip-Sync Envelope">
+            <span class="muted" style="font-size:11px;">(50 Hz 3D-Avatar Lip-Sync RMS envelope preview)</span>
+          </div>
+          <div id="voice-tts-meta" class="muted">Ready (play_audio=false silent preview)</div>
+          <div id="voice-stream-v06-row" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <b style="font-size:11px;">v0.6 Stream TTS &amp; P0/P2 Preemption</b>
+              <span id="v06-first-audio-badge" class="badge b-auto">1st-Audio: - ms</span>
+              <span id="v06-preempt-badge" class="badge b-evict">Preempt: 0 (last - ms)</span>
+            </div>
+            <div style="display:flex;gap:5px;">
+              <button id="btn-sched-status" class="xs">Scheduler</button>
+              <button id="btn-v06-stream-test" class="xs primary">Test 0.5s Stream TTS</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="pane">
+      <div class="pane-head">
+        <span>Dynamic Autonomous Glossary (/v1/glossary/*)</span>
+        <span id="gl-count-badge" class="badge b-auto">0 terms</span>
+      </div>
+      <div class="pane-body">
+        <div class="form-card" style="border-style:solid;">
+          <div class="form-row">
+            <input id="gl-src" type="text" placeholder="原文用語 (例: Starlight Beacon)">
+            <input id="gl-tgt" type="text" placeholder="訳語 (例: 星明りの灯台)">
+          </div>
+          <div class="form-row">
+            <select id="gl-dir">
+              <option value="both">both (双方向)</option>
+              <option value="en2ja">en2ja</option>
+              <option value="ja2en">ja2en</option>
+            </select>
+            <input id="gl-scope" type="text" value="global" placeholder="scope (例: game:starlight)">
+            <button id="btn-gl-add" class="primary" style="flex:0 0 auto;">+ Upsert</button>
+          </div>
+          <div class="form-row">
+            <input id="gl-exp-scope" type="text" value="global" placeholder="Export scope (*=all)">
+            <button id="btn-gl-export" class="xs" style="flex:0 0 auto;">Export as .aimod</button>
+            <button id="btn-gl-refresh" class="xs" style="flex:0 0 auto;">更新</button>
+          </div>
+        </div>
+        <div style="overflow-y:auto;flex:1;">
+          <table class="gl-tbl">
+            <thead><tr><th>Source</th><th>Target</th><th>Dir</th><th>Scope</th><th></th></tr></thead>
+            <tbody id="gl-tbody"><tr><td colspan="5" class="muted">用語未登録</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Tab 3: GUI Mod Studio (Live Fact-Token Guard, Async Forge & Colab Bundle Exporter) -->
+<div id="tab-studio" class="tab-panel">
+  <div class="studio-grid">
+    <section class="pane">
+      <div class="pane-head">
+        <span>Mod Studio Recipe Editor &amp; Live Fact-Token Guard</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <select id="st-template-sel"><option value="">Starter Template...</option></select>
+          <button id="btn-st-load-tpl" class="xs">Load Template</button>
+        </div>
+      </div>
+      <div class="pane-body">
+        <div class="form-row">
+          <input id="st-mod-id" type="text" placeholder="mod_id (例: user.studio.my_navigator)" value="user.studio.custom_pack">
+          <input id="st-display-name" type="text" placeholder="表示名 (display_name)" value="Custom Studio Pack">
+        </div>
+        <div class="form-row">
+          <label class="muted">Slot
+            <select id="st-slot-role">
+              <option value="base_lang">base_lang (Slot-A)</option>
+              <option value="domain">domain (Slot-B)</option>
+              <option value="none">none (Knowledge Only)</option>
+            </select>
+          </label>
+          <label class="muted">Alpha <input id="st-alpha" class="num-mini" type="number" min="0" max="1.25" step="0.05" value="0.75"></label>
+          <label class="muted">CVec <input id="st-cvec" class="num-mini" type="number" min="0" max="0.15" step="0.005" value="0.05"></label>
+          <label class="muted">Mode
+            <select id="st-override"><option value="blend">blend</option><option value="replace">replace</option></select>
+          </label>
+        </div>
+        <div class="form-row">
+          <input id="st-keywords" type="text" placeholder="activation keywords (カンマ区切り)">
+          <input id="st-desc" type="text" placeholder="説明 (description)">
+        </div>
+        <div class="form-card">
+          <div style="font-weight:600;font-size:11.5px;">Inline Knowledge Markdown (任意・assets/knowledge.md として同梱)</div>
+          <textarea id="st-knowledge-md" class="studio-ta" rows="3" placeholder="# Project Spec&#10;例: 冷却装置 CryoUnit-B7 の定格流量は 45.2 L/min、異常コード ERR_CRYO_204"></textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span style="font-weight:700;font-size:12px;">Seed Examples (<span id="st-seed-cnt">0</span>)</span>
+          <button id="btn-st-add-seed" class="xs">+ Add Seed</button>
+        </div>
+        <div id="st-val-box" class="import-alert"></div>
+        <div id="st-seeds-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+      </div>
+    </section>
+
+    <section class="pane">
+      <div class="pane-head">
+        <span>Async Forge Runner &amp; Colab Bundle Exporter</span>
+        <span id="st-job-status-badge" class="badge b-neutral">Idle</span>
+      </div>
+      <div class="pane-body">
+        <div class="form-card" style="border-style:solid;">
+          <div class="form-row">
+            <label class="muted">Expand <input id="st-expand" class="num-mini" type="number" min="0" max="240" value="12"></label>
+            <label class="muted">Steps <input id="st-steps" class="num-mini" type="number" min="16" max="2000" value="320"></label>
+            <label class="muted" style="display:flex;align-items:center;gap:4px;"><input id="st-install-shelf" type="checkbox">鍛造後に本棚登録</label>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">
+            <button id="btn-st-validate">Validate Recipe &amp; Fact Tokens</button>
+            <button id="btn-st-forge-cpu" class="primary">Quick Test Build (cpu-fast)</button>
+            <button id="btn-st-forge-b70">Forge Dual-Core on B70</button>
+            <button id="btn-st-export-colab">Export Colab Forge Bundle (.zip)</button>
+          </div>
+        </div>
+
+        <div class="mixer-card" id="st-job-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <b id="st-job-title">Active Forge Job</b>
+            <span id="st-job-phase" class="muted">No active job</span>
+          </div>
+          <div class="budget-bar-track"><div id="st-job-bar" class="budget-bar-fill" style="width:0%;"></div></div>
+          <div id="st-job-gates" style="display:flex;flex-wrap:wrap;gap:5px;"></div>
+          <pre id="st-job-logs" class="log-box">Mod Studio ready. Load a starter template or author seeds, then click Validate.</pre>
+        </div>
+
+        <div class="tier-box">
+          <div class="tier-title"><span>Recent Forge Jobs</span><button id="btn-st-refresh-jobs" class="xs">更新</button></div>
+          <div id="st-jobs-history" class="muted">履歴なし</div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Tab 3: Setup Doctor & 1-Click Agent/SDK Onboarding -->
+<div id="tab-doctor" class="tab-panel">
+  <div class="doctor-wrap">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <b style="font-size:14px;">Setup Doctor &amp; 1-Click Agent/SDK Onboarding</b>
+        <span id="doc-overall-badge" class="badge b-neutral">Checking...</span>
+        <span id="doc-elapsed" class="muted"></span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        <button id="btn-doc-refresh" class="primary">Re-Run Diagnostics</button>
+        <button id="btn-doc-rescan">Rescan ModShelf</button>
+        <button id="btn-doc-hermes">Ensure Hermes engram-local Profile</button>
+      </div>
+    </div>
+    <div id="doc-cards-grid" class="doc-grid">
+      <div class="doc-card"><div class="muted">Setup Doctor 診断を読み込み中...</div></div>
+    </div>
+    <div style="font-weight:700;font-size:13px;margin-top:4px;">1-Click Copyable Connection Snippets (Zero-PII / Loopback Local)</div>
+    <div id="doc-snippets-grid" class="snip-grid"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  let toastTimer = null;
+  let busySend = false;
+  let busyCoreSwitch = false;
+  let mixerInteractingUntil = 0;
+  let lastStatusCache = null;
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  async function api(path, method = "GET", body = null) {
+    const opts = { method, headers: { "Accept": "application/json" } };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || data.error || ("HTTP " + res.status));
+    }
+    return data;
+  }
+
+  function renderCoreSwitcher(st) {
+    const cProf = String(st.core_profile || "custom").toLowerCase();
+    const supported = Boolean(st.core_switch_supported);
+    const btnBal = $("btn-core-balanced");
+    const btnSlim = $("btn-core-ultraslim");
+    const spin = $("core-switch-spinner");
+    btnBal.classList.toggle("active-balanced", cProf === "balanced");
+    btnSlim.classList.toggle("active-ultraslim", cProf === "ultra-slim");
+    btnBal.disabled = busyCoreSwitch || !supported;
+    btnSlim.disabled = busyCoreSwitch || !supported;
+    spin.style.display = busyCoreSwitch ? "inline-flex" : "none";
+    if (!supported) {
+      $("core-profile-switcher").title = "Core switch requires direct OpenVINO HAL mode";
+    } else {
+      $("core-profile-switcher").title = `Active: ${cProf} (${st.active_core_family || "-"}) — click to hot-switch`;
+    }
+  }
+
+  function updateBudgetMeterUI(combinedAlpha, status) {
+    const val = Number(combinedAlpha || 0);
+    const st = status || (val <= 1.05 ? "safe" : (val <= 1.15 ? "caution" : "over_amplified"));
+    $("mixer-budget-num").textContent = `Σα = ${val.toFixed(2)}`;
+    const badge = $("mixer-budget-badge");
+    const bar = $("mixer-budget-bar");
+    const hint = $("mixer-budget-hint");
+    const normBtn = $("btn-normalize-budget");
+
+    const pct = Math.min(100, Math.round((val / 1.80) * 100));
+    bar.style.width = `${pct}%`;
+    bar.classList.remove("caution", "over");
+    badge.className = "badge";
+
+    if (st === "over_amplified") {
+      bar.classList.add("over");
+      badge.classList.add("b-warn");
+      badge.textContent = `Σα ${val.toFixed(2)} (Over-Amplified)`;
+      hint.textContent = "残差過増幅リスク: 自動正規化を推奨";
+      hint.style.color = "var(--red)";
+      normBtn.style.display = "inline-block";
+    } else if (st === "caution") {
+      bar.classList.add("caution");
+      badge.classList.add("b-evict");
+      badge.textContent = `Σα ${val.toFixed(2)} (Caution)`;
+      hint.textContent = "やや強め: Σα=1.00 への正規化が可能";
+      hint.style.color = "var(--amber)";
+      normBtn.style.display = "inline-block";
+    } else {
+      badge.classList.add("b-auto");
+      badge.textContent = `Σα ${val.toFixed(2)} (Safe)`;
+      hint.textContent = "Optimal Fact Fidelity";
+      hint.style.color = "var(--green)";
+      normBtn.style.display = "none";
+    }
+  }
+
+  function renderLoraMixer(st) {
+    updateBudgetMeterUI(st.combined_lora_alpha ?? 0, st.lora_budget_status);
+    if (Date.now() < mixerInteractingUntil) return;
+
+    const lSlots = st.active_lora_slots || {};
+    const cvecByMod = {};
+    for (const cv of (st.active_cvec_mods || [])) {
+      cvecByMod[cv.mod_id] = cv;
+    }
+
+    const entries = [];
+    if (lSlots.base_lang) {
+      entries.push({ role: "base_lang", label: "Slot-A (base_lang)", slot: lSlots.base_lang, cvec: cvecByMod[lSlots.base_lang.mod_id] || null });
+    }
+    if (lSlots.domain) {
+      entries.push({ role: "domain", label: "Slot-B (domain)", slot: lSlots.domain, cvec: cvecByMod[lSlots.domain.mod_id] || null });
+    }
+
+    const box = $("mixer-slots-container");
+    if (!entries.length) {
+      box.innerHTML = '<div class="muted">LoRA / CVec 搭載 .aimod を Pin するとライブ調整スライダーが表示されます。</div>';
+      return;
+    }
+
+    box.innerHTML = entries.map((e) => {
+      const mid = e.slot.mod_id;
+      const alpha = Number(e.slot.alpha ?? 0.8);
+      const cvecW = e.cvec ? Number(e.cvec.weight ?? 0.06) : null;
+      const ovBadge = (e.slot.is_overridden || (e.cvec && e.cvec.is_overridden))
+        ? '<span class="badge b-evict">Live Override</span>'
+        : '<span class="badge b-neutral">Default</span>';
+      return `
+      <div class="mixer-slot" data-mixer-mod="${esc(mid)}">
+        <div class="mod-top">
+          <span class="mod-name">${esc(e.label)}: ${esc(e.slot.display_name || mid)}</span>
+          ${ovBadge}
+        </div>
+        <div class="mod-id">${esc(mid)}</div>
+        <div class="slider-row">
+          <label>alpha</label>
+          <input type="range" min="0" max="1.20" step="0.05" value="${alpha.toFixed(2)}" data-mix-alpha="${esc(mid)}">
+          <span class="slider-val" data-val-alpha="${esc(mid)}">${alpha.toFixed(2)}</span>
+        </div>
+        ${cvecW !== null ? `
+        <div class="slider-row">
+          <label>cvec_w</label>
+          <input type="range" min="0" max="0.12" step="0.005" value="${cvecW.toFixed(3)}" data-mix-cvec="${esc(mid)}">
+          <span class="slider-val" data-val-cvec="${esc(mid)}">${cvecW.toFixed(3)}</span>
+        </div>` : ""}
+        <div class="mod-actions">
+          <button class="xs" data-tune-act="preview" data-mid="${esc(mid)}">Preview (&lt;1ms)</button>
+          <button class="xs primary" data-tune-act="save" data-mid="${esc(mid)}">Save to Cartridge</button>
+          <button class="xs danger" data-tune-act="reset" data-mid="${esc(mid)}">Reset</button>
+        </div>
+      </div>`;
+    }).join("");
+  }
+
+  function renderStatus(st) {
+    lastStatusCache = st;
+    $("health-dot").classList.remove("err");
+    const devInfo = st.device_info || {};
+    const resDev = devInfo.resolved_device || st.device || "-";
+    const fbActive = Boolean(devInfo.fallback_active);
+    const devEl = $("m-device");
+    devEl.textContent = fbActive ? `${resDev} (Fallback)` : resDev;
+    devEl.style.color = fbActive ? "var(--amber)" : (String(resDev).toUpperCase().startsWith("NPU") ? "var(--ok)" : "");
+    const devPill = devEl.closest(".pill");
+    if (devPill) {
+      const tipParts = [];
+      if (devInfo.device_full_name) tipParts.push(devInfo.device_full_name);
+      else if (st.device) tipParts.push(st.device);
+      if (devInfo.fallback_reason) tipParts.push(devInfo.fallback_reason);
+      if (st.adapter_hw_mode) tipParts.push(`adapter=${st.adapter_hw_mode}`);
+      devPill.title = tipParts.join(" | ");
+    }
+    const cProf = st.core_profile || "custom";
+    const cFam = st.active_core_family || "-";
+    $("m-core").textContent = `${cProf} (${cFam})`;
+    renderCoreSwitcher(st);
+    renderLoraMixer(st);
+    const lSlots = st.active_lora_slots || {};
+    const cvecs = st.active_cvec_mods || [];
+    const lParts = [];
+    if (lSlots.base_lang) lParts.push(`A:${lSlots.base_lang.mod_id.split(".").pop()}@${Number(lSlots.base_lang.alpha ?? 0.8).toFixed(1)}`);
+    if (lSlots.domain) lParts.push(`B:${lSlots.domain.mod_id.split(".").pop()}@${Number(lSlots.domain.alpha ?? 0.8).toFixed(1)}`);
+    if (cvecs.length) lParts.push(`CVec:${cvecs.length}`);
+    const lr = st.lora_runtime || {};
+    const lMode = lr.backend_mode ? ` [${lr.backend_mode}]` : "";
+    $("m-lora").textContent = (lParts.length ? lParts.join(" + ") : "0-Slot") + lMode;
+    const mem = st.memory_mb || {};
+    $("m-ram").textContent = `${mem.private_mb ?? 0} / ${mem.working_set_mb ?? 0} MB`;
+    const tps = st.stats?.avg_throughput_tok_s || st.stats?.last_throughput_tok_s || 0;
+    $("m-tps").textContent = `${Number(tps).toFixed(1)} tok/s`;
+    $("m-turns").textContent = String(st.stats?.total_turns ?? 0);
+
+    const profSel = $("sel-profile");
+    if (profSel.value !== st.profile) profSel.value = st.profile;
+
+    const perSel = $("sel-persona");
+    const avail = st.available_personas || [];
+    if (perSel.options.length !== avail.length) {
+      perSel.innerHTML = avail.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    }
+    if (st.persona) perSel.value = st.persona;
+    renderAutoGamePill(st.auto_game);
+    renderTurboPill(st.turbo_status);
+  }
+
+  function renderTurboPill(tb) {
+    if (!tb) return;
+    const mode = String(tb.speculative_mode || "off");
+    const eff = String(tb.effective_mode || "off");
+    const on = Boolean(tb.turbo_enabled);
+    const pill = $("turbo-pill");
+    pill.classList.toggle("on", on);
+    if (document.activeElement !== $("sel-turbo-mode")) $("sel-turbo-mode").value = mode;
+    const lbl = $("lbl-turbo");
+    lbl.textContent = on ? `⚡ Turbo (${eff})` : "⚡ Turbo";
+    lbl.style.color = on ? "var(--amber)" : "var(--muted)";
+    pill.title = `Turbo mode=${mode}, effective=${eff}, ceiling=${tb.ram_ceiling_mb ?? 2048} MB`;
+  }
+
+  function renderAutoGamePill(ag) {
+    if (!ag) return;
+    const en = Boolean(ag.enabled);
+    const active = Boolean(ag.auto_switched_active);
+    const manual = Boolean(ag.manual_override_active);
+    const games = ag.detected_games || [];
+    $("chk-auto-game").checked = en;
+    const lbl = $("lbl-auto-game");
+    if (active) {
+      lbl.textContent = `Auto-Game: 24L (${games[0] || "3D"})`;
+      lbl.style.color = "var(--green)";
+    } else if (manual) {
+      lbl.textContent = "Auto-Game: Manual Hold";
+      lbl.style.color = "var(--amber)";
+    } else if (en) {
+      lbl.textContent = games.length ? `Auto-Game: ${games[0]}` : "Auto-Game: Watching";
+      lbl.style.color = "var(--accent)";
+    } else {
+      lbl.textContent = "Auto-Game: OFF";
+      lbl.style.color = "var(--muted)";
+    }
+  }
+
+  function routeBadgeClass(route) {
+    switch (route) {
+      case "SHELF_RECALLED": return "b-route-shelf";
+      case "CRYSTALLIZED_HIT": return "b-route-cryst";
+      case "DELEGATED_UPSTREAM": return "b-route-del";
+      case "PASSTHROUGH_TOOL":
+      case "PASSTHROUGH_COMPLEX": return "b-route-pt";
+      case "FAILSAFE_ABSTAIN": return "b-route-fail";
+      default: return "b-route-local";
+    }
+  }
+
+  function renderGatewayROI(gw) {
+    if (!gw) return;
+    const pct = Number(gw.local_offload_pct ?? 0).toFixed(1);
+    $("roi-offload").textContent = `${pct}%`;
+    $("roi-offload-sub").textContent = `${gw.local_offload_turns ?? 0} / ${gw.total_turns ?? 0} turns local`;
+
+    const savedCalls = Number(gw.avoided_upstream_calls ?? 0);
+    const savedToks = Number(gw.estimated_saved_tokens ?? 0);
+    $("roi-saved").textContent = `${savedCalls} calls`;
+    $("roi-saved-tok").textContent = `Est. ${savedToks.toLocaleString()} tokens saved`;
+
+    const piiEv = Number(gw.pii_scrub_events ?? 0);
+    const secCnt = Number(gw.redacted_secrets_total ?? 0);
+    $("roi-pii").innerHTML = `${esc(piiEv)} events <span class="badge b-auto" id="roi-leak-badge">0 B Leak</span>`;
+    $("roi-pii-sub").textContent = `${secCnt} secrets redacted`;
+
+    $("roi-cryst").textContent = `${gw.crystallized_hits ?? 0} hits`;
+    $("roi-shelf-sub").textContent = `Shelf Recalled: ${gw.shelf_recalled_hits ?? 0} · Abstain: ${gw.failsafe_abstains ?? 0}`;
+
+    const cfg = gw.config || {};
+    const ddOn = Boolean(cfg.direct_delegate);
+    $("chk-direct-delegate").checked = ddOn;
+    $("lbl-direct-delegate").textContent = ddOn ? "Direct-Delegate" : "Persona Revoice";
+    $("lbl-direct-delegate").style.color = ddOn ? "var(--accent)" : "var(--muted)";
+
+    const qaOn = cfg.tools_triage_mode === "qa_intercept";
+    $("chk-tools-qa-intercept").checked = qaOn;
+    $("lbl-tools-triage").textContent = qaOn ? "Tools: QA-Intercept" : "Tools: Strict";
+    $("lbl-tools-triage").style.color = qaOn ? "var(--green)" : "var(--muted)";
+
+    if (cfg.upstream_configured) {
+      $("roi-upstream").textContent = `Connected: ${cfg.upstream_model || "upstream"}`;
+      $("roi-upstream").style.color = "var(--green)";
+      $("roi-upstream-sub").textContent = `Tier-${cfg.upstream_tier ?? 3} · PII Scrub: ${cfg.pii_scrub_active ? "ACTIVE" : "OFF"} · UpCalls: ${gw.upstream_called_turns ?? 0}`;
+    } else {
+      $("roi-upstream").textContent = "Offline (0-Network)";
+      $("roi-upstream").style.color = "var(--muted)";
+      $("roi-upstream-sub").textContent = "No upstream configured";
+    }
+  }
+
+  function renderShelf(sh) {
+    const pinned = sh.pinned_mods || [];
+    const auto = sh.auto_paged_mods || [];
+    const shelf = sh.shelf_mods || [];
+    const quar = sh.quarantined_mods || [];
+
+    $("chk-auto-recall").checked = Boolean(sh.auto_recall_enabled);
+    $("lbl-mode").textContent = sh.auto_recall_enabled ? "Dynamic Auto-Recall" : "Fixed Mode";
+    $("lbl-mode").style.color = sh.auto_recall_enabled ? "var(--green)" : "var(--muted)";
+    if (document.activeElement !== $("inp-max-auto")) $("inp-max-auto").value = sh.max_auto_mods;
+    if (document.activeElement !== $("inp-ttl")) $("inp-ttl").value = sh.auto_mod_ttl_sec;
+    $("shelf-summary").textContent = `${pinned.length} pinned / ${auto.length} auto / ${shelf.length} shelf`;
+    $("cnt-pinned").textContent = String(pinned.length);
+    $("cnt-auto").textContent = String(auto.length);
+    $("cnt-shelf").textContent = String(shelf.length);
+
+    $("list-pinned").innerHTML = pinned.length ? pinned.map((m, idx) => `
+      <div class="mod-card">
+        <div class="mod-top">
+          <span class="mod-name">${esc(m.display_name)}</span>
+          <span class="badge ${m.override_mode === "replace" ? "b-replace" : "b-blend"}">${esc(m.override_mode)}</span>
+        </div>
+        <div class="mod-id">${esc(m.mod_id)}</div>
+        <div class="mod-actions">
+          <button class="xs" data-pin-act="move_up" data-mid="${esc(m.mod_id)}" ${idx === 0 ? "disabled" : ""}>↑</button>
+          <button class="xs" data-pin-act="move_down" data-mid="${esc(m.mod_id)}" ${idx === pinned.length - 1 ? "disabled" : ""}>↓</button>
+          <button class="xs danger" data-pin-act="unpin" data-mid="${esc(m.mod_id)}">本棚へ返却</button>
+        </div>
+      </div>
+    `).join("") : '<span class="muted">常時装着 Mod なし (0-Mod)</span>';
+
+    $("list-auto").innerHTML = auto.length ? auto.map((m) => {
+      const ttlTxt = m.ttl_remaining_sec == null ? "TTL OFF" : `残 ${m.ttl_remaining_sec}s`;
+      return `
+      <div class="mod-card">
+        <div class="mod-top">
+          <span class="mod-name">${esc(m.display_name)}</span>
+          <span class="badge b-auto">${esc(ttlTxt)}</span>
+        </div>
+        <div class="mod-id">${esc(m.mod_id)} · <span class="badge ${m.override_mode === "replace" ? "b-replace" : "b-blend"}">${esc(m.override_mode)}</span> · idle ${esc(m.idle_sec)}s</div>
+        <div class="mod-actions">
+          <button class="xs" data-pin-act="pin" data-mid="${esc(m.mod_id)}">📌 Pin昇格</button>
+          <button class="xs danger" data-pin-act="unpin" data-mid="${esc(m.mod_id)}">返却</button>
+        </div>
+      </div>`;
+    }).join("") : '<span class="muted">自動想起 Mod なし</span>';
+
+    $("list-shelf").innerHTML = shelf.length ? shelf.map((m) => `
+      <div class="mod-card">
+        <div class="mod-top">
+          <span class="mod-name">${esc(m.display_name)}</span>
+          <span class="badge ${m.override_mode === "replace" ? "b-replace" : "b-blend"}">${esc(m.override_mode)}</span>
+        </div>
+        <div class="mod-id">${esc(m.mod_id)}</div>
+        <div class="mod-actions">
+          <button class="xs" data-pin-act="pin" data-mid="${esc(m.mod_id)}">📌 装着 (Pin)</button>
+        </div>
+      </div>
+    `).join("") : '<span class="muted">待機中 Mod なし</span>';
+
+    if (quar.length) {
+      $("box-quarantine").style.display = "block";
+      $("cnt-quar").textContent = String(quar.length);
+      $("list-quar").innerHTML = quar.map((q) => `
+        <div class="mod-card" style="border-color:rgba(248,113,113,.35);">
+          <div class="mod-name" style="color:var(--red);">${esc(q.name)}</div>
+          <div class="mod-id">${esc(q.reason)}</div>
+        </div>
+      `).join("");
+    } else {
+      $("box-quarantine").style.display = "none";
+    }
+  }
+
+  function renderTelemetry(data) {
+    const turns = data.turns || [];
+    if (!turns.length) {
+      $("xray-feed").innerHTML = '<div class="muted">履歴はまだありません。質問を送信するか外部クライアントから呼び出してください。</div>';
+      return;
+    }
+    $("xray-feed").innerHTML = turns.map((t) => {
+      const route = t.gateway_route || "LOCAL_DIRECT";
+      const routeBadge = `<span class="badge ${routeBadgeClass(route)}">${esc(route)}</span>`;
+      const recalled = (t.auto_recalled_mods || []).map((m) => `<span class="badge b-auto">💡 Auto-Recalled: ${esc(m)}</span>`).join("");
+      const evicted = (t.evicted_auto_mods || []).map((m) => `<span class="badge b-evict">↩️ Evicted: ${esc(m)}</span>`).join("");
+      const pii = t.pii_scrubbed ? `<span class="badge b-warn">🛡️ PII Scrubbed (${esc(t.redacted_secret_count)})</span>` : "";
+      const dd = t.direct_delegate_used ? `<span class="badge b-route-local">⚡ Direct-Delegate</span>` : "";
+      const l2 = (t.l2_chunks_used || []).length ? `<span class="badge b-neutral">L2: ${esc((t.l2_chunks_used || []).slice(0, 3).join(", "))}</span>` : '<span class="badge b-neutral">L2: 0</span>';
+      return `
+      <div class="msg-card">
+        <div class="msg-q">#${esc(t.turn_id)} You: ${esc(t.query_preview)}</div>
+        <div class="msg-a">${esc(t.answer_preview)}</div>
+        <div class="xray-bar">
+          ${routeBadge}
+          <span class="badge b-blend">${esc(t.action)}</span>
+          ${dd}
+          <span class="badge b-neutral">Steps ${esc(t.fsm_steps)}</span>
+          <span class="badge b-neutral">L1 ${esc(t.l1_engram_hits)}</span>
+          ${l2}
+          ${recalled}
+          ${evicted}
+          ${pii}
+          <span class="badge b-neutral">Shelf ${esc(t.shelf_lookup_ms)}ms</span>
+          <span class="badge b-neutral">TTFT ${esc(t.ttft_ms)}ms · ${esc(t.throughput_tok_s)} tok/s</span>
+        </div>
+      </div>`;
+    }).join("");
+  }
+
+  function renderVault(v) {
+    if (!v.overlay_mounted) {
+      $("vault-status").textContent = "99_user_crystallized Overlay は未マウントです (--overlay 指定で有効化)";
+      $("vault-list").innerHTML = "";
+      return;
+    }
+    const chunks = v.chunks || [];
+    $("vault-status").textContent = `蓄積チャンク: ${chunks.length} 件 · Tags: ${(v.domain_tags || []).join(", ") || "なし"}`;
+    $("vault-list").innerHTML = chunks.length ? chunks.map((c) => `
+      <div class="vault-card">
+        <div class="mod-top">
+          <span class="mod-name">${esc(c.title)}</span>
+          <button class="xs danger" data-del-chunk="${esc(c.chunk_id)}">忘却</button>
+        </div>
+        <div class="mod-id">${esc(c.chunk_id)} · tag=${esc(c.domain_tag || "-")} · reuse=${esc(c.reuse_count ?? 0)}</div>
+        <div class="vault-body">${esc(c.content)}</div>
+      </div>
+    `).join("") : '<span class="muted">結晶化チャンクはまだありません。</span>';
+  }
+
+  const UI_I18N = {
+    ja: {
+      btnLang: "日本語 | EN",
+      tabs: { ops: "運用・ミキサー", translate: "翻訳・用語集", studio: "Mod Studio", doctor: "Setup Doctor" },
+      apply: "適用", rescan: "再スキャン", send: "送信", refresh: "更新",
+      bootLoading: "NPU コアをロード中...", bootWarmup: "NPU プリフィルをウォームアップ中...",
+      bootError: "NPU コア起動エラー:",
+      roi1: "① ローカル NPU 完結率", roi2: "② 節約した上位呼出", roi3: "③ PII 保護実績",
+      roi4: "④ 結晶化再利用", roi5: "⑤ 上位ワーカー状態",
+      chatPh: "プロンプトを入力 (Ctrl+Enter で送信)...",
+    },
+    en: {
+      btnLang: "EN | 日本語",
+      tabs: { ops: "Operations & Mixer", translate: "Translate & Glossary", studio: "Mod Studio", doctor: "Setup Doctor" },
+      apply: "Apply", rescan: "Rescan", send: "Send", refresh: "Refresh",
+      bootLoading: "Loading NPU Core...", bootWarmup: "Warming up NPU prefill...",
+      bootError: "NPU Core startup error:",
+      roi1: "① Local NPU Offload", roi2: "② Saved Upstream / Tokens", roi3: "③ PII Scrub Protections",
+      roi4: "④ Crystallized Reuse Hits", roi5: "⑤ Upstream Worker Status",
+      chatPh: "Enter prompt (Ctrl+Enter to send)...",
+    },
+  };
+  let uiLang = ((localStorage.getItem("ek_ui_lang") || (navigator.language || "en")).toLowerCase().startsWith("ja")) ? "ja" : "en";
+  let lastBootStatus = null;
+
+  function applyUiLang(lang) {
+    uiLang = (String(lang || "").toLowerCase().startsWith("ja")) ? "ja" : "en";
+    const d = UI_I18N[uiLang];
+    document.documentElement.lang = uiLang;
+    const langBtn = $("btn-ui-lang");
+    if (langBtn) langBtn.textContent = d.btnLang;
+    document.querySelectorAll("#cockpit-tabs .tab-btn").forEach((b) => {
+      const k = b.dataset.tab;
+      if (d.tabs[k]) b.textContent = d.tabs[k];
+    });
+    if ($("btn-apply-shelf")) $("btn-apply-shelf").textContent = d.apply;
+    if ($("btn-rescan")) $("btn-rescan").textContent = d.rescan;
+    if ($("btn-send")) $("btn-send").textContent = d.send;
+    if ($("btn-refresh-xray")) $("btn-refresh-xray").textContent = d.refresh;
+    if ($("chat-input")) $("chat-input").placeholder = d.chatPh;
+    const roiLabels = document.querySelectorAll("#gateway-roi-strip .roi-label");
+    [d.roi1, d.roi2, d.roi3, d.roi4, d.roi5].forEach((txt, i) => { if (roiLabels[i]) roiLabels[i].textContent = txt; });
+    if (lastBootStatus && lastBootStatus.ready === false) renderBootBanner(lastBootStatus);
+  }
+
+  function renderBootBanner(st) {
+    const banner = $("boot-progress-banner");
+    const dot = $("health-dot");
+    if (!banner) return;
+    if (st && st.ready === false) {
+      lastBootStatus = st;
+      const d = UI_I18N[uiLang];
+      const isErr = st.status === "error" || st.startup_phase === "error";
+      const elS = ((Number(st.startup_elapsed_ms) || 0) / 1000).toFixed(1);
+      banner.classList.add("show");
+      banner.classList.toggle("err", isErr);
+      $("boot-banner-spin").style.display = isErr ? "none" : "inline-block";
+      if (isErr) {
+        $("boot-banner-text").textContent = `${d.bootError} ${st.startup_error || st.startup_detail || ""}`;
+        dot.classList.remove("starting"); dot.classList.add("err");
+      } else {
+        const msg = st.startup_phase === "warming_up" ? d.bootWarmup : d.bootLoading;
+        $("boot-banner-text").textContent = `${msg} (${elS}s)`;
+        dot.classList.remove("err"); dot.classList.add("starting");
+      }
+      $("boot-banner-detail").textContent = st.startup_detail || "";
+    } else {
+      lastBootStatus = null;
+      banner.classList.remove("show", "err");
+      dot.classList.remove("starting");
+    }
+  }
+
+  $("btn-ui-lang").addEventListener("click", async () => {
+    const next = uiLang === "ja" ? "en" : "ja";
+    localStorage.setItem("ek_ui_lang", next);
+    applyUiLang(next);
+    try { await api("/v1/ui/prefs", "POST", { lang: next }); } catch (_) {}
+  });
+
+  (async () => {
+    applyUiLang(uiLang);
+    try {
+      const p = await api("/v1/ui/prefs");
+      if (p && p.lang) { localStorage.setItem("ek_ui_lang", p.lang); applyUiLang(p.lang); }
+    } catch (_) {}
+  })();
+
+  async function refreshAll() {
+    try {
+      const st = await api("/v1/status");
+      renderBootBanner(st);
+      if (st && st.ready === false) {
+        return;
+      }
+      const [sh, tel, vault, gw] = await Promise.all([
+        api("/v1/mods/shelf"),
+        api("/v1/telemetry/recent?limit=50"),
+        api("/v1/crystallized"),
+        api("/v1/gateway/stats"),
+      ]);
+      renderStatus(st);
+      renderGatewayROI(gw);
+      renderShelf(sh);
+      renderTelemetry(tel);
+      renderVault(vault);
+    } catch (err) {
+      $("health-dot").classList.add("err");
+    }
+  }
+
+  $("sel-profile").addEventListener("change", async (e) => {
+    try {
+      const r = await api("/v1/mods/profile", "POST", { profile: e.target.value });
+      toast(`Profile -> ${r.profile} (${r.switch_elapsed_ms} ms)`);
+      refreshAll();
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("sel-persona").addEventListener("change", async (e) => {
+    try {
+      const r = await api("/v1/mods/profile", "POST", { persona: e.target.value });
+      toast(`Persona -> ${r.persona} (${r.switch_elapsed_ms} ms)`);
+      refreshAll();
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("chk-auto-recall").addEventListener("change", async (e) => {
+    try {
+      const r = await api("/v1/mods/shelf/config", "POST", { auto_recall_enabled: e.target.checked });
+      renderShelf(r);
+      toast(`${r.auto_recall_enabled ? "Dynamic Auto-Recall" : "Embedded Fixed Mode"} (${r.config_elapsed_ms} ms)`);
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("chk-direct-delegate").addEventListener("change", async (e) => {
+    try {
+      const r = await api("/v1/gateway/config", "POST", { direct_delegate: e.target.checked });
+      renderGatewayROI(r);
+      toast(`${r.config?.direct_delegate ? "Direct-Delegate ON" : "Persona Revoice ON"} (${r.config_elapsed_ms} ms)`);
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("chk-tools-qa-intercept").addEventListener("change", async (e) => {
+    try {
+      const mode = e.target.checked ? "qa_intercept" : "strict_passthrough";
+      const r = await api("/v1/gateway/config", "POST", { tools_triage_mode: mode });
+      renderGatewayROI(r);
+      toast(`Tools Triage -> ${r.config?.tools_triage_mode} (${r.config_elapsed_ms} ms)`);
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("btn-apply-shelf").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/mods/shelf/config", "POST", {
+        auto_recall_enabled: $("chk-auto-recall").checked,
+        max_auto_mods: Number($("inp-max-auto").value),
+        auto_mod_ttl_sec: Number($("inp-ttl").value),
+      });
+      renderShelf(r);
+      toast(`Shelf 設定更新 (${r.config_elapsed_ms} ms)`);
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("btn-rescan").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/mods/shelf/config", "POST", { rescan: true });
+      renderShelf(r);
+      toast(`本棚を再スキャンしました (${r.config_elapsed_ms} ms)`);
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  $("btn-add-shelf").addEventListener("click", async () => {
+    const dir = $("inp-shelf-dir").value.trim();
+    if (!dir) return;
+    try {
+      const r = await api("/v1/mods/shelf/config", "POST", { add_shelf_dir: dir, rescan: true });
+      $("inp-shelf-dir").value = "";
+      renderShelf(r);
+      toast(`本棚追加完了 (${r.config_elapsed_ms} ms)`);
+    } catch (err) { toast("Error: " + err.message); }
+  });
+
+  document.body.addEventListener("click", async (e) => {
+    const pinBtn = e.target.closest("[data-pin-act]");
+    if (pinBtn) {
+      const action = pinBtn.getAttribute("data-pin-act");
+      const mod_id = pinBtn.getAttribute("data-mid");
+      try {
+        const r = await api("/v1/mods/pin", "POST", { mod_id, action });
+        renderShelf(r);
+        toast(`${action}: ${mod_id} (${r.switch_elapsed_ms} ms)`);
+      } catch (err) { toast("Error: " + err.message); }
+      return;
+    }
+    const delBtn = e.target.closest("[data-del-chunk]");
+    if (delBtn) {
+      const chunk_id = delBtn.getAttribute("data-del-chunk");
+      try {
+        await api("/v1/crystallized/delete", "POST", { chunk_id });
+        toast(`忘却完了: ${chunk_id}`);
+        renderVault(await api("/v1/crystallized"));
+      } catch (err) { toast("Error: " + err.message); }
+      return;
+    }
+    const tuneBtn = e.target.closest("[data-tune-act]");
+    if (tuneBtn) {
+      const act = tuneBtn.getAttribute("data-tune-act");
+      const mid = tuneBtn.getAttribute("data-mid");
+      const card = tuneBtn.closest("[data-mixer-mod]");
+      const alphaInp = card ? card.querySelector("[data-mix-alpha]") : null;
+      const cvecInp = card ? card.querySelector("[data-mix-cvec]") : null;
+      const body = { mod_id: mid };
+      if (act === "reset") {
+        body.reset_default = true;
+        body.persist = true;
+      } else {
+        if (alphaInp) body.alpha = Number(alphaInp.value);
+        if (cvecInp) body.cvec_weight = Number(cvecInp.value);
+        body.persist = (act === "save");
+      }
+      try {
+        const r = await api("/v1/mods/tune", "POST", body);
+        mixerInteractingUntil = 0;
+        updateBudgetMeterUI(r.combined_lora_alpha, r.budget_status);
+        toast(
+          act === "reset"
+            ? `Reset ${mid} (${r.elapsed_ms} ms)`
+            : (act === "save" ? `Saved ${mid} to manifest.json (${r.elapsed_ms} ms)` : `Live preview ${mid} (${r.elapsed_ms} ms)`)
+        );
+        refreshAll();
+      } catch (err) { toast("Tune Error: " + err.message); }
+    }
+  });
+
+  // Live slider feedback + instant <1ms preview on change
+  document.body.addEventListener("input", (e) => {
+    const aInp = e.target.closest("[data-mix-alpha]");
+    const cInp = e.target.closest("[data-mix-cvec]");
+    if (!aInp && !cInp) return;
+    mixerInteractingUntil = Date.now() + 4000;
+    if (aInp) {
+      const mid = aInp.getAttribute("data-mix-alpha");
+      const vEl = document.querySelector(`[data-val-alpha="${CSS.escape(mid)}"]`);
+      if (vEl) vEl.textContent = Number(aInp.value).toFixed(2);
+      const allA = Array.from(document.querySelectorAll("[data-mix-alpha]")).reduce((acc, el) => acc + Number(el.value), 0);
+      updateBudgetMeterUI(allA, null);
+    }
+    if (cInp) {
+      const mid = cInp.getAttribute("data-mix-cvec");
+      const vEl = document.querySelector(`[data-val-cvec="${CSS.escape(mid)}"]`);
+      if (vEl) vEl.textContent = Number(cInp.value).toFixed(3);
+    }
+  });
+
+  document.body.addEventListener("change", async (e) => {
+    const aInp = e.target.closest("[data-mix-alpha]");
+    const cInp = e.target.closest("[data-mix-cvec]");
+    if (!aInp && !cInp) return;
+    const mid = (aInp || cInp).getAttribute(aInp ? "data-mix-alpha" : "data-mix-cvec");
+    const card = (aInp || cInp).closest("[data-mixer-mod]");
+    const body = { mod_id: mid, persist: false };
+    const alphaEl = card ? card.querySelector("[data-mix-alpha]") : null;
+    const cvecEl = card ? card.querySelector("[data-mix-cvec]") : null;
+    if (alphaEl) body.alpha = Number(alphaEl.value);
+    if (cvecEl) body.cvec_weight = Number(cvecEl.value);
+    try {
+      const r = await api("/v1/mods/tune", "POST", body);
+      updateBudgetMeterUI(r.combined_lora_alpha, r.budget_status);
+      toast(`Live tune ${mid.split(".").pop()} (${r.elapsed_ms} ms)`);
+    } catch (err) { toast("Tune Error: " + err.message); }
+  });
+
+  $("btn-normalize-budget").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/mods/tune", "POST", { normalize_two_slot_budget: true, target_budget: 1.00, persist: false });
+      mixerInteractingUntil = 0;
+      toast(`Normalized 2-Slot Σα=${Number(r.combined_lora_alpha).toFixed(2)} (${r.elapsed_ms} ms)`);
+      refreshAll();
+    } catch (err) { toast("Normalize Error: " + err.message); }
+  });
+
+  async function switchCoreProfile(targetProfile) {
+    if (busyCoreSwitch) return;
+    busyCoreSwitch = true;
+    if (lastStatusCache) renderCoreSwitcher(lastStatusCache);
+    try {
+      const r = await api("/v1/core/switch_profile", "POST", { core_profile: targetProfile, persist_config: true });
+      if (r.noop) {
+        toast(`Already on ${r.core_profile} (${r.active_core_family})`);
+      } else {
+        toast(`Switched to ${r.core_profile} (${r.active_core_family}) in ${Math.round(r.elapsed_ms)} ms`);
+      }
+      await refreshAll();
+    } catch (err) {
+      toast("Core Switch Error: " + err.message);
+    } finally {
+      busyCoreSwitch = false;
+      if (lastStatusCache) renderCoreSwitcher(lastStatusCache);
+    }
+  }
+  $("btn-core-balanced").addEventListener("click", () => switchCoreProfile("balanced"));
+  $("btn-core-ultraslim").addEventListener("click", () => switchCoreProfile("ultra-slim"));
+
+  // Drag & Drop .aimod.zip Pure-Data Quarantine Importer
+  const dropzone = $("aimod-dropzone");
+  const fileInp = $("inp-aimod-zip");
+  const impBanner = $("import-result-banner");
+
+  function setImportBanner(ok, html) {
+    impBanner.className = "import-alert " + (ok ? "ok" : "err");
+    impBanner.innerHTML = html;
+  }
+
+  async function handleAimodZipFile(file) {
+    if (!file) return;
+    if (file.size > 64 * 1024 * 1024) {
+      setImportBanner(false, "Blocked: Archive exceeds 64 MB size limit.");
+      return;
+    }
+    setImportBanner(true, `<span class="spin"></span>検疫スキャン中: ${esc(file.name)}...`);
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("FileReader failed"));
+        reader.readAsDataURL(file);
+      });
+      const b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : dataUrl;
+      const pinIt = Boolean($("imp-pin").checked);
+      const res = await fetch("/v1/mods/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({
+          filename: file.name,
+          zip_base64: b64,
+          overwrite: true,
+          mount: pinIt,
+          pin: pinIt,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const tag = res.status === 403 ? "Blocked by Pure-Data Quarantine (HTTP 403)" : `Import Rejected (HTTP ${res.status})`;
+        setImportBanner(false, `<b>🛡️ ${esc(tag)}</b><br>${esc(data.message || data.error || "Security violation")}`);
+        toast(tag);
+        return;
+      }
+      const fams = (data.supported_core_families || []).map((f) => `<span class="badge b-blend">${esc(f)}</span>`).join(" ");
+      setImportBanner(
+        true,
+        `<b>✅ Pure-Data Verified: ${esc(data.display_name)}</b><br>` +
+        `${esc(data.mod_id)} · ${esc(data.file_count)} files · ${esc(data.total_size_mb)} MB · ${fams}`
+      );
+      toast(`Imported ${data.mod_id} (${data.file_count} files)`);
+      refreshAll();
+    } catch (err) {
+      setImportBanner(false, `<b>Import Error</b>: ${esc(err.message)}`);
+      toast("Import Error: " + err.message);
+    }
+  }
+
+  dropzone.addEventListener("click", () => fileInp.click());
+  dropzone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInp.click(); } });
+  fileInp.addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) handleAimodZipFile(f);
+    fileInp.value = "";
+  });
+  dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("dragover");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) handleAimodZipFile(f);
+  });
+
+  $("btn-compile").addEventListener("click", async () => {
+    const source_path = $("cmp-src").value.trim();
+    if (!source_path) { toast("ソースパスを入力してください"); return; }
+    try {
+      const r = await api("/v1/mods/compile", "POST", {
+        source_path,
+        mod_id: $("cmp-id").value.trim() || null,
+        display_name: $("cmp-name").value.trim() || null,
+        override_mode: $("cmp-override").value,
+        mount: $("cmp-mount").checked,
+      });
+      toast(`Compiled ${r.mod_id} (${r.compile_report.total_chunks} chunks)`);
+      refreshAll();
+    } catch (err) { toast("Compile Error: " + err.message); }
+  });
+
+  $("btn-export-vault").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/crystallized/export", "POST", {
+        domain_or_tag: $("exp-tag").value.trim() || "*",
+        new_mod_id: $("exp-id").value.trim() || null,
+        display_name: $("exp-name").value.trim() || null,
+      });
+      toast(`Exported -> ${r.out_path}`);
+      refreshAll();
+    } catch (err) { toast("Export Error: " + err.message); }
+  });
+
+  async function sendChat() {
+    if (busySend) return;
+    const text = $("chat-input").value.trim();
+    if (!text) return;
+    busySend = true;
+    $("btn-send").disabled = true;
+    $("btn-send").textContent = "推論中...";
+    try {
+      const r = await api("/v1/chat/completions", "POST", {
+        messages: [{ role: "user", content: text }],
+      });
+      $("chat-input").value = "";
+      const meta = r.ek_meta || {};
+      const rec = (meta.auto_recalled_mods || []).length ? ` · 💡${meta.auto_recalled_mods.join(",")}` : "";
+      toast(`${meta.action || "OK"} (${meta.turn_wall_ms ?? 0} ms${rec})`);
+      await refreshAll();
+    } catch (err) {
+      toast("Chat Error: " + err.message);
+    } finally {
+      busySend = false;
+      $("btn-send").disabled = false;
+      $("btn-send").textContent = "送信";
+    }
+  }
+
+  $("btn-send").addEventListener("click", sendChat);
+  $("chat-input").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); sendChat(); }
+  });
+  $("btn-refresh-xray").addEventListener("click", refreshAll);
+  $("btn-refresh-vault").addEventListener("click", async () => {
+    try { renderVault(await api("/v1/crystallized")); } catch (err) { toast("Error: " + err.message); }
+  });
+
+  // ---- Cockpit v2.1: Tab Switching, Auto-Game Pill, Mod Studio & Setup Doctor ----
+  let studioTemplates = [];
+  let studioSeeds = [];
+  let studioLastVal = null;
+  let activeStudioJobId = null;
+  let studioJobTimer = null;
+  let doctorLoadedOnce = false;
+  let studioLoadedOnce = false;
+  let lastDoctorSnippets = {};
+
+  function switchTab(tabName) {
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+    if (tabName === "doctor" && !doctorLoadedOnce) { doctorLoadedOnce = true; loadSetupDoctor(false); }
+    if (tabName === "studio" && !studioLoadedOnce) { studioLoadedOnce = true; loadStudioTemplates(); refreshStudioJobs(); }
+    if (tabName === "translate") { refreshGlossary(); }
+  }
+  $("cockpit-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-tab]");
+    if (btn) switchTab(btn.dataset.tab);
+  });
+
+  $("sel-turbo-mode").addEventListener("change", async (e) => {
+    try {
+      const r = await api("/v1/core/turbo_config", "POST", { speculative_mode: e.target.value });
+      renderTurboPill(r);
+      toast(`⚡ Turbo -> ${r.speculative_mode} (eff=${r.effective_mode}, ${r.elapsed_ms} ms)`);
+    } catch (err) { toast("Turbo Error: " + err.message); }
+  });
+
+  // -- Translate & Glossary Tab --
+  let liveSessId = "cockpit_live_" + Date.now();
+  let ttsQueueLines = [];
+
+  async function refreshGlossary() {
+    try {
+      const r = await api("/v1/glossary");
+      const ents = r.entries || [];
+      $("gl-count-badge").textContent = `${ents.length} terms`;
+      $("gl-tbody").innerHTML = ents.length ? ents.map((e) => `
+        <tr>
+          <td><b>${esc(e.source_term)}</b></td>
+          <td>${esc(e.target_term)}</td>
+          <td><span class="badge b-neutral">${esc(e.direction)}</span></td>
+          <td><span class="badge b-blend">${esc(e.scope)}</span></td>
+          <td><button class="xs danger" data-gl-del="${esc(e.entry_id)}">削除</button></td>
+        </tr>`).join("") : '<tr><td colspan="5" class="muted">用語未登録</td></tr>';
+    } catch (err) { toast("Glossary Error: " + err.message); }
+  }
+
+  $("btn-gl-add").addEventListener("click", async () => {
+    const source_term = $("gl-src").value.trim();
+    const target_term = $("gl-tgt").value.trim();
+    if (!source_term || !target_term) { toast("原文用語と訳語を入力してください"); return; }
+    try {
+      const r = await api("/v1/glossary/upsert", "POST", {
+        source_term, target_term,
+        direction: $("gl-dir").value,
+        scope: $("gl-scope").value.trim() || "global",
+      });
+      $("gl-src").value = ""; $("gl-tgt").value = "";
+      toast(`用語登録完了 (${r.elapsed_ms} ms)`);
+      refreshGlossary();
+    } catch (err) { toast("Upsert Error: " + err.message); }
+  });
+
+  $("btn-gl-refresh").addEventListener("click", refreshGlossary);
+  $("btn-gl-export").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/glossary/export_aimod", "POST", {
+        scope: $("gl-exp-scope").value.trim() || "global",
+        register_to_shelf: true,
+      });
+      toast(`Exported ${r.folder_name} (${r.entry_count} terms)`);
+      refreshAll();
+    } catch (err) { toast("Export Glossary Error: " + err.message); }
+  });
+
+  document.body.addEventListener("click", async (e) => {
+    const gdel = e.target.closest("[data-gl-del]");
+    if (!gdel) return;
+    try {
+      await api("/v1/glossary/delete", "POST", { entry_id: gdel.getAttribute("data-gl-del") });
+      toast("用語を削除しました");
+      refreshGlossary();
+    } catch (err) { toast("Delete Error: " + err.message); }
+  });
+
+  $("btn-tr-run").addEventListener("click", async () => {
+    const text = $("tr-input").value.trim();
+    if (!text) return;
+    const scopes = $("tr-scopes").value.split(",").map((s) => s.trim()).filter(Boolean);
+    $("btn-tr-run").disabled = true;
+    try {
+      const r = await api("/v1/translate", "POST", {
+        text,
+        source_lang: "auto",
+        target_lang: $("tr-target").value,
+        style_mode: $("tr-style").value,
+        scopes: scopes.length ? scopes : ["global"],
+      });
+      $("tr-output").textContent = r.translated_text || "";
+      $("tr-stats").textContent = `TTFT ${r.ttft_ms}ms · ${r.throughput_tok_s} tok/s · Glossary ${(r.glossary_hits || []).length} hits (${r.glossary_scan_ms}ms) · Turbo:${r.turbo_used}`;
+      $("tr-meta-badge").textContent = `${r.direction} · Σα=${r.combined_lora_alpha ?? 0}`;
+    } catch (err) { toast("Translate Error: " + err.message); }
+    finally { $("btn-tr-run").disabled = false; }
+  });
+
+  async function sendLiveChunk(chunkText, isEnd, doReset) {
+    const scopes = $("tr-scopes").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const r = await api("/v1/translate/session", "POST", {
+      session_id: liveSessId,
+      chunk_text: chunkText,
+      target_lang: $("tr-target").value === "en" ? "en" : "ja",
+      scopes: scopes.length ? scopes : ["global"],
+      is_utterance_end: Boolean(isEnd),
+      reset: Boolean(doReset),
+    });
+    $("tr-src-buf").textContent = `Source Buffer: ${r.source_buffer || "(empty)"}`;
+    $("tr-cap-commit").textContent = r.committed_text || "";
+    $("tr-cap-prov").textContent = r.provisional_text || (isEnd ? "" : "");
+    if (r.tts_commit_delta) {
+      ttsQueueLines.push(`[#${r.chunk_index}] ${r.tts_commit_delta}`);
+      $("tr-tts-log").textContent = ttsQueueLines.join("\n");
+    }
+    return r;
+  }
+
+  $("btn-tr-chunk").addEventListener("click", async () => {
+    const txt = $("tr-chunk-inp").value.trim();
+    if (!txt) return;
+    try { await sendLiveChunk(txt, false, false); $("tr-chunk-inp").value = ""; }
+    catch (err) { toast("Session Error: " + err.message); }
+  });
+  $("btn-tr-end").addEventListener("click", async () => {
+    try { await sendLiveChunk($("tr-chunk-inp").value.trim(), true, false); $("tr-chunk-inp").value = ""; }
+    catch (err) { toast("Session Error: " + err.message); }
+  });
+  $("btn-tr-sess-reset").addEventListener("click", async () => {
+    ttsQueueLines = [];
+    $("tr-tts-log").textContent = "(no TTS commits yet)";
+    $("tr-cap-commit").textContent = ""; $("tr-cap-prov").textContent = "待機中...";
+    $("tr-src-buf").textContent = "Source Buffer: (empty)";
+    try { await sendLiveChunk("", false, true); } catch (_) {}
+  });
+  $("btn-tr-sim4").addEventListener("click", async () => {
+    const chunks = [
+      ["We decided not to", false],
+      ["cancel the deployment", false],
+      ["until the security audit", false],
+      ["is fully approved.", true],
+    ];
+    ttsQueueLines = [];
+    $("tr-tts-log").textContent = "(running 4-chunk simulation...)";
+    $("btn-tr-sim4").disabled = true;
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        await sendLiveChunk(chunks[i][0], chunks[i][1], i === 0);
+      }
+      toast("4-Chunk Live Meeting simulation complete!");
+    } catch (err) { toast("Sim Error: " + err.message); }
+    finally { $("btn-tr-sim4").disabled = false; }
+  });
+
+  // -- Stage-18: Screen OCR & 3D-HUD Bus Inspector --
+  async function refreshOcrWindows() {
+    try {
+      const r = await api("/v1/perception/windows");
+      const sel = $("ocr-win-sel");
+      const cur = sel.value || "foreground";
+      const opts = ['<option value="foreground">Active Foreground Window</option>', '<option value="screen">Full Primary Screen</option>'];
+      (r.windows || []).slice(0, 20).forEach((w) => {
+        const lbl = `${w.process_name || "app"}: ${(w.title_redacted || "").slice(0, 42)} [${(w.bbox || []).join(",")}]`;
+        opts.push(`<option value="${esc(String(w.hwnd))}">${esc(lbl)}</option>`);
+      });
+      sel.innerHTML = opts.join("");
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+      toast(`Visible windows: ${r.count} (${r.elapsed_ms} ms)`);
+    } catch (err) { toast("Window Scan Error: " + err.message); }
+  }
+
+  async function refreshHudRecent() {
+    try {
+      const r = await api("/v1/hud/recent?limit=8");
+      const evs = r.events || [];
+      $("hud-recent-list").textContent = evs.length ? evs.slice().reverse().map((ev) => {
+        const spk = ev.speaker_label ? `[${ev.speaker_label}] ` : "";
+        return `${ev.event_id} · ${ev.emotion_hint} · bbox=${JSON.stringify(ev.source_bbox)} gaze=${JSON.stringify(ev.gaze_target_xy)}\n  ${spk}${ev.committed_text || ev.provisional_text || "(empty)"}`;
+      }).join("\n") : "(no HUD events yet)";
+    } catch (err) { toast("HUD Bus Error: " + err.message); }
+  }
+
+  $("btn-ocr-wins").addEventListener("click", refreshOcrWindows);
+  $("btn-hud-refresh").addEventListener("click", refreshHudRecent);
+  $("btn-hud-clear").addEventListener("click", async () => {
+    try { await api("/v1/hud/clear", "POST", {}); refreshHudRecent(); toast("HUD events cleared"); }
+    catch (err) { toast("HUD Clear Error: " + err.message); }
+  });
+  $("btn-ocr-translate").addEventListener("click", async () => {
+    $("btn-ocr-translate").disabled = true;
+    try {
+      const scopes = $("tr-scopes").value.split(",").map((s) => s.trim()).filter(Boolean);
+      const r = await api("/v1/perception/translate_query", "POST", {
+        window_query: $("ocr-win-sel").value || "foreground",
+        region_hint: $("ocr-region").value || "auto",
+        speaker_hint: $("ocr-speaker").value.trim(),
+        target_lang: $("tr-target").value === "en" ? "en" : "ja",
+        style_mode: $("tr-style").value,
+        scopes: scopes.length ? scopes : ["global"],
+        emit_hud: true,
+      });
+      const blk = r.selected_block || {};
+      const tr = r.translation || {};
+      $("ocr-result").textContent = `[${blk.region_tag || "?"} ${JSON.stringify(blk.bbox || [])}] ${tr.translated_text || ""} (${r.total_wall_ms} ms, OCR ${r.ocr_ms} ms)`;
+      refreshHudRecent();
+    } catch (err) { toast("OCR Translate Error: " + err.message); }
+    finally { $("btn-ocr-translate").disabled = false; }
+  });
+
+  function renderLipSyncBars(env) {
+    const box = $("voice-lipsync-bars");
+    if (!env || !env.length) { box.innerHTML = `<span class="muted" style="font-size:11px;">(no envelope frames)</span>`; return; }
+    const maxBars = 64;
+    const step = Math.max(1, Math.floor(env.length / maxBars));
+    const bars = [];
+    for (let i = 0; i < env.length && bars.length < maxBars; i += step) {
+      const pct = Math.max(8, Math.min(100, Math.round((Number(env[i]) || 0) * 100)));
+      bars.push(`<div style="flex:1;min-width:2px;height:${pct}%;background:var(--accent);border-radius:2px 2px 0 0;opacity:0.9;"></div>`);
+    }
+    box.innerHTML = bars.join("");
+  }
+
+  async function refreshVoiceStatus() {
+    try {
+      const r = await api("/v1/voice/status?probe_voices=1");
+      const dev = r.audio_devices || {};
+      const langs = (r.available_stt_langs || []).join(", ") || "-";
+      const vCnt = (r.available_tts_voices || []).length;
+      $("voice-engine-meta").textContent =
+        `STT=${r.stt_backend} [${langs}] · TTS=${r.tts_backend} (${vCnt} voices) · In=${dev.input_count || 0} Out=${dev.output_count || 0} · Cap=${r.capture_active ? "ON" : "OFF"}`;
+    } catch (err) { toast("Voice Status Error: " + err.message); }
+  }
+
+  $("btn-voice-status").addEventListener("click", refreshVoiceStatus);
+  $("btn-voice-stop").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/voice/tts/stop", "POST", {});
+      $("voice-tts-meta").textContent = `TTS Stopped / Barge-In flushed=${r.flushed_items} queue=${r.tts_queue_depth}`;
+      toast("TTS Barge-In Stop executed");
+    } catch (err) { toast("TTS Stop Error: " + err.message); }
+  });
+  $("btn-voice-tts-preview").addEventListener("click", async () => {
+    const txt = $("voice-tts-input").value.trim() || "星明りの灯台には共鳴結晶が3個必要だよ。";
+    $("btn-voice-tts-preview").disabled = true;
+    try {
+      const r = await api("/v1/voice/tts/speak", "POST", {
+        text: txt,
+        lang: $("voice-tts-lang").value || "auto",
+        play_audio: false,
+        include_wav_base64: false,
+        emit_hud: true,
+      });
+      renderLipSyncBars(r.rms_envelope_50hz || []);
+      $("voice-tts-meta").textContent =
+        `${r.voice_name} (${r.voice_lang}) · ${r.duration_ms} ms audio · synth=${r.tts_ms} ms · frames=${(r.rms_envelope_50hz || []).length} · peak=${r.peak_dbfs} dBFS · HUD=${r.hud_event_id || "-"}`;
+      refreshHudRecent();
+    } catch (err) { toast("TTS Preview Error: " + err.message); }
+    finally { $("btn-voice-tts-preview").disabled = false; }
+  });
+
+  async function refreshSchedulerStatus() {
+    try {
+      const s = await api("/v1/scheduler/status");
+      const lastMs = s.last_preempt_latency_ms ? `${s.last_preempt_latency_ms} ms` : "- ms";
+      $("v06-preempt-badge").textContent = `Preempt: ${s.preempt_count || 0} (last ${lastMs} · P0=${s.p0_count || 0} P2=${s.p2_count || 0})`;
+    } catch (err) { toast("Scheduler Status Error: " + err.message); }
+  }
+  $("btn-sched-status").addEventListener("click", refreshSchedulerStatus);
+  $("btn-v06-stream-test").addEventListener("click", async () => {
+    const prompt = $("voice-tts-input").value.trim() || "星明りの灯台について、3文で分かりやすく教えて。";
+    $("btn-v06-stream-test").disabled = true;
+    try {
+      const r = await api("/v1/voice/speak_stream", "POST", {
+        prompt,
+        lang: $("voice-tts-lang").value || "auto",
+        priority: "p0",
+        max_new_tokens: 120,
+        play_audio: false,
+        emit_hud: true,
+      });
+      const fa = r.first_audio_ready_ms != null ? `${r.first_audio_ready_ms} ms` : "- ms";
+      $("v06-first-audio-badge").textContent = `1st-Audio: ${fa} (${r.speedup_vs_full_wait || 0}x)`;
+      $("voice-tts-meta").textContent =
+        `[v0.6 Stream] utt=${r.utterance_id} · chunks=${r.chunks_count} · 1st-audio=${fa} · total=${r.total_generation_ms} ms · ${r.full_text || ""}`;
+      refreshSchedulerStatus();
+      refreshHudRecent();
+    } catch (err) { toast("Stream TTS Error: " + err.message); }
+    finally { $("btn-v06-stream-test").disabled = false; }
+  });
+
+  $("chk-auto-game").addEventListener("change", async (e) => {
+    try {
+      const r = await api("/v1/core/auto_game_config", "POST", { enabled: e.target.checked });
+      renderAutoGamePill(r);
+      toast(`Auto-Game Mode -> ${r.enabled ? "ON" : "OFF"}`);
+    } catch (err) { toast("Auto-Game Error: " + err.message); }
+  });
+
+  // -- Setup Doctor Tab --
+  async function loadSetupDoctor(forceRefresh) {
+    try {
+      const d = await api(`/v1/system/doctor${forceRefresh ? "?refresh=1" : ""}`);
+      const ov = d.overall_status || "degraded";
+      const badge = $("doc-overall-badge");
+      badge.className = "badge " + (ov === "healthy" ? "b-auto" : (ov === "degraded" ? "b-evict" : "b-warn"));
+      badge.textContent = ov.toUpperCase();
+      $("doc-elapsed").textContent = `${d.elapsed_ms ?? 0} ms`;
+      const ch = d.checks || {};
+      const cards = [
+        { key: "npu_silicon", title: "1. NPU Silicon & OpenVINO" },
+        { key: "dual_core_models", title: "2. Dual-Core Models & .blob Cache" },
+        { key: "mods_and_vault", title: "3. ModShelf & Crystallized Vault" },
+        { key: "upstream_and_privacy", title: "4. Upstream & Tier3 PII Guard" },
+        { key: "agent_integrations", title: "5. Agent & SDK Readiness" },
+        { key: "auto_game_watcher", title: "6. Auto-Game Watcher (3D Coexist)" },
+      ];
+      $("doc-cards-grid").innerHTML = cards.map((c) => {
+        const it = ch[c.key] || { status: "warn", summary: "N/A" };
+        const stCls = it.status === "ok" ? "st-ok" : (it.status === "warn" ? "st-warn" : "st-error");
+        const bCls = it.status === "ok" ? "b-auto" : (it.status === "warn" ? "b-evict" : "b-warn");
+        return `
+        <div class="doc-card ${stCls}">
+          <div class="mod-top"><b>${esc(c.title)}</b><span class="badge ${bCls}">${esc((it.status || "").toUpperCase())}</span></div>
+          <div class="muted" style="color:var(--text);">${esc(it.summary || "")}</div>
+        </div>`;
+      }).join("");
+      lastDoctorSnippets = d.snippets || {};
+      $("doc-snippets-grid").innerHTML = Object.entries(lastDoctorSnippets).map(([k, s]) => `
+        <div class="snip-card">
+          <div class="mod-top"><b>${esc(s.title || k)}</b><button class="xs primary" data-copy-snip="${esc(k)}">Copy</button></div>
+          <pre class="snip-code">${esc(s.code || "")}</pre>
+        </div>`).join("");
+    } catch (err) { toast("Doctor Error: " + err.message); }
+  }
+
+  $("btn-doc-refresh").addEventListener("click", () => loadSetupDoctor(true));
+  $("btn-doc-rescan").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/system/doctor/action", "POST", { action: "rescan_shelf" });
+      toast(`ModShelf rescanned (${r.shelf_mod_count} mods, ${r.elapsed_ms} ms)`);
+      loadSetupDoctor(false); refreshAll();
+    } catch (err) { toast("Action Error: " + err.message); }
+  });
+  $("btn-doc-hermes").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/system/doctor/action", "POST", { action: "ensure_hermes_profile", dry_run: false });
+      toast(`Hermes engram-local synced (protected profiles unchanged)`);
+      loadSetupDoctor(false);
+    } catch (err) { toast("Hermes Action Error: " + err.message); }
+  });
+  document.body.addEventListener("click", async (e) => {
+    const cpBtn = e.target.closest("[data-copy-snip]");
+    if (!cpBtn) return;
+    const key = cpBtn.getAttribute("data-copy-snip");
+    const code = (lastDoctorSnippets[key] || {}).code || "";
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(code);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = code; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+      }
+      toast(`Copied snippet: ${key}`);
+    } catch (err) { toast("Copy failed: " + err.message); }
+  });
+
+  // -- Mod Studio Tab --
+  function readSeedsFromDom() {
+    return Array.from(document.querySelectorAll("[data-seed-idx]")).map((el) => ({
+      user: el.querySelector("[data-sf='user']").value,
+      verified_facts: el.querySelector("[data-sf='facts']").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+      assistant_target: el.querySelector("[data-sf='target']").value,
+      assistant_neutral_contrast: el.querySelector("[data-sf='neutral']").value,
+    }));
+  }
+
+  function renderStudioSeeds() {
+    $("st-seed-cnt").textContent = String(studioSeeds.length);
+    const vrMap = {};
+    if (studioLastVal && Array.isArray(studioLastVal.seed_results)) {
+      for (const r of studioLastVal.seed_results) vrMap[r.index] = r;
+    }
+    $("st-seeds-list").innerHTML = studioSeeds.map((s, idx) => {
+      const vr = vrMap[idx];
+      const cls = vr ? (vr.ok ? "seed-ok" : "seed-err") : "";
+      const toks = vr ? [
+        ...(vr.required_fact_tokens || []).filter((t) => !(vr.missing_fact_tokens || []).includes(t)).map((t) => `<span class="tok-ok">${esc(t)}</span>`),
+        ...(vr.missing_fact_tokens || []).map((t) => `<span class="tok-miss">MISSING:${esc(t)}</span>`),
+      ].join(" ") : "";
+      const stBadge = vr ? `<span class="badge ${vr.ok ? "b-auto" : "b-warn"}">${esc(vr.ok ? "OK" : vr.reason)}</span>` : "";
+      return `
+      <div class="seed-card ${cls}" data-seed-idx="${idx}">
+        <div class="mod-top">
+          <b>Seed #${idx + 1}</b>
+          <div style="display:flex;gap:5px;align-items:center;">${stBadge}<button class="xs danger" data-rm-seed="${idx}">削除</button></div>
+        </div>
+        ${toks ? `<div style="display:flex;flex-wrap:wrap;gap:4px;">${toks}</div>` : ""}
+        <input data-sf="user" type="text" placeholder="User prompt" value="${esc(s.user || "")}">
+        <textarea data-sf="facts" class="studio-ta" rows="2" placeholder="verified_facts (1行1件・型番や数値は target 内に完全一致必須)">${esc((s.verified_facts || []).join("\n"))}</textarea>
+        <textarea data-sf="target" class="studio-ta" rows="2" placeholder="assistant_target">${esc(s.assistant_target || "")}</textarea>
+        <textarea data-sf="neutral" class="studio-ta" rows="1" placeholder="assistant_neutral_contrast (任意)">${esc(s.assistant_neutral_contrast || "")}</textarea>
+      </div>`;
+    }).join("") || '<div class="muted">Seed Examples がありません。テンプレートを読み込むか + Add Seed を押してください。</div>';
+  }
+
+  function buildStudioDraftPayload() {
+    studioSeeds = readSeedsFromDom();
+    const kws = $("st-keywords").value.split(",").map((s) => s.trim()).filter(Boolean);
+    return {
+      recipe: {
+        schema_version: "1.0",
+        mod_id: $("st-mod-id").value.trim(),
+        version: "1.0.0",
+        display_name: $("st-display-name").value.trim(),
+        description: $("st-desc").value.trim(),
+        slot_role: $("st-slot-role").value,
+        default_alpha: Number($("st-alpha").value),
+        cvec_weight: Number($("st-cvec").value),
+        override_mode: $("st-override").value,
+        activation: { keywords: kws, min_cosine_sim: 0.25 },
+        knowledge_docs: [],
+        voice_guidelines: { style_name: $("st-display-name").value.trim(), rules: [] },
+        seed_examples: studioSeeds,
+      },
+      knowledge_markdown: $("st-knowledge-md").value,
+    };
+  }
+
+  async function loadStudioTemplates() {
+    try {
+      const r = await api("/v1/studio/recipes");
+      studioTemplates = r.recipes || [];
+      $("st-template-sel").innerHTML = '<option value="">Starter Template...</option>' +
+        studioTemplates.map((t, i) => `<option value="${i}">${esc(t.display_name)} (${esc(t.slot_role)})</option>`).join("");
+      if (studioTemplates.length && !studioSeeds.length) applyStudioTemplate(0);
+    } catch (err) { toast("Templates Error: " + err.message); }
+  }
+
+  function applyStudioTemplate(idx) {
+    const t = studioTemplates[idx];
+    if (!t || !t.recipe) return;
+    const r = t.recipe;
+    $("st-mod-id").value = r.mod_id || "";
+    $("st-display-name").value = r.display_name || "";
+    $("st-slot-role").value = r.slot_role || "base_lang";
+    $("st-alpha").value = String(r.default_alpha ?? 0.85);
+    $("st-cvec").value = String(r.cvec_weight ?? 0.06);
+    $("st-override").value = r.override_mode || "blend";
+    $("st-keywords").value = ((r.activation || {}).keywords || []).join(", ");
+    $("st-desc").value = r.description || "";
+    studioSeeds = (r.seed_examples || []).map((x) => ({ ...x }));
+    studioLastVal = null;
+    $("st-val-box").className = "import-alert";
+    renderStudioSeeds();
+    toast(`Loaded template: ${r.display_name}`);
+  }
+
+  $("btn-st-load-tpl").addEventListener("click", () => {
+    const v = $("st-template-sel").value;
+    if (v !== "") applyStudioTemplate(Number(v));
+  });
+  $("btn-st-add-seed").addEventListener("click", () => {
+    studioSeeds = readSeedsFromDom();
+    studioSeeds.push({ user: "", verified_facts: [], assistant_target: "", assistant_neutral_contrast: "" });
+    renderStudioSeeds();
+  });
+  $("st-seeds-list").addEventListener("click", (e) => {
+    const rm = e.target.closest("[data-rm-seed]");
+    if (!rm) return;
+    studioSeeds = readSeedsFromDom();
+    studioSeeds.splice(Number(rm.getAttribute("data-rm-seed")), 1);
+    studioLastVal = null;
+    renderStudioSeeds();
+  });
+
+  async function validateStudioNow() {
+    const payload = buildStudioDraftPayload();
+    const res = await api("/v1/studio/validate", "POST", payload);
+    studioLastVal = res;
+    renderStudioSeeds();
+    const box = $("st-val-box");
+    const warns = (res.warnings || []).map((w) => `<div style="color:var(--amber);">WARN: ${esc(w)}</div>`).join("");
+    if (res.valid) {
+      box.className = "import-alert ok";
+      box.innerHTML = `<b>Validation PASSED (${res.seed_count} seeds, ${res.elapsed_ms} ms)</b>${warns}`;
+    } else {
+      box.className = "import-alert err";
+      box.innerHTML = `<b>Validation FAILED</b><br>${(res.errors || []).map((x) => esc(x)).join("<br>")}${warns}`;
+    }
+    return res;
+  }
+  $("btn-st-validate").addEventListener("click", async () => {
+    try { await validateStudioNow(); } catch (err) { toast("Validate Error: " + err.message); }
+  });
+
+  function renderStudioJob(job) {
+    if (!job) return;
+    const b = $("st-job-status-badge");
+    b.className = "badge " + (job.status === "completed" ? "b-auto" : (job.status === "failed" ? "b-warn" : "b-evict"));
+    b.textContent = `${job.status} (${job.progress_pct ?? 0}%)`;
+    $("st-job-title").textContent = `${job.display_name || job.mod_id} [${job.backend}]`;
+    $("st-job-phase").textContent = `${job.phase} · ${job.elapsed_s ?? 0}s`;
+    $("st-job-bar").style.width = `${Math.min(100, Number(job.progress_pct ?? 0))}%`;
+    const v = job.verification;
+    $("st-job-gates").innerHTML = v ? [
+      `<span class="badge b-auto">Pure-Data:${v.gate1_pure_data_ok ? "OK" : "NG"}</span>`,
+      `<span class="badge b-auto">0-WAL/SHM:${v.gate2_zero_wal_shm_ok ? "OK" : "NG"}</span>`,
+      `<span class="badge b-auto">Finite(${v.gate3_tensors_checked}):${v.gate3_finite_tensors_ok ? "OK" : "NG"}</span>`,
+      `<span class="badge b-auto">0-Leak:${v.gate4_zero_leak_json_ok ? "OK" : "NG"}</span>`,
+    ].join("") : "";
+    $("st-job-logs").textContent = (job.logs || []).join("\n") || "Waiting for logs...";
+  }
+
+  async function refreshStudioJobs() {
+    try {
+      const r = await api("/v1/studio/jobs");
+      const jobs = r.jobs || [];
+      $("st-jobs-history").innerHTML = jobs.length ? jobs.map((j) => `
+        <div class="mod-card">
+          <div class="mod-top"><span class="mod-name">${esc(j.mod_id)} (${esc(j.backend)})</span><span class="badge ${j.status === "completed" ? "b-auto" : (j.status === "failed" ? "b-warn" : "b-evict")}">${esc(j.status)}</span></div>
+          <div class="mod-id">${esc(j.job_id)} · ${esc(j.elapsed_s)}s</div>
+        </div>`).join("") : '<span class="muted">履歴なし</span>';
+      if (activeStudioJobId) {
+        const cur = jobs.find((x) => x.job_id === activeStudioJobId);
+        if (cur) {
+          renderStudioJob(cur);
+          if (cur.status === "completed" || cur.status === "failed") {
+            clearInterval(studioJobTimer); studioJobTimer = null; activeStudioJobId = null;
+            toast(`Studio Job ${cur.status}: ${cur.mod_id}`);
+            refreshAll();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function launchStudioJob(backend) {
+    try {
+      const v = await validateStudioNow();
+      if (!v.valid) { toast("Fix validation errors before forging"); return; }
+      const payload = buildStudioDraftPayload();
+      payload.backend = backend;
+      payload.expand_count = Number($("st-expand").value);
+      payload.train_steps = Number($("st-steps").value);
+      payload.install_shelf = Boolean($("st-install-shelf").checked);
+      const r = await api("/v1/studio/jobs", "POST", payload);
+      activeStudioJobId = r.job.job_id;
+      renderStudioJob(r.job);
+      toast(`Started ${backend} forge job: ${activeStudioJobId}`);
+      if (studioJobTimer) clearInterval(studioJobTimer);
+      studioJobTimer = setInterval(refreshStudioJobs, 900);
+      refreshStudioJobs();
+    } catch (err) { toast("Forge Error: " + err.message); }
+  }
+  $("btn-st-forge-cpu").addEventListener("click", () => launchStudioJob("cpu-fast"));
+  $("btn-st-forge-b70").addEventListener("click", () => launchStudioJob("b70-ssh"));
+  $("btn-st-refresh-jobs").addEventListener("click", refreshStudioJobs);
+
+  $("btn-st-export-colab").addEventListener("click", async () => {
+    try {
+      const v = await validateStudioNow();
+      if (!v.valid) { toast("Fix validation errors before exporting"); return; }
+      const payload = buildStudioDraftPayload();
+      const r = await api("/v1/studio/export_colab_bundle", "POST", payload);
+      const bin = atob(r.zip_base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/zip" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = r.filename || "colab_bundle.zip";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast(`Exported Colab bundle: ${r.filename} (${Math.round(r.size_bytes / 1024)} KB)`);
+    } catch (err) { toast("Export Error: " + err.message); }
+  });
+
+  refreshAll();
+  setInterval(() => { if ($("chk-poll").checked && !busySend) refreshAll(); }, 2500);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1976 @@
+"""Zero-HTTP Direct LocalCoreInterface Adapter connecting HostRouterFSM to IEngineBackend.
+
+Directly bridges HostRouterFSM <-> OpenVINOEngineBackend (NPU/GPU) or any IEngineBackend
+without HTTP serialization overhead, reusing the verified Stage-1/Stage-1C/Stage-3 prompt,
+JSON coercer, Prompt-Echo shield, and CVec phase-gate policy:
+- decide() -> cvec_phase_gate=False (0-ULP CVec bypass for strict JSON/API triage)
+- synthesize_with_persona() -> cvec_phase_gate=True (surface voice generation)
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator, Sequence
+
+from ek_core.egm_mmap import LookupResult
+from ek_core.engine_hal import EngramInput256, IEngineBackend, OpenVINOEngineBackend, StepOutput, TokenSpan
+from ek_core.slim_db import SearchHit, SlimHybridDB
+
+from .agent_matcher import DelegationRequirement, PrivacyLevel
+from .host_fsm import ActionType, MicroDecisionFrame
+from .openai_core_adapter import (
+    DEFAULT_PERSONA_MODS,
+    _TRIAGE_SYSTEM_PROMPT,
+    contains_prompt_echo,
+    extract_clean_json_object,
+    strip_think_tags,
+)
+
+
+def _char_trigrams(text: str, cap: int = 700) -> set[str]:
+    compact = "".join((text or "")[:cap].lower().split())
+    if len(compact) < 3:
+        return {compact} if compact else set()
+    return {compact[i : i + 3] for i in range(len(compact) - 2)}
+
+
+def _extract_coverage_terms(query_text: str) -> list[str]:
+    """Extract normalized salient query terms (ASCII symbols + Katakana + 2+ Kanji compounds)."""
+    long_terms, _ = SlimHybridDB.extract_fts_query_terms(query_text)
+    short_terms = SlimHybridDB._extract_short_cjk_compounds(query_text, include_decomposed=True)
+    seen: set[str] = set()
+    terms: list[str] = []
+    for raw in (*long_terms, *short_terms):
+        t = raw.strip().lower()
+        if len(t) < 2 or t in seen:
+            continue
+        seen.add(t)
+        terms.append(t)
+    return terms
+
+
+def is_grounded_conceptual_symbol(
+    sym: str,
+    l2_full_low: str,
+    query_terms: Sequence[str],
+) -> bool:
+    """Return True iff `sym` is a pure single-case conceptual snake_case label grounded in L2.
+
+    Resolves false abstentions on conceptual attribute phrases such as `SLOT_SIZE` when all
+    constituent words (`slot`, `size`) and at least one distinct query subject term (e.g. `egm`,
+    `magic`) appear in `l2_full_low`, while strictly preserving 100% blocking of error codes
+    (`ERR_*`), versioned/numeric symbols (`*V99`, `*0x...`), and CamelCase SDK symbols
+    (`ZephyrMesh_AttachFence`, `VeloxSwarmBuffer_Teleport`).
+    """
+    if "_" not in sym or not l2_full_low:
+        return False
+    # 1. No digits (blocks ERR_AFX_9999, BakeLodV99, TeleportQuantum99, CSR_*_0x7A01, etc.)
+    if any(ch.isdigit() for ch in sym):
+        return False
+    # 2. Never exempt synthetic/error code symbols
+    if sym.upper().startswith("ERR_"):
+        return False
+    # 3. Every raw segment must be pure single-case ASCII letters, with >= 2 parts of len >= 3
+    raw_segs = [seg for seg in sym.split("_") if seg]
+    if len(raw_segs) < 2:
+        return False
+    if not all(seg.isascii() and seg.isalpha() and (seg.isupper() or seg.islower()) for seg in raw_segs):
+        return False
+    parts = [p for p in raw_segs if len(p) >= 3]
+    if len(parts) < 2:
+        return False
+    # 4. Every constituent part must appear in L2 evidence
+    part_lows = {p.lower() for p in parts}
+    if not all(p in l2_full_low for p in part_lows):
+        return False
+    # 5. At least one distinct subject/coverage term from user_query must also appear in L2
+    sym_low = sym.lower()
+    raw_lows = {s.lower() for s in raw_segs}
+    for term in query_terms:
+        tl = (term or "").strip().lower()
+        if len(tl) < 2 or tl == sym_low or tl in raw_lows or tl in part_lows:
+            continue
+        if tl in l2_full_low:
+            return True
+    return False
+
+
+_TOP_BULLET_RE = re.compile(r"^(?:\d+\.\s+|[-*]\s+)")
+
+
+def _focus_chunk_content(
+    user_query: str,
+    content: str,
+    *,
+    query_terms: Sequence[str],
+    specific_syms: Sequence[str],
+    uncovered_terms: set[str],
+    is_prohib: bool,
+    max_chars: int,
+) -> str:
+    """Generic bullet/section focus filter that trims unrelated sibling bullets from long prose chunks.
+
+    Preserves short chunks (<= 480 chars) and fenced code blocks verbatim so binary layouts,
+    API method signatures, and tables are never broken. For longer bullet/prose chunks, groups
+    each top-level numbered/bullet item with its indented sub-bullets and retains only the
+    heading plus highest-relevance items (preventing 1.7B INT4 attention dilution inside 2K NPU).
+    """
+    if len(content) <= 480 or "```" in content:
+        return content[:max_chars]
+
+    raw_lines = [ln for ln in content.splitlines() if ln.strip()]
+    if len(raw_lines) <= 2:
+        return content[:max_chars]
+
+    # Group heading / top-level bullets with their indented continuation/sub-bullet lines
+    items: list[tuple[bool, str]] = []  # (is_heading, text)
+    for ln in raw_lines:
+        s = ln.lstrip()
+        indent = len(ln) - len(s)
+        if s.startswith("#"):
+            items.append((True, ln))
+        elif indent == 0 and _TOP_BULLET_RE.match(s):
+            items.append((False, ln))
+        elif items and (not items[-1][0]) and (indent > 0 or not _TOP_BULLET_RE.match(s)):
+            # Attach sub-bullet / continuation to current top-level bullet
+            prev_h, prev_txt = items[-1]
+            items[-1] = (prev_h, prev_txt + "\n" + ln)
+        else:
+            items.append((False, ln))
+
+    body_indices = [i for i, (is_h, _) in enumerate(items) if not is_h]
+    if len(body_indices) <= 1:
+        return content[:max_chars]
+
+    spec_low = {s.lower() for s in specific_syms}
+    scores: dict[int, float] = {}
+    for i in body_indices:
+        txt = items[i][1]
+        tl = txt.lower()
+        sc = 0.0
+        for t in query_terms:
+            if t in tl:
+                w = 2.4 if t in spec_low else 1.0
+                if t in uncovered_terms:
+                    w += 1.4
+                sc += w
+        if is_prohib:
+            pm = SlimHybridDB.prohibition_evidence_multiplier("", txt)
+            if pm > 1.0:
+                sc += 5.0 * (pm - 1.0)
+            elif any(c in tl for c in SlimHybridDB._PROHIBITION_DOC_CUES):
+                sc += 1.0
+        scores[i] = sc
+
+    max_body_score = max(scores.values(), default=0.0)
+    if max_body_score <= 0.0:
+        return content[:max_chars]
+
+    # Keep only bullets within a competitive threshold of the strongest bullet in this chunk
+    cutoff_ratio = 0.48 if is_prohib else 0.42
+    kept_indices: list[int] = [i for i, (is_h, _) in enumerate(items) if is_h]
+    ranked_body = sorted(body_indices, key=lambda idx: (scores[idx], -idx), reverse=True)
+    used_chars = sum(len(items[i][1]) + 1 for i in kept_indices)
+    for idx in ranked_body:
+        if scores[idx] < max_body_score * cutoff_ratio and len(kept_indices) > (1 if any(is_h for is_h, _ in items) else 0):
+            continue
+        item_len = len(items[idx][1]) + 1
+        if used_chars + item_len <= max_chars or not any(not items[k][0] for k in kept_indices):
+            kept_indices.append(idx)
+            used_chars += item_len
+
+    kept_indices.sort()
+    focused = "\n".join(items[i][1] for i in kept_indices)
+    return focused[:max_chars]
+
+
+def select_diverse_l2_evidence(
+    user_query: str,
+    l2_evidence: Sequence[SearchHit],
+    *,
+    max_total_chars: int = 3400,
+    max_chunks: int = 5,
+    max_l2_tokens: int | None = None,
+    token_counter: Callable[[str], int] | None = None,
+) -> list[tuple[SearchHit, str]]:
+    """Select non-redundant, query-term-covering L2 chunks within a 2K/4K NPU budget.
+
+    General mechanism (zero query-specific hardcoding):
+    1) For prohibition/negative-constraint queries, ensures chunks with explicit prohibition clauses
+       are prioritized ahead of general overview chunks (defense-in-depth over multi-DB merges).
+    2) Greedily selects complementary chunks from top-6 candidates using Novelty (newly covered
+       query terms) + normalized RRF - MMR redundancy (character 3-gram Jaccard + same-section overlap)
+       so multi-attribute answers sitting in ranks #3-#6 are promoted instead of crowded out.
+    3) Optionally enforces an exact token budget (`max_l2_tokens`) so static-shape 2K NPU buckets
+       never overflow `MAX_PROMPT_LEN`.
+    """
+    candidates = list(l2_evidence[:6])
+    if not candidates:
+        return []
+
+    is_prohib = SlimHybridDB.is_prohibition_query(user_query)
+    if is_prohib:
+        candidates.sort(
+            key=lambda h: float(h.rrf_score) * SlimHybridDB.prohibition_evidence_multiplier(h.title, h.content),
+            reverse=True,
+        )
+
+    query_terms = _extract_coverage_terms(user_query)
+    _, specific_syms = SlimHybridDB.extract_fts_query_terms(user_query)
+    core_subjects = [s.lower() for s in specific_syms] or query_terms[:2]
+    top1_score = max(1e-9, float(candidates[0].rrf_score))
+
+    cand_terms: list[set[str]] = []
+    cand_subj_hits: list[set[str]] = []
+    cand_prox_pairs: list[set[tuple[str, str]]] = []
+    cand_trigrams: list[set[str]] = []
+    cand_doc_prefix: list[str] = []
+    for h in candidates:
+        hay = f"{h.title}\n{h.content}".lower()
+        matched = {t for t in query_terms if t in hay}
+        cand_terms.append(matched)
+        subj_hits = {cs for cs in core_subjects if cs in hay}
+        cand_subj_hits.append(subj_hits)
+        # Track (subject, attribute_term) co-occurrence pairs in the same clause/line so a generic
+        # 2-char Kanji word (e.g. '次元' in '隠れ次元') never falsely saturates '(engram/hook, 次元)'.
+        prox_pairs: set[tuple[str, str]] = set()
+        if core_subjects:
+            for seg in SlimHybridDB._CLAUSE_SPLIT_RE.split(hay):
+                seg_subjs = [cs for cs in core_subjects if cs in seg]
+                if seg_subjs:
+                    for t in matched:
+                        if t in seg:
+                            for cs in seg_subjs:
+                                if t != cs:
+                                    prox_pairs.add((cs, t))
+        cand_prox_pairs.append(prox_pairs)
+        cand_trigrams.append(_char_trigrams(f"{h.title} {h.content}"))
+        cand_doc_prefix.append(h.title.split("::")[0].strip().lower())
+
+    selected_indices: list[int] = [0]
+    covered_terms: set[str] = set(cand_terms[0])
+    covered_prox_pairs: set[tuple[str, str]] = set(cand_prox_pairs[0])
+    remaining: list[int] = list(range(1, len(candidates)))
+    has_anchored_subject = bool(specific_syms) and bool(cand_subj_hits[0])
+
+    # Prohibition early-focus: when top-1 already states an explicit prohibition rule with concrete
+    # enumerated items, avoid appending unrelated overview chunks that list allowed items and cause
+    # 1.7B models to invert positive vs negative rules.
+    top1_prohib_mult = (
+        SlimHybridDB.prohibition_evidence_multiplier(candidates[0].title, candidates[0].content)
+        if is_prohib
+        else 1.0
+    )
+
+    while remaining and len(selected_indices) < max_chunks:
+        if is_prohib and top1_prohib_mult >= 1.4:
+            # Only allow additional chunks that themselves contain explicit prohibition clauses
+            remaining = [
+                idx
+                for idx in remaining
+                if SlimHybridDB.prohibition_evidence_multiplier(candidates[idx].title, candidates[idx].content) >= 1.35
+            ]
+            if not remaining:
+                break
+
+        best_idx: int | None = None
+        best_utility = -1e9
+        for idx in remaining:
+            h = candidates[idx]
+            rel_rrf = float(h.rrf_score) / top1_score
+            new_terms = cand_terms[idx] - covered_terms
+            new_prox = cand_prox_pairs[idx] - covered_prox_pairs
+            # Reject off-topic chunks that mention zero specific query subjects when top-1 is anchored,
+            # UNLESS the candidate brings genuinely uncovered non-stop query terms (e.g. a sibling API table
+            # section whose heading inherits the parent class name from the previous section).
+            if has_anchored_subject and (not cand_subj_hits[idx]) and rel_rrf < 0.85:
+                if not (new_terms and rel_rrf >= 0.45):
+                    continue
+            # If rank-1 already covers query terms and candidate brings zero new terms/pairs with
+            # mediocre RRF (< 0.65), do not pad 2K NPU context with distracting overview tables.
+            # Allow a near-tied high-RRF (>= 0.88) 3rd chunk so full spec sections are not crowded
+            # out by short roadmap summaries that share the same top-level keywords.
+            if (not new_terms) and (not new_prox):
+                if len(selected_indices) >= 3 or rel_rrf < (0.88 if len(selected_indices) == 2 else 0.65):
+                    continue
+            elif len(selected_indices) >= 2 and (not new_prox):
+                has_strong_new_term = any(len(t) >= 3 or any(c.isascii() for c in t) for t in new_terms)
+                if not has_strong_new_term:
+                    continue
+            # Prune low-RRF tail that brings zero uncovered query terms
+            if (rel_rrf < 0.45 and not new_terms and not new_prox) or rel_rrf < 0.22:
+                continue
+
+            tri = cand_trigrams[idx]
+            max_jacc = 0.0
+            for s_idx in selected_indices:
+                s_tri = cand_trigrams[s_idx]
+                union = len(tri | s_tri)
+                if union > 0:
+                    j = len(tri & s_tri) / union
+                    if j > max_jacc:
+                        max_jacc = j
+
+            same_doc_pen = (
+                0.14
+                if (not new_terms and not new_prox and any(cand_doc_prefix[idx] == cand_doc_prefix[s] for s in selected_indices))
+                else 0.0
+            )
+            # Proximity-verified newly covered attribute terms (co-occurring with any query subject)
+            # get full credit without double-counting when multiple subject aliases appear in one clause.
+            new_prox_attrs = {t for _, t in new_prox}
+            prox_gain = min(0.72, len(new_prox_attrs) * 0.24)
+            distant_new = new_terms - new_prox_attrs
+            distant_gain = len(distant_new) * 0.06
+            cov_gain = min(0.85, prox_gain + distant_gain)
+            utility = rel_rrf + cov_gain - 0.35 * max_jacc - same_doc_pen
+            if utility > best_utility:
+                best_utility = utility
+                best_idx = idx
+
+        if best_idx is None:
+            break
+        selected_indices.append(best_idx)
+        covered_terms.update(cand_terms[best_idx])
+        covered_prox_pairs.update(cand_prox_pairs[best_idx])
+        remaining.remove(best_idx)
+
+    def _fit_to_token_budget(prefix: str, text: str, rem_toks: int) -> str:
+        if token_counter is None or max_l2_tokens is None:
+            return text
+        if token_counter(prefix + text) <= rem_toks:
+            return text
+        # Binary search largest character prefix fitting within rem_toks
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if token_counter(prefix + text[:mid]) <= rem_toks:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo]
+
+    out: list[tuple[SearchHit, str]] = []
+    total_chars = 0
+    total_tokens = 0
+    covered_so_far: set[str] = set()
+    for rank_pos, idx in enumerate(selected_indices):
+        h = candidates[idx]
+        char_cap = 1500 if rank_pos < 2 else 850
+        uncov_now = set(query_terms) - covered_so_far
+        snippet = _focus_chunk_content(
+            user_query,
+            h.content,
+            query_terms=query_terms,
+            specific_syms=specific_syms,
+            uncovered_terms=uncov_now,
+            is_prohib=is_prohib,
+            max_chars=char_cap,
+        )
+        if rank_pos >= 1 and (total_chars + len(snippet) > max_total_chars):
+            rem_c = max(0, max_total_chars - total_chars)
+            if rem_c < (260 if rank_pos == 1 else 180):
+                break
+            snippet = snippet[:rem_c]
+
+        if max_l2_tokens is not None and token_counter is not None:
+            header_prefix = f"- [{h.chunk_id} | {h.title}]: "
+            rem_t = max_l2_tokens - total_tokens
+            if rem_t < (200 if rank_pos == 0 else 120):
+                break
+            snippet = _fit_to_token_budget(header_prefix, snippet, rem_t)
+            if not snippet or (rank_pos >= 1 and len(snippet) < 120):
+                break
+            total_tokens += token_counter(header_prefix + snippet)
+
+        out.append((h, snippet))
+        covered_so_far.update(cand_terms[idx])
+        total_chars += len(snippet)
+    return out
+
+
+_TRIAGE_TRIGGER_TOKEN = "<|ek_triage|>"
+_TRIAGE_HEAD_SYSTEM_PROMPT = (
+    "Classify the Tier-0 routing action for the user query using L1_SIGNAL and L2_STATUS."
+)
+_TRIAGE_DELEGATE_FRICTION_MAP: dict[str, float] = {
+    "<|ek_delegate|>": 0.10,
+    "<|ek_delegate_f1|>": 0.42,
+    "<|ek_delegate_f2|>": 0.72,
+    "<|ek_delegate_f3|>": 0.95,
+}
+_TRIAGE_KNOWN_TOKENS: frozenset[str] = frozenset(
+    {
+        "<|ek_ans_grounded|>",
+        "<|ek_ans_direct|>",
+        "<|ek_abstain|>",
+        "<|ek_search_l2|>",
+        "<|ek_ask_user|>",
+        *_TRIAGE_DELEGATE_FRICTION_MAP.keys(),
+    }
+)
+
+
+def _is_strict_json_query(user_query: str) -> bool:
+    low = (user_query or "").lower()
+    if "json" not in low:
+        return False
+    cues = (
+        "jsonのみ",
+        "json のみ",
+        "jsonだけ",
+        "json だけ",
+        "json形式",
+        "json 形式",
+        "jsonオブジェクト",
+        "json オブジェクト",
+        "json object",
+        "valid json",
+        "strict json",
+        "厳密なjson",
+        "厳密な json",
+        "キー ",
+        '{"',
+    )
+    return any(c in low for c in cues)
+
+
+_AMBIGUOUS_ACTION_OR_MUTATION_CUES: tuple[str, ...] = (
+    "削除",
+    "消去",
+    "初期化",
+    "上書き",
+    "フォーマット",
+    "失効",
+    "取り消し",
+    "巻き戻し",
+    "変更して",
+    "書き換えて",
+    "実行して",
+    "デプロイ",
+    "再起動して",
+    "停止して",
+    "移動して",
+    "delete ",
+    "rm ",
+    "drop ",
+    "overwrite ",
+    "format ",
+    "wipe ",
+    "truncate ",
+    "revoke ",
+    "rollback ",
+)
+
+_CONVERSATIONAL_JA_CUES: tuple[str, ...] = (
+    "あなたについて",
+    "あなたは誰",
+    "自己紹介",
+    "何者",
+    "どんなai",
+    "何ができる",
+    "できること",
+    "得意なこと",
+    "こんにちは",
+    "おはよう",
+    "こんばんは",
+    "お疲れ",
+    "ありがとう",
+    "よろしく",
+    "雑談",
+    "相談",
+    "話そう",
+    "元気",
+    "疲れた",
+    "眠い",
+)
+
+_CONVERSATIONAL_EN_CUES: tuple[str, ...] = (
+    "tell me about yourself",
+    "who are you",
+    "what are you",
+    "what kind of ai",
+    "introduce yourself",
+    "what can you do",
+    "how do i use you",
+    "nice to meet you",
+    "glad to meet you",
+    "pleased to meet you",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "how are you",
+    "how's it going",
+    "how is it going",
+    "hello!",
+    "hi there",
+    "hey there",
+    "thank you",
+    "thanks!",
+)
+
+_SHORT_EN_GREETINGS: frozenset[str] = frozenset(
+    {"hello", "hi", "hey", "thanks", "thank you", "morning", "evening"}
+)
+
+
+def _is_ambiguous_action_or_target_query(user_query: str) -> bool:
+    low = (user_query or "").lower()
+    return any(c in low for c in _AMBIGUOUS_ACTION_OR_MUTATION_CUES)
+
+
+def _is_conversational_ja_cue(user_query: str) -> bool:
+    low = (user_query or "").lower()
+    if _is_ambiguous_action_or_target_query(low):
+        return False
+    return any(c in low for c in _CONVERSATIONAL_JA_CUES)
+
+
+def _is_conversational_en_cue(user_query: str) -> bool:
+    low = (user_query or "").strip().lower()
+    if not low or _is_ambiguous_action_or_target_query(low):
+        return False
+    if low.strip(" !.?~") in _SHORT_EN_GREETINGS:
+        return True
+    return any(c in low for c in _CONVERSATIONAL_EN_CUES)
+
+
+def _is_degenerate_fence_or_dot_output(text: str) -> bool:
+    """Detect greedy backtick-fence loops (` ```\\n``` `) or punctuation/dot-only spam."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    fence_cnt = s.count("```")
+    # Count real alphanumeric or CJK/Hiragana/Katakana content characters
+    content_chars = sum(
+        1
+        for ch in s
+        if ch.isalnum()
+        and ch not in ("`", ".", "・", "…", "-", "_", "*")
+    )
+    if fence_cnt >= 3 and content_chars < 24:
+        return True
+    if len(s) >= 12 and (content_chars / max(1, len(s))) < 0.18:
+        return True
+    return False
+
+
+def _infer_delegation_metadata(
+    user_query: str,
+    *,
+    cloud_friction_score: float = 0.0,
+    allow_scrubbed_cloud_fallback: bool = False,
+) -> tuple[DelegationRequirement, str]:
+    low = (user_query or "").lower()
+    is_passthrough = (
+        "passthrough_artifact" in low
+        or ("passthrough" in low and "artifact" in low)
+        or "そのまま返却" in user_query
+        or "コード成果物" in user_query
+        or "json成果物" in user_query
+    )
+    del_mode = "PASSTHROUGH_ARTIFACT" if is_passthrough else "SYNTHESIZE"
+
+    cloud_cues = (
+        "public_safe",
+        "クラウド",
+        "cloud",
+        "外部監査",
+        "セキュリティ監査",
+        "tier-3",
+        "tier3",
+    )
+    if any(c in low for c in cloud_cues):
+        req = DelegationRequirement(
+            domain="security",
+            min_quality=5,
+            sensitivity=PrivacyLevel.PUBLIC_SAFE,
+            allow_scrubbed_cloud_fallback=True,
+            cloud_friction_score=float(cloud_friction_score),
+        )
+    else:
+        req = DelegationRequirement(
+            domain="general",
+            min_quality=4,
+            sensitivity=PrivacyLevel.PRIVATE_LAN,
+            allow_scrubbed_cloud_fallback=bool(allow_scrubbed_cloud_fallback),
+            cloud_friction_score=float(cloud_friction_score),
+        )
+    return req, del_mode
+
+
+def _strip_json_code_fence(text: str) -> str:
+    s = (text or "").strip()
+    if s.startswith("```"):
+        m = re.match(r"^```(?:json)?\s*(\{.*\})\s*```$", s, re.DOTALL)
+        if m:
+            return m.group(1).strip()
+    return s
+
+
+@dataclass
+class HALCallMetrics:
+    phase: str  # "decide" or "synthesize"
+    ttft_ms: float
+    tpot_ms: float
+    tokens_generated: int
+    throughput_tok_s: float
+    wall_ms: float
+    strict_json_ok: bool | None = None
+    cvec_phase_gate: bool = True
+    triage_token: str | None = None
+    cloud_friction_score: float | None = None
+
+
+@dataclass
+class DirectHALCoreAdapter:
+    """Direct in-process LocalCoreInterface backed by an IEngineBackend (zero HTTP overhead)."""
+
+    backend: IEngineBackend
+    disable_thinking_in_decide: bool = True
+    repetition_penalty: float = 1.05
+    decide_max_tokens: int = 256
+    synth_max_tokens: int = 512
+    supports_l2_state: bool = True
+    has_hidden_l1_socket: bool = False
+    use_triage_head: bool = False
+    allow_scrubbed_cloud_fallback: bool = False
+    prompt_echo_blocks: int = 0
+    persona_registry: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA_MODS))
+    active_tool_schemas: list[dict] = field(default_factory=list)
+    call_metrics: list[HALCallMetrics] = field(default_factory=list)
+    lora_bridge: Any | None = None
+    turbo_controller: Any | None = None
+    device_info: dict[str, Any] | None = None
+    _pending_focused_facts: tuple[str, list[str]] | None = field(default=None, init=False, repr=False)
+    _tls: threading.local = field(default_factory=threading.local, init=False, repr=False)
+
+    def get_adapter_hw_mode(self) -> str:
+        """Return active OpenVINO adapter hardware mode label for `/v1/status` & Setup Doctor."""
+        if self.lora_bridge is not None:
+            return str(getattr(self.lora_bridge, "backend_mode_label", "unknown"))
+        if isinstance(self.backend, OpenVINOEngineBackend):
+            dev = str(getattr(self.backend, "_device", "cpu")).split(".")[0].lower()
+            return f"base_pipeline_{dev}"
+        return "in_process"
+
+    @contextmanager
+    def active_token_callback_scope(self, token_callback: Callable[[str], bool] | None) -> Iterator[None]:
+        """Bind a per-thread token callback (applied only when `cvec_phase_gate=True`)."""
+        prev = getattr(self._tls, "token_callback", None)
+        self._tls.token_callback = token_callback
+        self._tls.last_step_aborted = False
+        try:
+            yield
+        finally:
+            self._tls.token_callback = prev
+
+    @property
+    def last_step_aborted(self) -> bool:
+        return bool(getattr(self._tls, "last_step_aborted", False))
+
+    def _resolve_token_callback(
+        self,
+        explicit: Callable[[str], bool] | None,
+        *,
+        cvec_phase_gate: bool,
+    ) -> Callable[[str], bool] | None:
+        if explicit is not None:
+            return explicit
+        if not cvec_phase_gate:
+            return None
+        return getattr(self._tls, "token_callback", None)
+
+    def register_persona(self, persona_id: str, instruction: str) -> None:
+        self.persona_registry[persona_id] = instruction
+
+    def _step_openvino_with_turbo(
+        self,
+        span: TokenSpan,
+        *,
+        engram: EngramInput256 | None = None,
+        prefer_prompt_lookup: bool = False,
+        token_callback: Callable[[str], bool] | None = None,
+    ) -> tuple[Any, StepOutput]:
+        """Execute OpenVINO LLMPipeline step with optional Turbo GenerationConfig (0 B ek_core diff)."""
+        import time as _time
+        import openvino_genai as ov_genai
+        from ek_core.engine_hal import BackendStatus
+
+        pipe = getattr(self.backend, "_pipe", None)
+        if pipe is None:
+            return self.backend.step(span, engram=engram)
+        hf_tok = getattr(self.backend, "_hf_tokenizer", None)
+        prompt = span.prompt_text
+        if prompt is None and span.token_ids is not None and hf_tok is not None:
+            prompt = hf_tok.decode(list(span.token_ids), skip_special_tokens=False)
+        if prompt is None:
+            return BackendStatus(ok=False, code="INVALID_INPUT", message="Missing prompt_text"), StepOutput()
+
+        t0 = _time.perf_counter()
+        gen_cfg = ov_genai.GenerationConfig()
+        gen_cfg.max_new_tokens = max(1, int(span.max_new_tokens))
+        if hasattr(gen_cfg, "apply_chat_template"):
+            gen_cfg.apply_chat_template = False
+        if span.temperature <= 0.0:
+            gen_cfg.do_sample = False
+        else:
+            gen_cfg.do_sample = True
+            gen_cfg.temperature = float(span.temperature)
+        if span.repetition_penalty > 1.0:
+            gen_cfg.repetition_penalty = float(span.repetition_penalty)
+        if span.stop_strings:
+            gen_cfg.stop_strings = set(span.stop_strings)
+
+        turbo_used = "off"
+        if self.turbo_controller is not None and hasattr(self.turbo_controller, "apply_to_generation_config"):
+            turbo_used = str(
+                self.turbo_controller.apply_to_generation_config(
+                    gen_cfg,
+                    cvec_phase_gate=bool(span.cvec_phase_gate),
+                    prefer_prompt_lookup=bool(prefer_prompt_lookup),
+                    lora_active=False,
+                )
+            )
+        aborted = False
+        live_ttft_ms = 0.0
+        streamed_chunks: list[str] = []
+        if token_callback is not None:
+            ov_running = getattr(ov_genai.StreamingStatus, "RUNNING", 0)
+            ov_stop = getattr(ov_genai.StreamingStatus, "STOP", 1)
+
+            def _ov_streamer(subword: str) -> Any:
+                nonlocal aborted, live_ttft_ms
+                if subword:
+                    if live_ttft_ms <= 0.0:
+                        live_ttft_ms = (_time.perf_counter() - t0) * 1000.0
+                    streamed_chunks.append(subword)
+                if aborted:
+                    return ov_stop
+                try:
+                    keep_going = bool(token_callback(subword))
+                except Exception:
+                    aborted = True
+                    return ov_stop
+                if not keep_going:
+                    aborted = True
+                    return ov_stop
+                return ov_running
+
+            decoded = pipe.generate([prompt], gen_cfg, _ov_streamer)
+        else:
+            decoded = pipe.generate([prompt], gen_cfg)
+        wall_ms = (_time.perf_counter() - t0) * 1000.0
+        text = str(decoded.texts[0]) if getattr(decoded, "texts", None) else str(decoded)
+        if not text and streamed_chunks:
+            text = "".join(streamed_chunks)
+        ttft_ms = 0.0
+        tpot_ms = 0.0
+        throughput = 0.0
+        n_gen = 0
+        perf = getattr(decoded, "perf_metrics", None)
+        if perf is not None:
+            try:
+                ttft_ms = float(perf.get_ttft().mean)
+                tpot_ms = float(perf.get_tpot().mean)
+                throughput = float(perf.get_throughput().mean)
+                n_gen = int(perf.get_num_generated_tokens())
+            except Exception:
+                pass
+        if live_ttft_ms > 0.0:
+            ttft_ms = live_ttft_ms
+        if n_gen == 0 and hf_tok is not None:
+            n_gen = max(1, len(hf_tok.encode(text, add_special_tokens=False))) if text else 0
+        if throughput <= 0.0 and wall_ms > 0.0 and n_gen > 0:
+            throughput = n_gen / (wall_ms / 1000.0)
+        out = StepOutput(
+            generated_text=text,
+            ttft_ms=ttft_ms if ttft_ms > 0 else wall_ms,
+            tpot_ms=tpot_ms,
+            tokens_generated=n_gen,
+            throughput_tok_s=throughput,
+            used_device_resident_engram=bool(getattr(self.backend, "_pinned_engrams", None)),
+        )
+        return (
+            BackendStatus(
+                ok=True,
+                code="ABORTED" if aborted else "OK",
+                elapsed_ms=wall_ms,
+                details={"turbo_used": turbo_used, "aborted": aborted},
+            ),
+            out,
+        )
+
+    def _step_backend(
+        self,
+        span: TokenSpan,
+        *,
+        engram: EngramInput256 | None = None,
+        prefer_prompt_lookup: bool = False,
+        token_callback: Callable[[str], bool] | None = None,
+    ) -> tuple[Any, StepOutput]:
+        eff_cb = self._resolve_token_callback(token_callback, cvec_phase_gate=bool(span.cvec_phase_gate))
+        if isinstance(self.backend, OpenVINOEngineBackend):
+            is_non_npu = not str(getattr(self.backend, "_device", "")).upper().startswith("NPU")
+            if self.lora_bridge is not None:
+                try:
+                    status, out = self.lora_bridge.run_step_with_phase_gate(
+                        self.backend,
+                        span,
+                        engram=engram,
+                        turbo_controller=self.turbo_controller,
+                        prefer_prompt_lookup=prefer_prompt_lookup,
+                        token_callback=eff_cb,
+                    )
+                except Exception as exc:
+                    if is_non_npu:
+                        self.lora_bridge.mark_fallback(f"{type(exc).__name__}: {exc}")
+                        status, out = self._step_openvino_with_turbo(
+                            span,
+                            engram=engram,
+                            prefer_prompt_lookup=False,
+                            token_callback=eff_cb,
+                        )
+                    else:
+                        raise
+            elif (
+                eff_cb is not None
+                or (self.turbo_controller is not None and getattr(self.turbo_controller, "turbo_enabled", False))
+            ):
+                try:
+                    status, out = self._step_openvino_with_turbo(
+                        span,
+                        engram=engram,
+                        prefer_prompt_lookup=prefer_prompt_lookup,
+                        token_callback=eff_cb,
+                    )
+                except Exception:
+                    if is_non_npu and prefer_prompt_lookup:
+                        status, out = self._step_openvino_with_turbo(
+                            span,
+                            engram=engram,
+                            prefer_prompt_lookup=False,
+                            token_callback=eff_cb,
+                        )
+                    else:
+                        raise
+            else:
+                status, out = self.backend.step(span, engram=engram)
+        elif eff_cb is not None and hasattr(self.backend, "step_stream"):
+            status, out = self.backend.step_stream(span, engram=engram, token_callback=eff_cb)
+        else:
+            status, out = self.backend.step(span, engram=engram)
+            if eff_cb is not None and status.ok:
+                acc: list[str] = []
+                aborted = False
+                full = str(out.generated_text or "")
+                for i in range(0, len(full), 3):
+                    piece = full[i : i + 3]
+                    acc.append(piece)
+                    if not bool(eff_cb(piece)):
+                        aborted = True
+                        break
+                if aborted:
+                    partial = "".join(acc)
+                    out = StepOutput(
+                        generated_text=partial,
+                        ttft_ms=out.ttft_ms,
+                        tpot_ms=out.tpot_ms,
+                        tokens_generated=max(1, len(partial) // 2) if partial else 0,
+                        throughput_tok_s=out.throughput_tok_s,
+                        used_device_resident_engram=out.used_device_resident_engram,
+                    )
+                    details = dict(getattr(status, "details", {}) or {})
+                    details["aborted"] = True
+                    status.details = details
+                    status.code = "ABORTED"
+
+        self._tls.last_step_aborted = bool(
+            (getattr(status, "details", None) or {}).get("aborted", False)
+            or str(getattr(status, "code", "")).upper() == "ABORTED"
+        )
+        return status, out
+
+    def _active_slot_language(self) -> str | None:
+        if self.lora_bridge is None:
+            return None
+        for attr in ("_slot_a", "_slot_b"):
+            slot = getattr(self.lora_bridge, attr, None)
+            if slot is None or getattr(slot, "mod_id", None) is None:
+                continue
+            vc = getattr(slot, "voice_contract", None) or {}
+            lang = str(vc.get("language", "")).strip().lower()
+            if lang in ("en", "ja"):
+                return lang
+            mid = str(slot.mod_id).lower()
+            if "en_conversation" in mid:
+                return "en"
+            if "ja_conversation" in mid or "warm_partner" in mid:
+                return "ja"
+        return None
+
+    def _active_forced_voice_header(self) -> str:
+        if self.lora_bridge is None:
+            return ""
+        parts: list[str] = []
+        for attr in ("_slot_a", "_slot_b"):
+            slot = getattr(self.lora_bridge, attr, None)
+            if slot is None or getattr(slot, "mod_id", None) is None:
+                continue
+            vc = getattr(slot, "voice_contract", None) or {}
+            if (vc.get("force_header") or str(vc.get("language", "")).strip().lower() == "en") and vc.get("compact_header"):
+                parts.append(str(vc["compact_header"]).strip())
+        return "\n".join(parts)
+
+    def _effective_voice_rule(self, persona_id: str, *, cvec_phase_gate: bool) -> str:
+        """Resolve surface voice rule without conflicting with an active neural Sidecar LoRA."""
+        if cvec_phase_gate and self.lora_bridge is not None:
+            forced_hdr = self._active_forced_voice_header()
+            if forced_hdr and persona_id in ("ja_natural_default", "concise_tech_ja", "english_code_raw", ""):
+                return forced_hdr
+            vc_hdr = self.lora_bridge.active_voice_contract_header(cvec_phase_gate=True)
+            if self.lora_bridge.has_active_neural_lora():
+                if vc_hdr:
+                    return vc_hdr
+                if persona_id in ("ja_natural_default", "concise_tech_ja"):
+                    return (
+                        "Respond concisely and naturally in Japanese while preserving all facts, "
+                        "numbers, error codes, and technical identifiers verbatim."
+                    )
+            elif vc_hdr:
+                return vc_hdr
+        return self.persona_registry.get(persona_id, DEFAULT_PERSONA_MODS["ja_natural_default"])
+
+    def _run_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        cvec_phase_gate: bool,
+        engram: EngramInput256 | None = None,
+        prefer_prompt_lookup: bool = False,
+        token_callback: Callable[[str], bool] | None = None,
+    ) -> tuple[str, float, StepOutput]:
+        eff_cb = self._resolve_token_callback(token_callback, cvec_phase_gate=cvec_phase_gate)
+        if isinstance(self.backend, OpenVINOEngineBackend):
+            if (
+                eff_cb is not None
+                or self.lora_bridge is not None
+                or (self.turbo_controller is not None and getattr(self.turbo_controller, "turbo_enabled", False))
+            ):
+                prompt = self.backend.format_chat_prompt(messages, enable_thinking=not self.disable_thinking_in_decide)
+                status, out = self._step_backend(
+                    TokenSpan(
+                        prompt_text=prompt,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature,
+                        repetition_penalty=self.repetition_penalty,
+                        cvec_phase_gate=cvec_phase_gate,
+                    ),
+                    engram=engram,
+                    prefer_prompt_lookup=prefer_prompt_lookup,
+                    token_callback=eff_cb,
+                )
+            else:
+                self._tls.last_step_aborted = False
+                status, out = self.backend.generate_chat(
+                    messages=messages,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    repetition_penalty=self.repetition_penalty,
+                    enable_thinking=not self.disable_thinking_in_decide,
+                    cvec_phase_gate=cvec_phase_gate,
+                    engram=engram,
+                )
+        else:
+            prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
+            status, out = self._step_backend(
+                TokenSpan(
+                    prompt_text=prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    repetition_penalty=self.repetition_penalty,
+                    cvec_phase_gate=cvec_phase_gate,
+                ),
+                engram=engram,
+                prefer_prompt_lookup=prefer_prompt_lookup,
+                token_callback=eff_cb,
+            )
+        if not status.ok:
+            raise RuntimeError(f"IEngineBackend step failed [{status.code}]: {status.message}")
+        return out.generated_text, status.elapsed_ms, out
+
+    def generate_direct_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+        cvec_phase_gate: bool = True,
+        prefer_prompt_lookup: bool = False,
+        token_callback: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Single-pass direct chat generation (bypasses triage pass for minimum TTFT in `/v1/translate*`)."""
+        raw, wall_ms, step_out = self._run_chat(
+            messages=messages,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            cvec_phase_gate=cvec_phase_gate,
+            engram=EngramInput256.zero(),
+            prefer_prompt_lookup=prefer_prompt_lookup,
+            token_callback=token_callback,
+        )
+        turbo_used = (
+            str(getattr(self.turbo_controller, "last_effective_mode", "off"))
+            if self.turbo_controller is not None
+            else "off"
+        )
+        self.call_metrics.append(
+            HALCallMetrics(
+                phase="translate",
+                ttft_ms=step_out.ttft_ms,
+                tpot_ms=step_out.tpot_ms,
+                tokens_generated=step_out.tokens_generated,
+                throughput_tok_s=step_out.throughput_tok_s,
+                wall_ms=wall_ms,
+                strict_json_ok=None,
+                cvec_phase_gate=cvec_phase_gate,
+            )
+        )
+        return {
+            "text": raw,
+            "ttft_ms": float(step_out.ttft_ms),
+            "tpot_ms": float(step_out.tpot_ms),
+            "tokens_generated": int(step_out.tokens_generated),
+            "throughput_tok_s": float(step_out.throughput_tok_s),
+            "wall_ms": float(wall_ms),
+            "turbo_used": turbo_used,
+            "aborted": self.last_step_aborted,
+        }
+
+    def _make_token_counter(self) -> Callable[[str], int] | None:
+        tok = getattr(self.backend, "_hf_tokenizer", None)
+        if tok is None:
+            return None
+        return lambda s: len(tok.encode(s, add_special_tokens=False))
+
+    def _l2_budget_limits(self, fixed_prompt_text: str = "") -> tuple[int, int]:
+        max_ctx = int(getattr(self.backend.capabilities, "max_context_bucket", 4096) or 4096)
+        tok_counter = self._make_token_counter()
+        if max_ctx <= 2048:
+            if tok_counter is not None and fixed_prompt_text:
+                # Exact dynamic token budget: leave 160 tokens headroom for chat template markers
+                # plus optional [MISSING_SYMBOLS_IN_L2] guardrail text so 2K NPU buckets never overflow.
+                overhead = tok_counter(fixed_prompt_text) + 160
+                return 3200, max(420, max_ctx - overhead)
+            return 2200, max(420, max_ctx - 760)
+        if tok_counter is not None and fixed_prompt_text:
+            overhead = tok_counter(fixed_prompt_text) + 128
+            return 3600, max(1000, max_ctx - overhead)
+        return 3400, max(1200, max_ctx - 700)
+
+    def _build_triage_head_prompt(
+        self,
+        *,
+        user_query: str,
+        l1_status: str,
+        l2_status: str,
+        l2_snippet: str = "",
+        missing_symbols: Sequence[str] = (),
+    ) -> str:
+        parts = [f"L1_SIGNAL: {l1_status}", f"L2_STATUS: {l2_status}"]
+        if missing_symbols:
+            parts.append(f"[MISSING_SYMBOLS_IN_L2]: {', '.join(missing_symbols)}")
+        if l2_snippet.strip():
+            # Bound triage-only L2 snippet cleanly to 420 chars (~180-280 tokens) so 0-decode
+            # triage prefill always stays within a single 512-token NPUW chunk (< 300 ms) while
+            # synthesize_with_persona() continues to receive the full focused evidence budget.
+            parts.append(f"L2_SNIPPET:\n{l2_snippet.strip()[:420]}")
+        parts.append(f"USER_QUERY: {user_query.strip()}")
+        msgs = [
+            {"role": "system", "content": _TRIAGE_HEAD_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n".join(parts)},
+        ]
+        if isinstance(self.backend, OpenVINOEngineBackend):
+            return self.backend.format_chat_prompt(msgs, enable_thinking=False) + _TRIAGE_TRIGGER_TOKEN
+        return "\n".join(f"{m['role']}: {m['content']}" for m in msgs) + "\nassistant:" + _TRIAGE_TRIGGER_TOKEN
+
+    def warmup_triage_prefill(self) -> float:
+        """Run a lightweight 1-token dummy prefill warmup on NPU without recording call_metrics."""
+        if not isinstance(self.backend, OpenVINOEngineBackend):
+            return 0.0
+        if getattr(self.backend, "_device", "").upper() != "NPU":
+            return 0.0
+        t0 = __import__("time").perf_counter()
+        try:
+            prompt = (
+                self._build_triage_head_prompt(
+                    user_query="warmup",
+                    l1_status="NONE (zero_flag=true)",
+                    l2_status="UNSEARCHED",
+                )
+                if self.use_triage_head
+                else "warmup"
+            )
+            self._step_backend(
+                TokenSpan(
+                    prompt_text=prompt,
+                    max_new_tokens=1,
+                    temperature=0.0,
+                    repetition_penalty=1.0,
+                    cvec_phase_gate=False,
+                ),
+                engram=EngramInput256.zero(),
+            )
+        except Exception:
+            return 0.0
+        return round((__import__("time").perf_counter() - t0) * 1000.0, 2)
+
+    def _run_direct_or_json_answer(
+        self,
+        *,
+        user_query: str,
+        persona_id: str,
+        l2_snippets: Sequence[str] = (),
+    ) -> str:
+        persona_rule = self._effective_voice_rule(persona_id, cvec_phase_gate=True)
+        is_json = _is_strict_json_query(user_query)
+        if is_json:
+            if l2_snippets:
+                sys_msg = (
+                    "Output ONLY a single valid JSON object matching the user's requested keys and schema, "
+                    "grounded strictly in [VERIFIED_FACTS]. Do NOT output markdown code fences, <think> tags, "
+                    "or any prose outside the JSON object."
+                )
+                usr_msg = f"[USER_QUERY]: {user_query}\n[VERIFIED_FACTS]:\n" + "\n".join(
+                    f"- {s}" for s in l2_snippets
+                )
+            else:
+                sys_msg = (
+                    "Output ONLY a single valid JSON object matching the user's requested keys and schema. "
+                    "Do NOT output markdown code fences, <think> tags, or any prose outside the JSON object."
+                )
+                usr_msg = user_query
+            raw, wall_ms, step_out = self._run_chat(
+                messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}],
+                max_new_tokens=min(self.synth_max_tokens, 256),
+                temperature=0.0,
+                cvec_phase_gate=False,
+                engram=EngramInput256.zero(),
+            )
+            self.call_metrics.append(
+                HALCallMetrics(
+                    phase="synthesize",
+                    ttft_ms=step_out.ttft_ms,
+                    tpot_ms=step_out.tpot_ms,
+                    tokens_generated=step_out.tokens_generated,
+                    throughput_tok_s=step_out.throughput_tok_s,
+                    wall_ms=wall_ms,
+                    strict_json_ok=None,
+                    cvec_phase_gate=False,
+                )
+            )
+            return _strip_json_code_fence(strip_think_tags(raw))
+
+        sys_msg = (
+            "Answer the user's universal math, logic, or general technical question concisely and accurately. "
+            "For software/CS mechanism questions, explicitly state the concrete memory, copy/allocation, immutability, or runtime mechanism. "
+            "Do NOT emit <think> blocks. "
+            f"Follow this voice rule strictly: {persona_rule}"
+        )
+        raw, wall_ms, step_out = self._run_chat(
+            messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": user_query}],
+            max_new_tokens=min(self.synth_max_tokens, 256),
+            temperature=0.0,
+            cvec_phase_gate=True,
+            engram=EngramInput256.zero(),
+        )
+        self.call_metrics.append(
+            HALCallMetrics(
+                phase="synthesize",
+                ttft_ms=step_out.ttft_ms,
+                tpot_ms=step_out.tpot_ms,
+                tokens_generated=step_out.tokens_generated,
+                throughput_tok_s=step_out.throughput_tok_s,
+                wall_ms=wall_ms,
+                strict_json_ok=None,
+                cvec_phase_gate=True,
+            )
+        )
+        cleaned = strip_think_tags(raw)
+        if _is_degenerate_fence_or_dot_output(cleaned):
+            cleaned = self._retry_plain_japanese_prose(
+                user_query=user_query,
+                facts=(),
+                persona_rule=persona_rule,
+            )
+        if contains_prompt_echo(cleaned):
+            self.prompt_echo_blocks += 1
+            return "回答を生成できませんでした（Prompt-Echo遮断）。"
+        return cleaned
+
+    def _has_active_conversational_en_mod(self) -> bool:
+        return self._active_slot_language() == "en"
+
+    def _has_active_conversational_ja_mod(self) -> bool:
+        if self.lora_bridge is None:
+            return False
+        if self._active_slot_language() == "en":
+            return False
+        for attr in ("_slot_a", "_slot_b"):
+            slot = getattr(self.lora_bridge, attr, None)
+            if slot is None or getattr(slot, "mod_id", None) is None:
+                continue
+            mid = str(slot.mod_id)
+            vc = getattr(slot, "voice_contract", None) or {}
+            if vc.get("conversational_chat") or "ja_conversation" in mid or "warm_partner" in mid:
+                return True
+        return False
+
+    def _retry_plain_japanese_prose(
+        self,
+        *,
+        user_query: str,
+        facts: Sequence[str],
+        persona_rule: str,
+    ) -> str:
+        """Retry once with boosted repetition penalty & plain-prose constraint if greedy decode looped on ```."""
+        use_en = (self._active_slot_language() == "en") or (
+            _is_conversational_en_cue(user_query) and (user_query or "").isascii()
+        )
+        old_rep = self.repetition_penalty
+        try:
+            self.repetition_penalty = max(float(old_rep), 1.18)
+            if use_en:
+                if facts:
+                    sys_msg = (
+                        "You are the local-resident English assistant running on engram-kernel-ai. "
+                        "Do NOT output markdown code fences (```) or repeated symbols. "
+                        "Answer concisely in natural plain English prose (1-3 sentences) using only the provided facts."
+                    )
+                    usr_msg = "Question: " + user_query + "\nReference facts:\n" + "\n".join(f[:400] for f in facts[:2])
+                else:
+                    sys_msg = (
+                        "You are a lightweight, local-resident AI assistant running on engram-kernel-ai. "
+                        "Do NOT output markdown code fences (```) or bullet spam. "
+                        "Reply warmly and concisely in natural plain English prose (1-3 sentences)."
+                    )
+                    usr_msg = user_query
+            elif facts:
+                sys_msg = (
+                    "あなたは engram-kernel-ai の日本語アシスタントです。"
+                    "コードブロック記号(```)や記号の繰り返しを一切出力せず、与えられた事実のみに基づいて"
+                    "自然な日本語の文章（1〜3文）で簡潔に回答してください。"
+                )
+                usr_msg = "質問: " + user_query + "\n参考情報:\n" + "\n".join(f[:400] for f in facts[:2])
+            else:
+                sys_msg = (
+                    "あなたは engram-kernel-ai 上で動くローカル常駐型の日本語AIアシスタントです。"
+                    "コードブロック記号(```)や箇条書き記号の羅列を一切使わず、"
+                    "親しみやすく自然な日本語の文章（1〜3文）で簡潔に答えてください。"
+                )
+                usr_msg = user_query
+            raw, wall_ms, step_out = self._run_chat(
+                messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}],
+                max_new_tokens=min(self.synth_max_tokens, 160),
+                temperature=0.0,
+                cvec_phase_gate=True,
+                engram=EngramInput256.zero(),
+            )
+            self.call_metrics.append(
+                HALCallMetrics(
+                    phase="synthesize",
+                    ttft_ms=step_out.ttft_ms,
+                    tpot_ms=step_out.tpot_ms,
+                    tokens_generated=step_out.tokens_generated,
+                    throughput_tok_s=step_out.throughput_tok_s,
+                    wall_ms=wall_ms,
+                    strict_json_ok=None,
+                    cvec_phase_gate=True,
+                )
+            )
+            retried = strip_think_tags(raw).replace("```", "").strip()
+            if not _is_degenerate_fence_or_dot_output(retried):
+                return retried
+        except Exception:
+            pass
+        finally:
+            self.repetition_penalty = old_rep
+
+        if facts:
+            first = str(facts[0]).strip()
+            if "]: " in first:
+                first = first.split("]: ", 1)[1].strip()
+            return first
+        if use_en:
+            return (
+                "I am a lightweight, local-resident AI assistant running on engram-kernel-ai. "
+                "By hot-swapping pure-data .aimod cartridges, I help with everyday conversation, Q&A, "
+                "bidirectional translation, and 0%-GPU screen OCR right on your PC."
+            )
+        return (
+            "私は engram-kernel-ai 上で動作する省メモリ・ローカル常駐型のAIアシスタントです。"
+            "純粋データ .aimod を組み合わせて、日本語での会話や相談、日英翻訳、画面OCR読み取りなどをお手伝いします。"
+        )
+
+    def _run_conversational_en_reply(self, *, user_query: str, persona_id: str) -> str:
+        persona_rule = self._effective_voice_rule(persona_id, cvec_phase_gate=True)
+        sys_msg = (
+            "You are a lightweight, local-resident microkernel AI assistant running on engram-kernel-ai "
+            "('Minimal Core, Maximal Moddability.'). You hot-swap pure-data .aimod cartridges locally to help "
+            "with everyday conversation, Q&A, English-Japanese translation, and 0%-GPU screen OCR. "
+            "Do NOT output markdown code fences (```) or unnecessary bullet lists; respond warmly and concisely "
+            "in natural plain English prose (1-3 sentences). If asked about unknown specifications, say honestly "
+            "that you do not have them rather than guessing."
+            f" Voice rule: {persona_rule}"
+        )
+        raw, wall_ms, step_out = self._run_chat(
+            messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": user_query}],
+            max_new_tokens=min(self.synth_max_tokens, 180),
+            temperature=0.0,
+            cvec_phase_gate=True,
+            engram=EngramInput256.zero(),
+        )
+        self.call_metrics.append(
+            HALCallMetrics(
+                phase="synthesize",
+                ttft_ms=step_out.ttft_ms,
+                tpot_ms=step_out.tpot_ms,
+                tokens_generated=step_out.tokens_generated,
+                throughput_tok_s=step_out.throughput_tok_s,
+                wall_ms=wall_ms,
+                strict_json_ok=None,
+                cvec_phase_gate=True,
+            )
+        )
+        cleaned = strip_think_tags(raw)
+        if _is_degenerate_fence_or_dot_output(cleaned):
+            cleaned = self._retry_plain_japanese_prose(
+                user_query=user_query,
+                facts=(),
+                persona_rule=persona_rule,
+            )
+        if contains_prompt_echo(cleaned):
+            self.prompt_echo_blocks += 1
+            return "Hello! I am your local-resident engram-kernel-ai assistant. Feel free to ask me anything anytime."
+        return cleaned
+
+    def _run_conversational_ja_reply(self, *, user_query: str, persona_id: str) -> str:
+        persona_rule = self._effective_voice_rule(persona_id, cvec_phase_gate=True)
+        sys_msg = (
+            "あなたは engram-kernel-ai 上で動作するローカル常駐型の日本語AIアシスタントです。"
+            "「基礎は最小、拡張幅は最大級！」を特徴とし、純粋データ .aimod を着脱して日常会話・質問応答・"
+            "日英翻訳・画面OCR読み取りなどを安全にサポートします。"
+            "コードブロック記号(```)や不要な箇条書きを使わず、自然で親しみやすい日本語の文章（1〜3文）で簡潔に応答してください。"
+            "専門仕様や未知の事柄について聞かれた場合は推測せず正直に伝えてください。"
+            f" 話し方ルール: {persona_rule}"
+        )
+        raw, wall_ms, step_out = self._run_chat(
+            messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": user_query}],
+            max_new_tokens=min(self.synth_max_tokens, 180),
+            temperature=0.0,
+            cvec_phase_gate=True,
+            engram=EngramInput256.zero(),
+        )
+        self.call_metrics.append(
+            HALCallMetrics(
+                phase="synthesize",
+                ttft_ms=step_out.ttft_ms,
+                tpot_ms=step_out.tpot_ms,
+                tokens_generated=step_out.tokens_generated,
+                throughput_tok_s=step_out.throughput_tok_s,
+                wall_ms=wall_ms,
+                strict_json_ok=None,
+                cvec_phase_gate=True,
+            )
+        )
+        cleaned = strip_think_tags(raw)
+        if _is_degenerate_fence_or_dot_output(cleaned):
+            cleaned = self._retry_plain_japanese_prose(
+                user_query=user_query,
+                facts=(),
+                persona_rule=persona_rule,
+            )
+        if contains_prompt_echo(cleaned):
+            self.prompt_echo_blocks += 1
+            return "こんにちは！engram-kernel-ai のローカル常駐アシスタントです。何かお手伝いできることがあれば気軽にお声がけください。"
+        return cleaned
+
+    def _decide_via_triage_head(
+        self,
+        *,
+        user_query: str,
+        engram_lookup: LookupResult,
+        l2_evidence: list[SearchHit],
+        persona_id: str,
+        l2_searched: bool,
+    ) -> MicroDecisionFrame:
+        self._pending_focused_facts = None
+        l1_status = (
+            "NONE (zero_flag=true)"
+            if engram_lookup.zero_flag
+            else f"HIT ({engram_lookup.total_hits} probes across {engram_lookup.matched_mods})"
+        )
+
+        selected_pairs: list[tuple[SearchHit, str]] = []
+        missing_syms: list[str] = []
+        l2_snippet = ""
+        if l2_evidence:
+            l2_status = "HITS_FOUND"
+            fixed_text = f"{_TRIAGE_HEAD_SYSTEM_PROMPT}\nL1_SIGNAL: {l1_status}\nUSER_QUERY: {user_query}"
+            max_chars, max_l2_toks = self._l2_budget_limits(fixed_text)
+            selected_pairs = select_diverse_l2_evidence(
+                user_query=user_query,
+                l2_evidence=l2_evidence,
+                max_total_chars=max_chars,
+                max_chunks=5,
+                max_l2_tokens=max_l2_toks,
+                token_counter=self._make_token_counter(),
+            )
+            l2_snippet = "\n".join(f"- [{h.chunk_id} | {h.title}]: {sn}" for h, sn in selected_pairs)
+            q_terms = _extract_coverage_terms(user_query)
+            _, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
+            l2_full_low = "\n".join(f"{h.title}\n{h.content}" for h in l2_evidence).lower()
+            for sym in q_syms:
+                if len(sym) < 6:
+                    continue
+                # Only treat genuine code/API identifiers (_, ., digits, or CamelCase) as missing symbols;
+                # skip plain hyphenated English prose (e.g. "Load-Order", "Read-Only").
+                if "-" in sym and not any(ch in sym for ch in ("_", ".")) and not any(ch.isdigit() for ch in sym):
+                    continue
+                if sym.lower() in l2_full_low:
+                    continue
+                if "." in sym:
+                    parts = [p for p in sym.split(".") if len(p) >= 3]
+                    if parts and all(p.lower() in l2_full_low for p in parts):
+                        continue
+                if is_grounded_conceptual_symbol(sym, l2_full_low, q_terms):
+                    continue
+                missing_syms.append(sym)
+        elif l2_searched:
+            l2_status = "SEARCHED_EMPTY"
+        else:
+            l2_status = "UNSEARCHED"
+
+        raw_prompt = self._build_triage_head_prompt(
+            user_query=user_query,
+            l1_status=l1_status,
+            l2_status=l2_status,
+            l2_snippet=l2_snippet,
+            missing_symbols=missing_syms,
+        )
+        status, step_out = self._step_backend(
+            TokenSpan(
+                prompt_text=raw_prompt,
+                max_new_tokens=1,
+                temperature=0.0,
+                repetition_penalty=1.0,
+                cvec_phase_gate=False,
+            ),
+            engram=EngramInput256.from_lookup(engram_lookup),
+        )
+        if not status.ok:
+            raise RuntimeError(f"IEngineBackend triage step failed [{status.code}]: {status.message}")
+
+        raw_tok = (step_out.generated_text or "").strip()
+        pred_tok = raw_tok
+        if pred_tok not in _TRIAGE_KNOWN_TOKENS:
+            for cand in sorted(_TRIAGE_KNOWN_TOKENS, key=len, reverse=True):
+                if cand in raw_tok:
+                    pred_tok = cand
+                    break
+
+        friction_score = _TRIAGE_DELEGATE_FRICTION_MAP.get(pred_tok, 0.0)
+        self.call_metrics.append(
+            HALCallMetrics(
+                phase="decide",
+                ttft_ms=step_out.ttft_ms,
+                tpot_ms=0.0,
+                tokens_generated=max(1, int(step_out.tokens_generated)),
+                throughput_tok_s=0.0,
+                wall_ms=status.elapsed_ms,
+                strict_json_ok=(pred_tok in _TRIAGE_KNOWN_TOKENS),
+                cvec_phase_gate=False,
+                triage_token=pred_tok or raw_tok,
+                cloud_friction_score=friction_score if pred_tok in _TRIAGE_DELEGATE_FRICTION_MAP else 0.0,
+            )
+        )
+
+        # Safety guard 1: prevent infinite SEARCH_L2 loop when L2 has already been searched
+        if pred_tok == "<|ek_search_l2|>" and l2_searched:
+            if l2_evidence and not missing_syms:
+                pred_tok = "<|ek_ans_grounded|>"
+            else:
+                pred_tok = "<|ek_abstain|>"
+
+        # Safety guard 2: never abstain before searching mounted L2 Mods (UNSEARCHED -> SEARCH_L2 first)
+        if pred_tok == "<|ek_abstain|>" and (not l2_searched) and (not l2_evidence):
+            pred_tok = "<|ek_search_l2|>"
+
+        if pred_tok == "<|ek_search_l2|>":
+            return MicroDecisionFrame(
+                action=ActionType.SEARCH_L2,
+                confidence=0.95,
+                requires_grounding=True,
+                search_query=user_query,
+            )
+
+        is_en_mode = self._active_slot_language() == "en"
+
+        if pred_tok == "<|ek_abstain|>":
+            if is_en_mode:
+                if missing_syms:
+                    abstain_txt = (
+                        f"The mounted knowledge Mods do not contain specifications or evidence for "
+                        f"({', '.join(missing_syms)}), so this is unknown (I will not guess)."
+                    )
+                else:
+                    abstain_txt = (
+                        "The mounted knowledge Mods do not contain matching specifications or evidence, "
+                        "so this is unknown (I will not guess)."
+                    )
+            elif missing_syms:
+                abstain_txt = (
+                    f"マウント済みの知識Mod内に該当する仕様・根拠（{', '.join(missing_syms)}）は"
+                    "含まれていないため、不明です（推測して回答することはできません）。"
+                )
+            else:
+                abstain_txt = (
+                    "マウント済みの知識Mod内に該当する仕様・根拠が見つからないため、"
+                    "不明です（推測して回答することはできません）。"
+                )
+            return MicroDecisionFrame(
+                action=ActionType.ANSWER,
+                confidence=0.95,
+                requires_grounding=False,
+                direct_text=abstain_txt,
+            )
+
+        if (
+            pred_tok in _TRIAGE_DELEGATE_FRICTION_MAP
+            and (_is_conversational_ja_cue(user_query) or _is_conversational_en_cue(user_query))
+            and not missing_syms
+            and len(user_query.strip()) <= 64
+            and not any(
+                k in user_query.lower()
+                for k in (
+                    "delegate",
+                    "audit",
+                    "design",
+                    "implement",
+                    "compare",
+                    "analyze",
+                    "外部",
+                    "監査",
+                    "設計",
+                    "実装",
+                    "比較",
+                    "分析",
+                )
+            )
+        ):
+            pred_tok = "<|ek_ans_grounded|>" if l2_evidence else "<|ek_ask_user|>"
+
+        if pred_tok in _TRIAGE_DELEGATE_FRICTION_MAP:
+            del_req, del_mode = _infer_delegation_metadata(
+                user_query,
+                cloud_friction_score=friction_score,
+                allow_scrubbed_cloud_fallback=self.allow_scrubbed_cloud_fallback,
+            )
+            return MicroDecisionFrame(
+                action=ActionType.DELEGATE,
+                confidence=0.95,
+                requires_grounding=True,
+                delegation_req=del_req,
+                delegation_mode=del_mode,
+                delegation_goal=user_query,
+            )
+
+        if pred_tok == "<|ek_ask_user|>":
+            if not _is_ambiguous_action_or_target_query(user_query):
+                if l2_evidence and not missing_syms:
+                    pred_tok = "<|ek_ans_grounded|>"
+                elif (not l2_searched) and (not l2_evidence):
+                    return MicroDecisionFrame(
+                        action=ActionType.SEARCH_L2,
+                        confidence=0.90,
+                        requires_grounding=True,
+                        search_query=user_query,
+                    )
+                elif (self._has_active_conversational_en_mod() and not missing_syms) or (
+                    _is_conversational_en_cue(user_query) and not missing_syms and (user_query or "").isascii()
+                ):
+                    ans_conv_en = self._run_conversational_en_reply(
+                        user_query=user_query, persona_id=persona_id
+                    )
+                    return MicroDecisionFrame(
+                        action=ActionType.ANSWER,
+                        confidence=0.92,
+                        requires_grounding=False,
+                        direct_text=ans_conv_en,
+                    )
+                elif _is_conversational_ja_cue(user_query) or (
+                    self._has_active_conversational_ja_mod() and not missing_syms
+                ):
+                    ans_conv = self._run_conversational_ja_reply(
+                        user_query=user_query, persona_id=persona_id
+                    )
+                    return MicroDecisionFrame(
+                        action=ActionType.ANSWER,
+                        confidence=0.92,
+                        requires_grounding=False,
+                        direct_text=ans_conv,
+                    )
+            if pred_tok == "<|ek_ask_user|>":
+                ask_msg = (
+                    "The target file name, path, or required parameter was not specified. "
+                    "Please specify the exact target before execution."
+                    if is_en_mode
+                    else "対象のファイル名・パス・または必須パラメータが指定されていません。実行前に具体的な対象をご指定ください。"
+                )
+                return MicroDecisionFrame(
+                    action=ActionType.ASK_USER,
+                    confidence=0.92,
+                    requires_grounding=False,
+                    direct_text=ask_msg,
+                )
+
+        if pred_tok == "<|ek_ans_grounded|>":
+            if not l2_evidence:
+                if not l2_searched:
+                    return MicroDecisionFrame(
+                        action=ActionType.SEARCH_L2,
+                        confidence=0.90,
+                        requires_grounding=True,
+                        search_query=user_query,
+                    )
+                no_hit_msg = (
+                    "The mounted knowledge Mods do not contain matching specifications or evidence."
+                    if is_en_mode
+                    else "マウント済みの知識Mod内に該当する仕様・根拠が見つからないため、不明です。"
+                )
+                return MicroDecisionFrame(
+                    action=ActionType.ANSWER,
+                    confidence=0.90,
+                    requires_grounding=False,
+                    direct_text=no_hit_msg,
+                )
+            focused_list = [f"[{h.chunk_id} | {h.title}]: {sn}" for h, sn in selected_pairs]
+            if _is_strict_json_query(user_query):
+                ans_json = self._run_direct_or_json_answer(
+                    user_query=user_query, persona_id=persona_id, l2_snippets=focused_list
+                )
+                return MicroDecisionFrame(
+                    action=ActionType.ANSWER,
+                    confidence=0.95,
+                    requires_grounding=True,
+                    direct_text=ans_json,
+                )
+            # Defer single-pass grounded voice generation to HostRouterFSM.synthesize_with_persona()
+            self._pending_focused_facts = (user_query, focused_list)
+            return MicroDecisionFrame(
+                action=ActionType.ANSWER,
+                confidence=0.95,
+                requires_grounding=True,
+                direct_text="",
+            )
+
+        if pred_tok == "<|ek_ans_direct|>":
+            ans_direct = self._run_direct_or_json_answer(user_query=user_query, persona_id=persona_id)
+            return MicroDecisionFrame(
+                action=ActionType.ANSWER,
+                confidence=0.95,
+                requires_grounding=False,
+                direct_text=ans_direct,
+            )
+
+        # Defensive fallback if an unrecognized token is returned
+        if not l2_evidence and not l2_searched:
+            return MicroDecisionFrame(
+                action=ActionType.SEARCH_L2, confidence=0.75, requires_grounding=True, search_query=user_query
+            )
+        if l2_evidence:
+            self._pending_focused_facts = (user_query, [f"[{h.chunk_id} | {h.title}]: {sn}" for h, sn in selected_pairs])
+            return MicroDecisionFrame(action=ActionType.ANSWER, confidence=0.80, requires_grounding=True, direct_text="")
+        return MicroDecisionFrame(
+            action=ActionType.ANSWER,
+            confidence=0.75,
+            requires_grounding=False,
+            direct_text="マウント済みの知識Mod内に該当する仕様・根拠が見つかりませんでした。",
+        )
+
+    def decide(
+        self,
+        user_query: str,
+        engram_lookup: LookupResult,
+        l2_evidence: list[SearchHit],
+        persona_id: str,
+        l2_searched: bool = False,
+    ) -> MicroDecisionFrame:
+        if self.use_triage_head:
+            return self._decide_via_triage_head(
+                user_query=user_query,
+                engram_lookup=engram_lookup,
+                l2_evidence=l2_evidence,
+                persona_id=persona_id,
+                l2_searched=l2_searched,
+            )
+        l1_status = (
+            "NONE (zero_flag=true)"
+            if engram_lookup.zero_flag
+            else f"HIT ({engram_lookup.total_hits} probes across {engram_lookup.matched_mods})"
+        )
+        tools_hint = ""
+        if self.active_tool_schemas:
+            names = [t.get("name", "tool") for t in self.active_tool_schemas[:3]]
+            tools_hint = f"\n[ACTIVE_MOD_TOOLS]: {', '.join(names)}"
+
+        persona_rule = self.persona_registry.get(persona_id, DEFAULT_PERSONA_MODS["ja_natural_default"])
+
+        if l2_evidence:
+            fixed_text = (
+                f"{_TRIAGE_SYSTEM_PROMPT}\n[L1_ENGRAM_SIGNAL]: {l1_status}\n"
+                f"[L2_EVIDENCE]:\n{tools_hint}\n"
+                f"[VOICE_RULE_IF_DIRECT_ANSWER]: {persona_rule}\n[USER_QUERY]: {user_query}"
+            )
+            max_chars, max_l2_toks = self._l2_budget_limits(fixed_text)
+            selected_pairs = select_diverse_l2_evidence(
+                user_query=user_query,
+                l2_evidence=l2_evidence,
+                max_total_chars=max_chars,
+                max_chunks=5,
+                max_l2_tokens=max_l2_toks,
+                token_counter=self._make_token_counter(),
+            )
+            l2_block = "\n".join(f"- [{h.chunk_id} | {h.title}]: {snippet}" for h, snippet in selected_pairs)
+            # Generic Host Epistemic Symbol-Presence Guard: flag queried code symbols absent from L2
+            q_terms = _extract_coverage_terms(user_query)
+            _, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
+            l2_full_low = "\n".join(f"{h.title}\n{h.content}" for h in l2_evidence).lower()
+            missing_syms: list[str] = []
+            for sym in q_syms:
+                if len(sym) < 6:
+                    continue
+                if sym.lower() in l2_full_low:
+                    continue
+                # Qualified symbol `ClassName.MethodName`: treat as present if all non-trivial parts appear in L2
+                if "." in sym:
+                    parts = [p for p in sym.split(".") if len(p) >= 3]
+                    if parts and all(p.lower() in l2_full_low for p in parts):
+                        continue
+                if is_grounded_conceptual_symbol(sym, l2_full_low, q_terms):
+                    continue
+                missing_syms.append(sym)
+            if missing_syms:
+                l2_block = (
+                    f"[MISSING_SYMBOLS_IN_L2]: {', '.join(missing_syms)} "
+                    "(NOT defined anywhere in mounted L2 Mods — state honestly that these symbols are absent; "
+                    "NEVER invent return types, signatures, constants, or error codes for them!)\n"
+                    + l2_block
+                )
+        elif l2_searched:
+            l2_block = (
+                "SEARCHED_EMPTY (0 matches found in mounted L2 Mods — do NOT output SEARCH_L2 again; "
+                "for unseen/fictional APIs, private configs, or future events, state honestly in direct_text "
+                "that local Mods lack the specification, or DELEGATE if requested; for universal math, logic, "
+                "general programming fundamentals, or explicit JSON formatting instructions, answer directly and accurately)"
+            )
+        else:
+            l2_block = "NONE (not searched yet)"
+
+        user_block = (
+            f"[L1_ENGRAM_SIGNAL]: {l1_status}\n"
+            f"[L2_EVIDENCE]:\n{l2_block}{tools_hint}\n"
+            f"[VOICE_RULE_IF_DIRECT_ANSWER]: {persona_rule}\n"
+            f"[USER_QUERY]: {user_query}"
+        )
+
+        raw, wall_ms, step_out = self._run_chat(
+            messages=[
+                {"role": "system", "content": _TRIAGE_SYSTEM_PROMPT},
+                {"role": "user", "content": user_block},
+            ],
+            max_new_tokens=self.decide_max_tokens,
+            temperature=0.0,
+            cvec_phase_gate=False,  # Stage-3 invariant: 0-ULP CVec bypass on strict JSON triage
+            engram=EngramInput256.from_lookup(engram_lookup),
+        )
+
+        try:
+            parsed = extract_clean_json_object(raw)
+            frame = MicroDecisionFrame.from_json(parsed)
+            self.call_metrics.append(
+                HALCallMetrics(
+                    phase="decide",
+                    ttft_ms=step_out.ttft_ms,
+                    tpot_ms=step_out.tpot_ms,
+                    tokens_generated=step_out.tokens_generated,
+                    throughput_tok_s=step_out.throughput_tok_s,
+                    wall_ms=wall_ms,
+                    strict_json_ok=True,
+                    cvec_phase_gate=False,
+                )
+            )
+            if frame.direct_text and contains_prompt_echo(frame.direct_text):
+                self.prompt_echo_blocks += 1
+                if frame.action == ActionType.ANSWER and l2_evidence:
+                    return MicroDecisionFrame(
+                        action=ActionType.ANSWER,
+                        confidence=frame.confidence,
+                        requires_grounding=frame.requires_grounding,
+                        direct_text="",
+                    )
+                if frame.action == ActionType.ASK_USER:
+                    return MicroDecisionFrame(
+                        action=ActionType.ASK_USER,
+                        confidence=frame.confidence,
+                        requires_grounding=False,
+                        direct_text="",
+                    )
+                return MicroDecisionFrame(
+                    action=ActionType.ANSWER,
+                    confidence=0.7,
+                    requires_grounding=False,
+                    direct_text="マウント済みの知識Mod内に該当する仕様・根拠が見つかりませんでした。",
+                )
+            return frame
+        except Exception:
+            self.call_metrics.append(
+                HALCallMetrics(
+                    phase="decide",
+                    ttft_ms=step_out.ttft_ms,
+                    tpot_ms=step_out.tpot_ms,
+                    tokens_generated=step_out.tokens_generated,
+                    throughput_tok_s=step_out.throughput_tok_s,
+                    wall_ms=wall_ms,
+                    strict_json_ok=False,
+                    cvec_phase_gate=False,
+                )
+            )
+            if not l2_evidence and not l2_searched:
+                return MicroDecisionFrame(action=ActionType.SEARCH_L2, search_query=user_query)
+            safe_txt = strip_think_tags(raw)
+            is_echo = contains_prompt_echo(safe_txt)
+            if is_echo:
+                self.prompt_echo_blocks += 1
+            if (not safe_txt) or safe_txt.lstrip().startswith("{") or is_echo:
+                if l2_evidence:
+                    revoiced = self.synthesize_with_persona(
+                        user_query=user_query,
+                        structured_facts=[h.content for h in l2_evidence[:3]],
+                        persona_id=persona_id,
+                    )
+                    return MicroDecisionFrame(action=ActionType.ANSWER, confidence=0.8, direct_text=revoiced)
+                safe_txt = "マウント済みの知識Mod内に該当する仕様・根拠が見つかりませんでした。"
+            return MicroDecisionFrame(action=ActionType.ANSWER, confidence=0.7, direct_text=safe_txt)
+
+    def synthesize_with_persona(
+        self,
+        user_query: str,
+        structured_facts: list[str],
+        persona_id: str,
+        mode: str = "SYNTHESIZE",
+    ) -> str:
+        effective_facts = structured_facts
+        if self.use_triage_head and self._pending_focused_facts is not None:
+            pending_q, pending_list = self._pending_focused_facts
+            self._pending_focused_facts = None
+            if pending_q == user_query and pending_list:
+                effective_facts = pending_list
+
+        persona_rule = self._effective_voice_rule(persona_id, cvec_phase_gate=True)
+        if mode == "PASSTHROUGH_ARTIFACT":
+            sys_msg = (
+                "You are the local Persona Voice layer of engram-kernel-ai. "
+                "A large code/document artifact has already been delivered directly to the user. "
+                f"Write a brief 1-2 sentence handoff summary following this voice rule: {persona_rule}"
+            )
+        else:
+            counterfactual_clause = (
+                "When [VERIFIED_FACTS] defines custom or counterfactual rules, follow [VERIFIED_FACTS] strictly "
+                "without mentioning conflicting real-world defaults. "
+                if self.use_triage_head
+                else ""
+            )
+            sys_msg = (
+                "You are the local Persona Voice layer of engram-kernel-ai. "
+                "Answer the user accurately using ONLY the verified facts provided below. "
+                "Do NOT echo [USER_QUERY] or [VERIFIED_FACTS] headers. "
+                f"{counterfactual_clause}"
+                "CRITICAL: Never guess or fill in missing constants, magic headers, error codes, or numbers "
+                "from outside [VERIFIED_FACTS]; if a requested value is absent from [VERIFIED_FACTS], "
+                "explicitly state that it is not included in the retrieved local facts. "
+                "Preserve exact file paths, IP addresses, and <REDACTED_SECRET_n> placeholders from [VERIFIED_FACTS] verbatim. "
+                f"Follow this voice rule strictly: {persona_rule}"
+            )
+
+        fixed_synth_overhead = f"{sys_msg}\n[USER_QUERY]: {user_query}\n[VERIFIED_FACTS]:\n"
+        max_chars, max_l2_toks = self._l2_budget_limits(fixed_synth_overhead)
+        tok_counter = self._make_token_counter()
+        kept_facts: list[str] = []
+        used_chars = 0
+        used_toks = 0
+        for f in effective_facts:
+            if not f:
+                continue
+            rem_c = max_chars - used_chars
+            if rem_c < 120:
+                break
+            chunk = f[:rem_c]
+            if tok_counter is not None:
+                rem_t = max_l2_toks - used_toks - 4  # reserve bullet/newline tokens
+                if rem_t < 80:
+                    break
+                if tok_counter(chunk) > rem_t:
+                    lo, hi = 0, len(chunk)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if tok_counter(chunk[:mid]) <= rem_t:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    chunk = chunk[:lo]
+                if not chunk:
+                    break
+                used_toks += tok_counter(f"- {chunk}\n")
+            kept_facts.append(f"- {chunk}")
+            used_chars += len(chunk)
+        facts_block = "\n".join(kept_facts)
+
+        raw, wall_ms, step_out = self._run_chat(
+            messages=[
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": f"[USER_QUERY]: {user_query}\n[VERIFIED_FACTS]:\n{facts_block}"},
+            ],
+            max_new_tokens=self.synth_max_tokens,
+            temperature=0.0,
+            cvec_phase_gate=True,  # Surface persona voice phase
+            engram=EngramInput256.zero(),
+        )
+        self.call_metrics.append(
+            HALCallMetrics(
+                phase="synthesize",
+                ttft_ms=step_out.ttft_ms,
+                tpot_ms=step_out.tpot_ms,
+                tokens_generated=step_out.tokens_generated,
+                throughput_tok_s=step_out.throughput_tok_s,
+                wall_ms=wall_ms,
+                strict_json_ok=None,
+                cvec_phase_gate=True,
+            )
+        )
+        cleaned = strip_think_tags(raw)
+        if _is_degenerate_fence_or_dot_output(cleaned):
+            cleaned = self._retry_plain_japanese_prose(
+                user_query=user_query,
+                facts=effective_facts,
+                persona_rule=persona_rule,
+            )
+        if contains_prompt_echo(cleaned):
+            self.prompt_echo_blocks += 1
+            return "マウント済みの知識Modの根拠から有効な応答を生成できませんでした（Prompt-Echo遮断）。"
+        return cleaned

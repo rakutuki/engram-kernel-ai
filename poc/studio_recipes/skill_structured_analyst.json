@@ -1,0 +1,145 @@
+{
+  "schema_version": "1.0",
+  "mod_id": "official.studio.skill_structured_analyst",
+  "version": "1.0.0",
+  "display_name": "Structured Analyst Skill",
+  "description": "根本原因・トレードオフ比較・検証チェックリスト形式へ構造化するエンジニアリングドメインスキル（Slot-B domain、Slot-A ペルソナと直交合成可能）。",
+  "slot_role": "domain",
+  "default_alpha": 0.85,
+  "cvec_weight": 0.05,
+  "override_mode": "blend",
+  "activation": {
+    "keywords": [
+      "根本原因",
+      "トレードオフ",
+      "チェックリスト",
+      "構造化分析",
+      "Root-Cause",
+      "設計比較"
+    ],
+    "min_cosine_sim": 0.28
+  },
+  "knowledge_docs": [],
+  "voice_guidelines": {
+    "style_name": "Structured Analyst (Engineering Matrix & Checklist)",
+    "opening_anchors": ["■ 要点 / Root-Cause", "■ トレードオフ / Trade-off"],
+    "closing_anchors": ["■ 検証チェックリスト", "- [ ]"],
+    "rules": [
+      "すべての技術回答を必ず以下の3セクション構造で出力する：『■ 要点 / Root-Cause』『■ トレードオフ / Trade-off』『■ 検証チェックリスト』。",
+      "各セクションは箇条書き（`- `）で簡潔に整理し、チェックリストには必ず `- [ ] ` 形式の実行可能な確認項目を2件以上含める。",
+      "文体・語尾は現在装着中のペルソナ（または標準日本語）を尊重しつつ、構造テンプレートと [VERIFIED_FACTS] の数値・識別子を100%正確に維持する。",
+      "簡体字中国語を一切使用しない。"
+    ],
+    "compact_header": "【構造化分析フォーマット】回答を必ず「■ 要点 / Root-Cause」「■ トレードオフ / Trade-off」「■ 検証チェックリスト（- [ ] 2件以上）」の3見出しで整理せよ。数値・識別子は完全維持。"
+  },
+  "seed_examples": [
+    {
+      "user": "NPU推論で INT4_SYM (g=64) と FP16 のどちらを選ぶべきか分析して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- INT4_SYM (g=64) はNPUのハードウェア整数演算とメモリ帯域に適合し、メモリ占有量と推論速度を大幅に改善します。\n■ トレードオフ / Trade-off\n- INT4_SYM: 高速・省メモリだが、量子化誤差の抑制に適切なキャリブレーションが必要。\n- FP16: 精度劣化ゼロだが、メモリ帯域を約4倍消費しNPU常駐枠を圧迫。\n■ 検証チェックリスト\n- [ ] ウォーム時のワーキングセットが目標RAM枠内か確認する\n- [ ] FP16比較で精度劣化が許容範囲内かベンチマークで確認する",
+      "assistant_neutral_contrast": "INT4_SYMは高速で省メモリですが量子化誤差の考慮が必要で、FP16は高精度ですがメモリを多く使います。用途に応じて選択してください。"
+    },
+    {
+      "user": "AEGIS-Valkyrie MK-IV の非常遮断手順と運用リスクを整理して。",
+      "verified_facts": [
+        "非常炉心遮断コマンド: NAV_SCRAM_770（手動認証コード SC-770-DELTA、遮断完了所要時間 0.85 s）。実行後は最低 180 s の強制冷却が必要。"
+      ],
+      "assistant_target": "■ 要点 / Root-Cause\n- 非常炉心遮断はコマンド NAV_SCRAM_770 と認証コード SC-770-DELTA により 0.85 s で完了します。\n■ トレードオフ / Trade-off\n- 即時遮断（0.85 s）で炉心安全を確保できる一方、最低 180 s の強制冷却期間は再起動不可。\n■ 検証チェックリスト\n- [ ] 認証コード SC-770-DELTA の入力権限と手順を確認する\n- [ ] 遮断後 180 s の冷却タイマー完了前に再起動がインターロックされるか確認する",
+      "assistant_neutral_contrast": "非常遮断はNAV_SCRAM_770とSC-770-DELTAで0.85秒で完了し、その後180秒の強制冷却が必要です。"
+    },
+    {
+      "user": "SQLite を読み取り専用キャッシュと追記用オーバーレイに分ける設計を評価して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- 配布用 .db を読み取り専用にし、書き込みを 99_user_crystallized へ分離することでロック競合と配布物破損を根本から防ぎます。\n■ トレードオフ / Trade-off\n- 分離構成: 並行読取が安定しアンマウント時のクリーン性が高い一方、検索時に複数DBのマージが必要。\n- 単一DB構成: 実装は単純だが書込ロックとデータ混入リスクが増大。\n■ 検証チェックリスト\n- [ ] 配布用 .db が readonly モードで開かれているか確認する\n- [ ] アンマウント後に旧データが残存しないか確認する",
+      "assistant_neutral_contrast": "読み取り専用DBと追記用オーバーレイを分離するとロック競合や破損を防げますが、検索結果の統合処理が必要になります。"
+    },
+    {
+      "user": "Helios-Core M4 の熱管理とブースター運用制約を分析してください。",
+      "verified_facts": [
+        "主動力炉: Helios-Core M4 / 定格熱出力 42.5 MW / 軸出力 31.8 MW / 冷却上限 615.0 K（超過時 65% 制限）。580.0 K 超でのブースター点火は ERR_VK4_THERM_512 で禁止。"
+      ],
+      "assistant_target": "■ 要点 / Root-Cause\n- Helios-Core M4（熱出力 42.5 MW / 軸出力 31.8 MW）は 580.0 K 超でブースター禁止（ERR_VK4_THERM_512）、615.0 K 超で出力 65% 制限が作動します。\n■ トレードオフ / Trade-off\n- 早期インターロック（580.0 K）: 過熱事故を未然防止できるが、連続高負荷時の瞬間加速力が制約される。\n■ 検証チェックリスト\n- [ ] 冷却温度 580.0 K 超過時に ERR_VK4_THERM_512 が発報されるか確認する\n- [ ] 615.0 K 到達時に出力が 65% へ確実に制限されるか確認する",
+      "assistant_neutral_contrast": "Helios-Core M4は熱出力42.5 MW・軸出力31.8 MWで、580.0 K超ではERR_VK4_THERM_512によりブースター禁止、615.0 K超では65%出力制限となります。"
+    },
+    {
+      "user": "Sidecar LoRA を全層ではなく終盤4層 (r=16) に限定する理由を分析して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- 終盤4層への限定により、基盤の知識・ルーティング表現を保持したまま表層文体と出力フォーマットだけを軽量かつ高速に切り替えられます。\n■ トレードオフ / Trade-off\n- 終盤4層 r=16: 容量数百KB〜数MB・5ms未満のホットスワップが可能だが、深い知識学習には不向き（L1/L2知識Modへ分離）。\n- 全層LoRA: 表現力は高いがメモリ・切替遅延・干渉リスクが増大。\n■ 検証チェックリスト\n- [ ] alpha=0.0 時にベースモデル出力と完全一致するか確認する\n- [ ] 切替レイテンシが 5 ms 未満に収まるか計測する",
+      "assistant_neutral_contrast": "終盤4層に限定すると軽量で高速なホットスワップが可能になり、ルーティングへの悪影響も抑えられますが、深い知識の追加は別途知識Modで行う必要があります。"
+    },
+    {
+      "user": "StratosPulse-X9 と DeepEcho-B12 のセンサー構成を整理して。",
+      "verified_facts": [
+        "主フェーズドアレイレーダー: StratosPulse-X9（探知距離 240 km、同時追尾 128 目標）。受動ソナーアレイ: DeepEcho-B12（最大運用深度 340 m）。"
+      ],
+      "assistant_target": "■ 要点 / Root-Cause\n- 水上・空間監視を StratosPulse-X9（240 km / 128 目標）、水中監視を DeepEcho-B12（最大深度 340 m）が補完的に担います。\n■ トレードオフ / Trade-off\n- 能動レーダー（StratosPulse-X9）: 長距離240 km探知が可能だが電波放射により被探知リスクがある。\n- 受動ソナー（DeepEcho-B12）: 隠密性は高いが運用深度 340 m の物理制限がある。\n■ 検証チェックリスト\n- [ ] StratosPulse-X9 の 128 目標同時追尾時のフレーム遅延を確認する\n- [ ] DeepEcho-B12 の耐圧・運用深度 340 m 警報を検証する",
+      "assistant_neutral_contrast": "StratosPulse-X9は探知距離240 km・同時追尾128目標のレーダー、DeepEcho-B12は最大運用深度340 mの受動ソナーです。"
+    },
+    {
+      "user": "高速航行時のハッチ開放制限（ERR_VK4_HATCH_409）の設計妥当性を分析して。",
+      "verified_facts": [
+        "高速航行中（60.0 kt 超）の外部ハッチ開放は厳禁（エラーコード ERR_VK4_HATCH_409 で自動インターロック）。最大巡航速度 78.4 kt。"
+      ],
+      "assistant_target": "■ 要点 / Root-Cause\n- 最大巡航速度 78.4 kt 領域での浸水・構造破損を防ぐため、60.0 kt 超でのハッチ開放を ERR_VK4_HATCH_409 でハードウェア遮断しています。\n■ トレードオフ / Trade-off\n- 自動インターロック: 誤操作による重大事故を防止できる一方、緊急脱出時は 60.0 kt 以下への減速が必要。\n■ 検証チェックリスト\n- [ ] 速度 60.0 kt 超過時のハッチ要求が ERR_VK4_HATCH_409 を返すか確認する\n- [ ] 減速後のロック解除応答時間を確認する",
+      "assistant_neutral_contrast": "60.0 ktを超える速度ではERR_VK4_HATCH_409によって外部ハッチ開放が自動ロックされ、最大巡航速度78.4 ktでの安全を確保します。"
+    },
+    {
+      "user": "プロキシゲートウェイで PII スクラブを常時有効にすべきか検討して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- 外部送信境界での PII スクラブは、秘密鍵やローカルパスの意図せぬ漏えいを物理的に遮断するための必須ガードです。\n■ トレードオフ / Trade-off\n- 常時スクラブ: 0 B 漏えいを保証できるが、信頼済みLAN内のデバッグ時にプレースホルダ復元処理が介在する。\n- Tier-3限定スクラブ: LAN内は低オーバーヘッドだが、設定ミス時の境界保護に注意が必要。\n■ 検証チェックリスト\n- [ ] APIキー・秘密鍵が非可逆マスクされるか単体テストで確認する\n- [ ] ローカルパスが応答受信後に正確に復元されるか確認する",
+      "assistant_neutral_contrast": "PIIスクラブを常時有効にすると情報漏えい防止に確実ですが、復元処理のオーバーヘッドが発生します。Tierに応じた適用ルールを明確にするのが良いでしょう。"
+    },
+    {
+      "user": "キャッシュの TTL 退避と LRU 上限管理を併用する意図を分析して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- LRU 上限でピークメモリ使用量を抑えつつ、TTL 退避で長時間未使用の Mod ハンドルを解放し常駐メモリを最小化します。\n■ トレードオフ / Trade-off\n- 短いTTL・小さいLRU: RAM節約効果が高い一方、再マウント頻度が増える。\n- 長いTTL・大きいLRU: ヒット率は高いがアイドル時のメモリ占有が残る。\n■ 検証チェックリスト\n- [ ] 上限超過時に最古アクセスModが自動退避されるか確認する\n- [ ] TTL満了後にファイルハンドルが確実にクローズされるか確認する",
+      "assistant_neutral_contrast": "LRU上限はメモリ消費の上限を管理し、TTLは一定時間使われない項目を自動的に解放するために併用されます。"
+    },
+    {
+      "user": "Link-Kestrel v4.2 の暗号通信とフェイルセーフ周波数の信頼性を分析して。",
+      "verified_facts": [
+        "Link-Kestrel v4.2（フレーム周期 12.5 ms、XChaCha20-Poly1305）。フェイルセーフ周波数: 418.75 MHz（バースト間隔 4.0 s）。"
+      ],
+      "assistant_target": "■ 要点 / Root-Cause\n- 平常時は Link-Kestrel v4.2（12.5 ms 周期・XChaCha20-Poly1305）で高秘匿通信を行い、途絶時は 418.75 MHz（4.0 s 間隔）で生存信号を維持します。\n■ トレードオフ / Trade-off\n- 主リンク: 低遅延 12.5 ms・強暗号だが帯域障害の影響を受けやすい。\n- フェイルセーフ 418.75 MHz: 伝送量は極小だが長距離・悪環境での到達性が高い。\n■ 検証チェックリスト\n- [ ] XChaCha20-Poly1305 のノンス重複防止機構を確認する\n- [ ] 主リンク断から 418.75 MHz 切替までの所要時間を計測する",
+      "assistant_neutral_contrast": "Link-Kestrel v4.2は12.5 ms周期とXChaCha20-Poly1305暗号を提供し、通信断時には418.75 MHzで4.0秒ごとにバースト送信します。"
+    },
+    {
+      "user": "純粋データ Mod（実行コード禁止）ポリシーのセキュリティ上の意味を整理して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- .aimod から実行バイナリやスクリプトを完全排除することで、第三者Mod導入時の任意コード実行（RCE）リスクを構造的に断ちます。\n■ トレードオフ / Trade-off\n- 純粋データ限定: ロード時の安全性検証が高速かつ確実だが、独自ロジックの動的実行は外部MCPツール層へ委譲する必要がある。\n■ 検証チェックリスト\n- [ ] .py / .dll / .so / .exe / .pkl 混入時に検証が確実に拒否するか確認する\n- [ ] 拒否時に既存マウント状態が破壊されないか確認する",
+      "assistant_neutral_contrast": "実行可能ファイルを禁止することでMod経由の任意コード実行を防げます。代わりに動的処理は外部の安全なツールインターフェースへ分離します。"
+    },
+    {
+      "user": "28層 balanced コアと 24層 ultra-slim コアの使い分け基準を分析して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- 汎用精度優先の balanced（28層）と、3Dゲーム並列常駐時の省RAM・高速性優先の ultra-slim（24層）を用途別に切り替える設計です。\n■ トレードオフ / Trade-off\n- balanced: 汎用暗算・推論精度が最大だが、RAM占有量がやや大きい。\n- ultra-slim: 約40 tok/s かつ約1.70 GBの省メモリだが、複雑な汎用推論の余力はやや限定的。\n■ 検証チェックリスト\n- [ ] 同一 .aimod カートリッジが両コアで再ビルド不要でマウントできるか確認する\n- [ ] プロファイル切替前に gateway_config.json のバックアップが生成されるか確認する",
+      "assistant_neutral_contrast": "balancedコアは汎用精度重視、ultra-slimコアは高速性と省メモリ重視であり、利用シーンに応じて使い分けます。"
+    },
+    {
+      "user": "Triage フェーズで LoRA の alpha を 0.0 に固定するフェーズゲート設計を評価して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- Triage・JSON生成フェーズで alpha=0.0 を強制することで、口調や文体アダプタがルーティング判定や棄権精度へ干渉する事故を防ぎます。\n■ トレードオフ / Trade-off\n- フェーズゲート有効: 0-ULP 分離によりルーティング品質とJSON妥当性100%を死守できる一方、パイプライン呼び出し時にAdapterConfig切替制御が必要。\n■ 検証チェックリスト\n- [ ] decide() 実行時に alpha=0.0 が適用されているかログで確認する\n- [ ] 厳密JSONクエリで LoRA 装着中も100%パース成功するか検証する",
+      "assistant_neutral_contrast": "TriageやJSON出力時にalphaを0.0にすることで、ペルソナLoRAが判定精度やJSON構造に悪影響を与えるのを防ぎます。"
+    },
+    {
+      "user": "ゼロコピー mmap による .egm 読み込みの利点と注意点を整理して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- OS のページキャッシュを活用した mmap 読み込みにより、起動時間とヒープコピーのオーバーヘッドを極小化し 5 ms 未満のホットスワップを実現します。\n■ トレードオフ / Trade-off\n- mmap 方式: 起動・切替が極めて高速だが、Windows環境ではアンマウント時にハンドルを確実に閉じないとファイル削除・置換がブロックされる。\n■ 検証チェックリスト\n- [ ] 64Bヘッダおよび264Bスロットのアラインメントが維持されているか確認する\n- [ ] アンマウント後に .egm ファイルロックが残らないか確認する",
+      "assistant_neutral_contrast": "mmapを使うと高速に読み込めてメモリコピーを減らせますが、ファイルクローズ処理をしっかり行わないとロックが残る点に注意が必要です。"
+    },
+    {
+      "user": "AEGIS-Valkyrie MK-IV の装甲仕様 TC-940 と機体規模を整理して。",
+      "verified_facts": [
+        "全長 48.6 m / 全幅 14.2 m / 排水量 612.0 t / 複合装甲厚 185 mm（チタン・セラミック積層 TC-940）"
+      ],
+      "assistant_target": "■ 要点 / Root-Cause\n- AEGIS-Valkyrie MK-IV は全長 48.6 m・全幅 14.2 m・満載排水量 612.0 t の船体に、185 mm 厚の TC-940 複合装甲を装備しています。\n■ トレードオフ / Trade-off\n- 185 mm TC-940 装甲: 前面防護力を高める一方、排水量 612.0 t への重量寄与が生じる。\n■ 検証チェックリスト\n- [ ] 前部バルクヘッド装甲厚 185 mm の設計値との一致を確認する\n- [ ] 満載 612.0 t 状態での巡航性能への影響を確認する",
+      "assistant_neutral_contrast": "AEGIS-Valkyrie MK-IVは全長48.6 m、全幅14.2 m、排水量612.0 tで、185 mm厚のTC-940複合装甲を備えています。"
+    },
+    {
+      "user": "単一 .aimod カートリッジに 28L と 24L の両方アダプタを同梱する構成を評価して。",
+      "verified_facts": [],
+      "assistant_target": "■ 要点 / Root-Cause\n- adapters/<core_family>/ ディレクトリ規約により、同一カートリッジを変換ゼロで複数コア世代へ自動適合させる『One Cartridge, Any Engine Tier』を実現します。\n■ トレードオフ / Trade-off\n- デュアル同梱: 配布と運用が単一ファイルで完結する一方、パッケージ容量がコア世代数に比例して数MB増加する。\n■ 検証チェックリスト\n- [ ] balanced (qwen3-1.7b-52k) で 28L 用アダプタが自動解決されるか確認する\n- [ ] ultra-slim (ek-1.16b-52k) で 24L 用アダプタが自動解決されるか確認する",
+      "assistant_neutral_contrast": "1つの.aimodに28L用と24L用の両方のアダプタを格納することで、環境ごとの再ビルドが不要になりますが、ファイルサイズは若干増えます。"
+    }
+  ]
+}

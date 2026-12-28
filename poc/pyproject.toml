@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "engram-kernel-poc"
+version = "0.1.0"
+description = "Minimal Proof-of-Concept & Evaluation Harness for engram-kernel-ai (Pluggable Engram + Modding AI)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "xxhash>=3.4",
+]
+
+[project.optional-dependencies]
+socket = [
+    "torch>=2.4",
+    "transformers>=4.48",
+    "safetensors>=0.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ek_core*", "poc_b_socket*", "poc_a_router*", "bench*"]
