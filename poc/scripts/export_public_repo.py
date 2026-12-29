@@ -7,6 +7,7 @@ files from the source workspace—without running destructive history commands
 
 Usage:
     python poc/scripts/export_public_repo.py --out-dir ../engram-kernel-ai-public
+    python poc/scripts/export_public_repo.py --out-dir ../engram-kernel-ai-public --incremental --tracked-only --tag v0.8.0
     python poc/scripts/export_public_repo.py --audit-only ../engram-kernel-ai-public
 """
 
@@ -250,16 +251,82 @@ def _remove_dir_with_readonly_retry(target: Path) -> None:
         shutil.rmtree(target, onerror=lambda f, p, ei: _on_exc(f, p, ei[1]))
 
 
+DEFAULT_COMMIT_MESSAGE = (
+    "engram-kernel-ai v0.8.0: Pre-Crystallized .aimod Pack Forging, "
+    "87.5% Pure-NPU Grounded Synthesis & SSD Deep Vault"
+)
+
+
+def _unlink_with_readonly_retry(target: Path) -> None:
+    try:
+        target.unlink()
+    except PermissionError:
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        target.unlink()
+
+
+def _sync_incremental_tree(src_root: Path, dst_root: Path, files: Sequence[str]) -> dict[str, int]:
+    """Synchronize non-.git working tree inside `dst_root` to match `files` exactly."""
+    files_set = set(files)
+    removed_files = 0
+    removed_dirs = 0
+
+    for dirpath, dirnames, filenames in os.walk(dst_root, topdown=False):
+        cur_dir = Path(dirpath)
+        try:
+            rel_dir = cur_dir.relative_to(dst_root)
+        except ValueError:
+            continue
+        if rel_dir.parts and rel_dir.parts[0] == ".git":
+            continue
+
+        for fname in filenames:
+            if not rel_dir.parts and fname == ".git":
+                continue
+            fp = cur_dir / fname
+            rel_posix = _norm_posix(str(fp.relative_to(dst_root)))
+            if rel_posix not in files_set:
+                _unlink_with_readonly_retry(fp)
+                removed_files += 1
+
+        if rel_dir.parts:
+            try:
+                if not any(cur_dir.iterdir()):
+                    cur_dir.rmdir()
+                    removed_dirs += 1
+            except OSError:
+                pass
+
+    for rel_posix in files:
+        src_file = src_root / rel_posix
+        dst_file = dst_root / rel_posix
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+
+    return {"removed_files": removed_files, "removed_dirs": removed_dirs}
+
+
 def export_public_repo(
     repo_root: Path,
     out_dir: Path,
     *,
     exclude_internal_prompts: bool = False,
     include_untracked_clean: bool = True,
-    commit_message: str = "feat: initial public release of engram-kernel-ai v0.7.0",
+    commit_message: str = DEFAULT_COMMIT_MESSAGE,
     overwrite: bool = False,
+    incremental: bool = False,
+    tag: str | None = None,
 ) -> dict[str, Any]:
-    """Export clean files into a fresh standalone Git repository at `out_dir`.
+    """Export clean files into a standalone Git repository at `out_dir`.
+
+    When `incremental=False` (default), initializes a fresh Git repository.
+    When `incremental=True`, preserves the existing `.git` history in `out_dir`,
+    synchronizes all non-`.git` files cleanly, creates a fast-forward child commit
+    (when changes exist), optionally creates/updates an annotated Git tag, and runs
+    the full multi-commit `git log -p --all` 5-gate release audit.
 
     Never mutates the source repository or its Git history.
     """
@@ -267,12 +334,11 @@ def export_public_repo(
     dst_root = Path(out_dir).resolve()
     _is_safe_out_dir(src_root, dst_root)
 
-    if dst_root.exists():
-        if not overwrite:
-            raise FileExistsError(
-                f"Output directory already exists: {dst_root}. Pass overwrite=True or --overwrite."
-            )
-        _remove_dir_with_readonly_retry(dst_root)
+    if incremental and overwrite:
+        raise ValueError(
+            "Cannot combine incremental=True (--incremental) with overwrite=True (--overwrite); "
+            "incremental mode preserves existing .git history."
+        )
 
     files = collect_exportable_files(
         src_root,
@@ -280,19 +346,52 @@ def export_public_repo(
         exclude_internal_prompts=exclude_internal_prompts,
     )
 
-    dst_root.mkdir(parents=True, exist_ok=True)
-    for rel_posix in files:
-        src_file = src_root / rel_posix
-        dst_file = dst_root / rel_posix
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_file, dst_file)
+    tag_clean = str(tag).strip() if tag is not None and str(tag).strip() else None
+    parent_sha: str | None = None
+    removed_files = 0
+    commit_created = False
 
-    # Initialize a fresh Git repo with release-only local identity
-    _run_git(["init", "-b", "main"], cwd=dst_root, check=True)
-    _run_git(["config", "user.name", "engram-kernel-ai-release"], cwd=dst_root, check=True)
-    _run_git(["config", "user.email", "release@engram-kernel-ai.local"], cwd=dst_root, check=True)
-    _run_git(["add", "--all"], cwd=dst_root, check=True)
-    _run_git(["commit", "--no-verify", "-m", commit_message], cwd=dst_root, check=True)
+    if incremental:
+        if not (dst_root / ".git").is_dir():
+            raise FileNotFoundError(
+                f"Incremental export requires an existing Git repository (.git) at: {dst_root}"
+            )
+        parent_sha = _run_git(["rev-parse", "HEAD"], cwd=dst_root, check=True).stdout.strip()
+        sync_stats = _sync_incremental_tree(src_root, dst_root, files)
+        removed_files = sync_stats["removed_files"]
+
+        _run_git(["config", "user.name", "engram-kernel-ai-release"], cwd=dst_root, check=True)
+        _run_git(["config", "user.email", "release@engram-kernel-ai.local"], cwd=dst_root, check=True)
+        _run_git(["add", "--all"], cwd=dst_root, check=True)
+        porcelain = _run_git(["status", "--porcelain"], cwd=dst_root, check=True).stdout.strip()
+        if porcelain:
+            _run_git(["commit", "--no-verify", "-m", commit_message], cwd=dst_root, check=True)
+            commit_created = True
+    else:
+        if dst_root.exists():
+            if not overwrite:
+                raise FileExistsError(
+                    f"Output directory already exists: {dst_root}. Pass overwrite=True or --overwrite."
+                )
+            _remove_dir_with_readonly_retry(dst_root)
+
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for rel_posix in files:
+            src_file = src_root / rel_posix
+            dst_file = dst_root / rel_posix
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
+
+        # Initialize a fresh Git repo with release-only local identity
+        _run_git(["init", "-b", "main"], cwd=dst_root, check=True)
+        _run_git(["config", "user.name", "engram-kernel-ai-release"], cwd=dst_root, check=True)
+        _run_git(["config", "user.email", "release@engram-kernel-ai.local"], cwd=dst_root, check=True)
+        _run_git(["add", "--all"], cwd=dst_root, check=True)
+        _run_git(["commit", "--no-verify", "-m", commit_message], cwd=dst_root, check=True)
+        commit_created = True
+
+    if tag_clean:
+        _run_git(["tag", "-a", "-f", tag_clean, "-m", commit_message], cwd=dst_root, check=True)
 
     commit_sha = _run_git(["rev-parse", "HEAD"], cwd=dst_root, check=True).stdout.strip()
     audit_result = audit_public_git_repo(dst_root)
@@ -300,8 +399,13 @@ def export_public_repo(
     return {
         "repo_root": str(src_root),
         "out_dir": str(dst_root),
+        "mode": "incremental" if incremental else "fresh",
         "exported_file_count": len(files),
+        "removed_file_count": removed_files,
+        "parent_sha": parent_sha,
         "commit_sha": commit_sha,
+        "commit_created": commit_created,
+        "tag": tag_clean,
         "commit_message": commit_message,
         "exclude_internal_prompts": exclude_internal_prompts,
         "include_untracked_clean": include_untracked_clean,
@@ -503,8 +607,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--commit-message",
-        default="feat: initial public release of engram-kernel-ai v0.7.0",
-        help="Commit message for the fresh public repository initial commit.",
+        default=DEFAULT_COMMIT_MESSAGE,
+        help="Commit message for the exported public repository commit.",
     )
     parser.add_argument(
         "--audit-only",
@@ -515,7 +619,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Allow replacing an existing --out-dir directory.",
+        help="Allow replacing an existing --out-dir directory (fresh git init; incompatible with --incremental).",
+    )
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Preserve existing .git history in --out-dir and stage a fast-forward child commit.",
+    )
+    parser.add_argument(
+        "--tag",
+        default=None,
+        help="Optional annotated Git tag to create/update on the exported HEAD (e.g. v0.8.0).",
     )
     parser.add_argument(
         "--max-file-mb",
@@ -538,9 +652,11 @@ def _print_report(payload: dict[str, Any], *, as_json: bool) -> None:
 
     audit = payload["audit"] if "audit" in payload else payload
     if "out_dir" in payload:
+        parent_note = f", parent {payload['parent_sha'][:10]}" if payload.get("parent_sha") else ""
+        tag_note = f", tag {payload['tag']}" if payload.get("tag") else ""
         print(
-            f"[EXPORT] {payload['exported_file_count']} files -> {payload['out_dir']} "
-            f"(commit {payload['commit_sha'][:10]})"
+            f"[EXPORT:{payload.get('mode', 'fresh')}] {payload['exported_file_count']} files -> "
+            f"{payload['out_dir']} (commit {payload['commit_sha'][:10]}{parent_note}{tag_note})"
         )
     status = "PASS" if audit["passed"] else "FAIL"
     print(f"[AUDIT] {status} ({audit['tracked_file_count']} tracked files)")
@@ -574,6 +690,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_untracked_clean=not args.tracked_only,
         commit_message=args.commit_message,
         overwrite=args.overwrite,
+        incremental=args.incremental,
+        tag=args.tag,
     )
     _print_report(result, as_json=args.json)
     return 0 if result["audit"]["passed"] else 1

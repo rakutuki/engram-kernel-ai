@@ -1,6 +1,6 @@
 [English](./README.md) | [日本語](./README.ja.md)
 
-# engram-kernel-ai (`v0.7.1` Public Beta)
+# engram-kernel-ai (`v0.8.0` Public Beta)
 
 **Minimal Core, Maximal Moddability.** — *Decouple reasoning from monolithic weights: run a sub-1GB microkernel on your laptop NPU (with automatic GPU/CPU fallback) and hot-swap pure-data `.aimod` cartridges for domain knowledge, live OCR/translation, and agent triage in `0.013 ms`.*
 
@@ -20,7 +20,7 @@ Monolithic LLMs bake fragile facts, languages, and personas into a single heavy 
 - **Pure-Data Security Boundary (`0` Executables)**: `AimodLoader.verify_pure_data_safety` strictly rejects executables/scripts (`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`), preventing code execution inside community mods.
 - **`0%` 3D-GPU NPU Residency**: Runs on the Intel AI Boost (48 TOPS) NPU while leaving your `Arc 140V` / dGPU completely free for games, video calls, or creative rendering.
 - **Automatic `NPU → GPU → CPU` Fallback**: No Copilot+ NPU? `SETUP-ENGRAM.bat` silently probes your hardware and automatically falls back from `NPU` to `GPU` to `CPU` on standard Windows PCs.
-- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.6.0`).
+- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.8.0`).
 
 ---
 
@@ -50,10 +50,12 @@ Monolithic LLMs bake fragile facts, languages, and personas into a single heavy 
 
 ## Verified Benchmarks (Lunar Lake / Intel AI Boost 48 TOPS NPU)
 
-All numbers below are directly measured on real hardware across Stage 1–20 audits (see [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) for full methodology and raw audit links).
+All numbers below are directly measured on real hardware across Stage 1–26 audits (see [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) for full methodology and raw audit links).
 
 | Capability | Verified Result | Notes |
 | --- | --- | --- |
+| **Pre-Crystallized `.aimod` Pure-NPU Grounded Q&A** | **`87.5%` (`21/24`)** | `2.86 MB` 36-topic pack, **`0` external LLM**, **`100%` (`6/6`)** hallucination guard, **`0.58 ms`** Shelf Auto-Recall (`83.3%`, `32.0 tok/s`), **`+4.4 MB`** RAM delta |
+| **On-Demand SSD Deep Vault (`30.5 GB` `Qwen4` `mmap`)** | **`0.0 MB` idle/evicted RAM** | 1-time cold extraction (`~3.46 GB` Private RAM, `--cpu-moe` Vulkan Hybrid) -> `.aimod` crystallization -> **`~0.51 s` TTFT** pure-NPU paraphrased recall; `3,584 MB` hard clamp & `0%` iGPU in 3D-game coexist mode |
 | **2-Slot LoRA Hot-Swap** | **`0.013 ms`** | `0` graph recompiles (`compile_count = 1`, `MODE_STATIC_RANK`) |
 | **0%-GPU Spatial Screen OCR** | **`55.0 ms`** warm average | Win32 GDI + warm WinRT `Windows.Media.Ocr`, `0%` 3D-GPU load |
 | **Sentence-Streaming TTS + 50 Hz Lip-Sync** | **`867 ms`** first-audio-ready | **`3.39×` faster** than full-response wait (`2,934.8 ms`), `0` dropped/duplicate chars |
@@ -66,7 +68,10 @@ All numbers below are directly measured on real hardware across Stage 1–20 aud
 
 ## Key Features
 
-- **Zero-Browser Native Desktop GUI & Win32 Tray Supervisor (`~20 MB` Open / `0 MB` Closed)**: Instant `< 0.2 s` dark-slate Tkinter/ttk cockpit with live NPU boot progress, 1-click live `日本語 ⇄ English` UI switching, core profile toggle (`balanced` ⇄ `ultra-slim`), 2-Slot LoRA mixer (`Σα ≤ 1.05`), `.aimod.zip` pure-data importer, JA⇄EN translator/glossary, and 6-check Setup Doctor — closing the window frees `100%` of UI RAM while keeping Engram resident in the system tray (optional Web Mod Studio stays live at `http://127.0.0.1:18080/ui`).
+- **Pre-Crystallized `.aimod` Pure-NPU Grounded Synthesis (`87.5%` `21/24`, `0` External LLM)**: Mount a `2.86 MB` 36-topic pure-data knowledge pack (`+4.4 MB` RAM) to answer technical engineering questions directly on the 48 TOPS NPU with **`100%` (`6/6`)** out-of-cartridge hallucination blocking, **`0.58 ms`** Shelf Auto-Recall (`83.3%` at `32.0 tok/s`), and zero external inference server calls.
+- **On-Demand SSD Deep Vault (`30.5 GB` `Qwen4` `mmap` + `--cpu-moe` Vulkan Hybrid)**: Keep **`0.0 MB` idle/evicted RAM** until an unseen query arrives; run a 1-time cold extraction (`~3.46 GB` Private RAM), purify via `CJKPurityGate` (`0` Simplified-CN), crystallize into `.aimod`, and serve all subsequent paraphrased queries directly on the NPU at **`~0.51 s` TTFT** (automatic `3,584 MB` Win32 hard clamp & `0%` iGPU in 3D-game coexist mode).
+- **Batch `.aimod` Knowledge Pack Forging CLI (`forge_aimod_via_architecture.py` & `mod_studio.py`)**: Distill structured topic specs (such as [`05_poc_and_eval/specs/qwen4_tech_core_36topics_ja.json`](./05_poc_and_eval/specs/qwen4_tech_core_36topics_ja.json)) from **any OpenAI-compatible `/v1` teacher server** (`llama-server`, `vLLM`, `LM Studio`, etc. via default `--teacher-profile current`) — with optional `ArcHitecture` Cockpit profile switching, Japanese correction, and `ControlVector` orchestration — into resumable, verified pure-data `.aimod` cartridges (`0` Simplified-CN via `CJKPurityGate`).
+- **Zero-Browser Native Desktop GUI & Win32 Tray Supervisor (`~20 MB` Open / `0 MB` Closed)**: Instant `< 0.2 s` dark-slate Tkinter/ttk cockpit with live NPU boot progress, 1-click live `日本語 ⇄ English` UI switching, core profile toggle (`balanced` ⇄ `ultra-slim`), 2-Slot LoRA mixer (`Σα ≤ 1.05`), `.aimod.zip` pure-data importer, SSD Deep Vault controls, JA⇄EN translator/glossary, and 6-check Setup Doctor — closing the window frees `100%` of UI RAM while keeping Engram resident in the system tray (optional Web Mod Studio stays live at `http://127.0.0.1:18080/ui`).
 - **Ready-to-Use Japanese & English Conversation Cartridges (`Slot-A`)**: Bootstrap automatically compiles pure-data `ja_conversation.aimod` (default) and `en_conversation.aimod` onto `runtime/mods_shelf/` — mount `en_conversation.aimod` in 1 click from the Mod Shelf to hot-swap `Slot-A` (`base_lang`) to natural English chat and self-introduction with `0` graph recompiles.
 - **Auto Game Mode (`AutoGameWatcher`)**: Hysteresis-guarded Win32 process watcher automatically shifts from `balanced` to `ultra-slim` when a 3D game or editor launches, then restores cleanly on exit.
 - **Real-Time Translation & Dynamic Glossary**: `Slot-B` bidirectional JA⇄EN translation cartridge with `< 0.1 ms` runtime terminology anchoring and duplicate-free incremental TTS commits.
@@ -81,7 +86,7 @@ All numbers below are directly measured on real hardware across Stage 1–20 aud
 - **Game & App C# SDK (`.NET 8`)**: [C# SDK Directory](./sdk/godot_csharp/) — Single-file, zero-NuGet async C# client for non-blocking game NPC dialogue and `< 5 ms` scene-driven mod swaps.
 - **Zero-Dependency MCP Server**: Run `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` to expose `stdio` JSON-RPC 2.0 tools (including `ek_triage_query`) to IDEs and coding agents.
 - **Developer Authoring & Ops Manual**: [`./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md`](./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md) — Cartridge authoring, tuning, dual-core hot-swap, translation, OCR HUD, streaming voice, and preemption operations.
-- **Full Research Chronology & Stage 1–21 Audits (JA)**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Complete verbatim engineering log, architecture specs, and hardware audit links from Stage 1 through Stage 21.
+- **Full Research Chronology & Stage 1–26 Audits (JA)**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Complete verbatim engineering log, architecture specs, and hardware audit links from Stage 1 through Stage 26.
 - **Clean Public Export Tool**: [`./poc/scripts/export_public_repo.py`](./poc/scripts/export_public_repo.py) — Non-destructive standalone Git exporter and 5-gate leak/size/artifact auditor.
 
 ---

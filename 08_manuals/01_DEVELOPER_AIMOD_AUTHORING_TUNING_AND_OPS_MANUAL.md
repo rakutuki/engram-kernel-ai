@@ -1,6 +1,6 @@
-# 開発者向け `.aimod` 実践作成・調整・運用マニュアル（v0.6.0 対応）
+# 開発者向け `.aimod` 実践作成・調整・運用マニュアル（v0.8.0 対応）
 
-本マニュアルは、`engram-kernel-ai`（v0.6.0）において知識・人格（口調）・専門ドメインスキル・外部委任ルールを純粋データカートリッジ（`.aimod`）として作成・微調整・本番運用し、さらに空間画面認識（OCR）・透過オーバーレイ HUD・ローカル音声同時通訳・文単位ストリーミング発話＆ 50 Hz 連続 3D リップシンクバス・単一 NPU `P0/P1/P2` 1 トークン境界プリエンプションと連携させるための実践ガイドです。
+本マニュアルは、`engram-kernel-ai`（v0.8.0）において知識・人格（口調）・専門ドメインスキル・外部委任ルールを純粋データカートリッジ（`.aimod`）として作成・微調整・バッチ鍛造・本番運用し、さらにオンデマンド SSD Deep Vault（`Qwen4` `mmap` ＋ 自動結晶化）・ネイティブデスクトップ GUI（`OPEN-ENGRAM-GUI.bat`）・空間画面認識（OCR）・透過オーバーレイ HUD・ローカル音声同時通訳・文単位ストリーミング発話＆ 50 Hz 連続 3D リップシンクバス・単一 NPU `P0/P1/P2` 1 トークン境界プリエンプションと連携させるための実践ガイドです。
 
 > **設計原則（Pure-Data Cartridge & One Cartridge, Any Engine Tier）**
 > `.aimod` カートリッジには実行コード（`.py`, `.dll`, `.exe`, `.bat`, `.pkl` 等）を一切含めず、純粋データ（`.safetensors`, `.egm`, `.db`, `.json`, `.vec`）のみを格納します。1 つの `.aimod` を作成すれば、**28 層万能標準コア（`balanced`）**・**24 層超軽量ゲーム共存コア（`ultra-slim`）**・**iGPU / dGPU（`Arc 140V` 等）** の全環境で再変換なしにそのまま動作します。
@@ -55,6 +55,46 @@ poc\.venv\Scripts\python.exe poc\ek_cli.py compile ^
      -d "{\"input_paths\":[\"sdk/godot_csharp\"],\"mod_id\":\"user.sdk.godot\",\"display_name\":\"Godot C# SDK\",\"override_mode\":\"blend\",\"register_to_shelf\":true,\"mount\":true}"
    ```
 3. **MCP ツール**: 接続済み IDE / エージェントから `ek_compile_mod` を呼び出し。
+
+### 2.4 バッチ `.aimod` 知識パック鍛造（任意の OpenAI 互換 `/v1` サーバー ＆ `ArcHitecture` 連携）
+
+`v0.8.0` で追加された `poc/scripts/forge_aimod_via_architecture.py` は、トピック一覧仕様（同梱サンプル：`05_poc_and_eval/specs/qwen4_tech_core_36topics_ja.json`）を入力とし、教師 LLM から多チャンク知識を一括蒸留して **`CJKPurityGate`（簡体字 `0`）＋ 純粋データ検疫済みの `.aimod` カートリッジ** をバッチ生成します。`--checkpoint-jsonl` を指定すれば中断後も重複 HTTP 呼び出し `0` 回で途中再開できます。
+
+- **任意の OpenAI 互換 `/v1` サーバーから鍛造（既定 `--teacher-profile current`）**: `llama-server`, `vLLM`, `LM Studio` などの一般的な OpenAI 互換 `/v1` エンドポイント（ローカル `127.0.0.1` または `<PRIVATE_LAN_HOST>`）に対してそのまま利用できます。
+
+```powershell
+# 任意の OpenAI 互換 /v1 サーバー（llama-server / vLLM / LM Studio 等）から 36 トピック知識パックを一括鍛造
+poc\.venv\Scripts\python.exe poc\scripts\forge_aimod_via_architecture.py ^
+  --architecture-url http://127.0.0.1:8080/v1 ^
+  --teacher-profile current ^
+  --topics-file 05_poc_and_eval\specs\qwen4_tech_core_36topics_ja.json ^
+  --mod-id user.knowledge.tech_core_ja ^
+  --display-name "Tech Core 36-Topic Pack (JA)" ^
+  --out-aimod runtime\mods_shelf\tech_core_ja.aimod ^
+  --checkpoint-jsonl poc\.cache\batch_forge\tech_core_ckpt.jsonl ^
+  --ja-correction auto ^
+  --cvec-mode off ^
+  --concurrency 2
+```
+
+- **Desktop `ArcHitecture` 連携プロファイル自動切替**: `ArcHitecture`（`:8080` API ＋ `:8091` Cockpit）環境では `--teacher-profile qwen4_f --auto-switch-profile` を指定すると、バッチ開始時に自動で `F` プロファイルへ切り替え、`try ... finally:` により終了・例外発生時を問わず元のプロファイルと `ControlVector` 設定へ自動復元します。
+
+```powershell
+# Desktop ArcHitecture 連携例（<PRIVATE_LAN_HOST> は環境に合わせて置換）
+poc\.venv\Scripts\python.exe poc\scripts\forge_aimod_via_architecture.py ^
+  --architecture-url http://<PRIVATE_LAN_HOST>:8080/v1 ^
+  --teacher-profile qwen4_f ^
+  --auto-switch-profile ^
+  --topics-file 05_poc_and_eval\specs\qwen4_tech_core_36topics_ja.json ^
+  --mod-id user.knowledge.qwen4_tech_core_ja ^
+  --display-name "Qwen4 Tech Core Pack (JA)" ^
+  --out-aimod runtime\mods_shelf\qwen4_tech_core_ja.aimod ^
+  --checkpoint-jsonl poc\.cache\batch_forge\qwen4_tech_core_ckpt.jsonl ^
+  --ja-correction auto ^
+  --cvec-mode auto ^
+  --slot-role domain ^
+  --concurrency 2
+```
 
 ---
 
@@ -263,9 +303,32 @@ curl.exe -s -X POST http://127.0.0.1:18080/v1/core/switch_profile -H "Content-Ty
 poc\.venv\Scripts\python.exe poc\scripts\promote_gateway_model.py --set-profile balanced --smoke-test
 ```
 
-### 5.3 常駐マイクロデーモン 主要 HTTP API 一覧（既定 `http://127.0.0.1:18080`）
+### 5.3 オンデマンド SSD Deep Vault の設定と運用（v0.8.0）
 
-※ 管理・診断・鍛造・感覚器・スケジューラ系 API（`/v1/core/*`, `/v1/mods/tune`, `/v1/mods/import`, `/v1/system/doctor*`, `/v1/studio/*`, `/v1/perception/*`, `/v1/hud/*`, `/v1/voice/*`, `/v1/scheduler/*`）はすべてループバック（`127.0.0.1` / `::1`）限定で保護されています。推論系エンドポイントは HTTP ヘッダ `X-Engram-Priority: p0 | p1 | p2` または JSON `"priority"` を受理し、`p2` 背景推論中に `p0` が到着すると `< 60 ms`（実測 `41.88 ms`、再コンパイル `0` 回）で安全中断して `{"status": "preempted", "preempted": true, "partial_text": "..."}` を返します。
+**SSD Deep Vault** は、NVMe SSD 上の大型スパース MoE GGUF（例：`30.5 GB` `Qwen4-35B-A3B`）を通常時は **RAM `0.0 MB`（未起動／解放済み）** に保ち、NPU 上の知識 `.aimod` に未収録の専門質問が来た初回のみオンデマンド起動して知識抽出 → `CJKPurityGate` 簡体字ゼロ浄化 → `.aimod` 自動結晶化を行い、2 回目以降は純 NPU 単体（TTFT `~0.51 s`）で即答させる仕組みです。
+
+1. **ネイティブデスクトップ GUI（`OPEN-ENGRAM-GUI.bat`）から設定する**:
+   - `OPEN-ENGRAM-GUI.bat`（またはトレイメニュー）からネイティブ管理画面を開き、**`SSD書庫 (Deep Vault)` タブ** を選択します。
+   - **モード**: `local_ssd_mmap`（ローカル NVMe SSD 読み取り専用 `mmap`）または `lan_architecture_oracle`（信頼 LAN 上の OpenAI 互換教師サーバー）を選択します。
+   - **アクセラレーション（`desktop_accel_mode`）**: 通常デスクトップ作業時は **`hybrid_cmoe`**（`--cpu-moe` Vulkan Hybrid：CPU のみ比 `4.04×` 高速、Private RAM 約 `3.46 GB`）を推奨します。
+   - **プロファイル（`profile`）**: **`auto`** を選ぶと、`AutoGameWatcher` が 3D ゲーム起動を検知した際に自動で **`game_safe_coexist`**（`-ngl 0` iGPU 負荷 `0%`、`3,584 MB` Win32 ハード Working Set 制限、`BELOW_NORMAL_PRIORITY_CLASS`、応答直後 `idle_ttl_sec=0.0` 即時解放）へ退避します。
+   - 結晶化済みトピックは同タブの一覧から確認・不要トピック削除（`Forget`）・独立 `.aimod` 書き出し（`Export`）・手動即時解放（`Evict Now`）が可能です。
+2. **HTTP API（`POST /v1/vault/config`）から設定する**:
+
+```powershell
+# local_ssd_mmap + hybrid_cmoe + auto（3D ゲーム起動時は game_safe_coexist へ自動退避）
+curl.exe -s -X POST http://127.0.0.1:18080/v1/vault/config ^
+  -H "Content-Type: application/json" ^
+  -d "{\"enabled\":true,\"vault_mode\":\"local_ssd_mmap\",\"preset\":\"qwen4_35b_a3b\",\"model_path\":\"<PATH_TO_GGUF>\",\"llama_server_path\":\"<PATH_TO_LLAMA_SERVER_EXE>\",\"desktop_accel_mode\":\"hybrid_cmoe\",\"profile\":\"auto\",\"reasoning_effort\":\"off\"}"
+
+# 状態確認 / 即時プロセス解放（RAM 0.0 MB へ復帰）
+curl.exe -s http://127.0.0.1:18080/v1/vault/status
+curl.exe -s -X POST http://127.0.0.1:18080/v1/vault/evict -H "Content-Type: application/json" -d "{}"
+```
+
+### 5.4 常駐マイクロデーモン 主要 HTTP API 一覧（既定 `http://127.0.0.1:18080`）
+
+※ 管理・診断・鍛造・書庫・感覚器・スケジューラ系 API（`/v1/core/*`, `/v1/mods/tune`, `/v1/mods/import`, `/v1/vault/*`, `/v1/system/doctor*`, `/v1/studio/*`, `/v1/perception/*`, `/v1/hud/*`, `/v1/voice/*`, `/v1/scheduler/*`）はすべてループバック（`127.0.0.1` / `::1`）限定で保護されています。推論系エンドポイントは HTTP ヘッダ `X-Engram-Priority: p0 | p1 | p2` または JSON `"priority"` を受理し、`p2` 背景推論中に `p0` が到着すると `< 60 ms`（実測 `41.88 ms`、再コンパイル `0` 回）で安全中断して `{"status": "preempted", "preempted": true, "partial_text": "..."}` を返します。
 
 | メソッド & パス | 用途 | 主な JSON リクエストキー |
 | :--- | :--- | :--- |
@@ -302,6 +365,12 @@ poc\.venv\Scripts\python.exe poc\scripts\promote_gateway_model.py --set-profile 
 | `POST /v1/mods/pin` / `profile` | Pinned 固定・順序変更／ルーティングプロファイル切替 | `{"mod_id": "...", "pinned": true}` / `{"profile": "..."}` |
 | `POST /v1/mods/compile` | ローカル文書フォルダから知識 `.aimod` 即時ビルド | `{"input_paths": [...], "mod_id": "...", "display_name": "...", "override_mode": "blend"}` |
 | `POST /v1/crystallized/export` | 結晶化キャッシュから配布可能な単体 `.aimod` を書き出し | `{"domain_or_tag": "*", "new_mod_id": "...", "display_name": "..."}` |
+| `GET /v1/vault/status` | SSD Deep Vault の稼働状態・プロファイル・プロセス RAM・結晶化件数照会 | なし |
+| `POST /v1/vault/config` | SSD Deep Vault のモード（`local_ssd_mmap` / `lan_architecture_oracle`）・`desktop_accel_mode`（`hybrid_cmoe`）・`profile`（`auto` / `game_safe_coexist`）設定 | `{"enabled": true, "vault_mode": "local_ssd_mmap", "desktop_accel_mode": "hybrid_cmoe", "profile": "auto"}` |
+| `GET /v1/vault/topics` | Deep Vault で自動結晶化されたトピック一覧取得 | なし |
+| `POST /v1/vault/evict` | 待機中のローカル `llama-server` ワーカーを即時終了し RAM を `0.0 MB` へ解放 | `{}` |
+| `POST /v1/vault/forget` | 指定トピック（`topic_slug`）を結晶化キャッシュから削除 | `{"topic_slug": "..."}` |
+| `POST /v1/vault/export_aimod` | Deep Vault 結晶化トピックを独立純粋データ `.aimod` カートリッジへ書き出し | `{"new_mod_id": "...", "display_name": "..."}` |
 
 ---
 

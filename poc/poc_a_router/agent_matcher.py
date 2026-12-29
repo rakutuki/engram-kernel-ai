@@ -53,12 +53,14 @@ class AgentCapabilityCard:
     cost_per_1k_tokens_usd: float = 0.0
     wake_on_demand: bool = False
     max_cloud_friction: float = 1.0
+    tags: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict) -> "AgentCapabilityCard":
         caps = data.get("capabilities", {})
         perf = data.get("performance_profile", {})
         raw_mcf = data.get("max_cloud_friction", caps.get("max_cloud_friction", 1.0))
+        raw_tags = data.get("tags", caps.get("tags", ()))
         return cls(
             agent_id=str(data["agent_id"]),
             display_name=str(data.get("display_name", data["agent_id"])),
@@ -76,6 +78,7 @@ class AgentCapabilityCard:
             cost_per_1k_tokens_usd=float(perf.get("cost_per_1k_tokens_usd", 0.0)),
             wake_on_demand=bool(perf.get("wake_on_demand", False)),
             max_cloud_friction=float(raw_mcf),
+            tags=tuple(str(t).strip().lower() for t in raw_tags if str(t).strip()),
         )
 
     @classmethod

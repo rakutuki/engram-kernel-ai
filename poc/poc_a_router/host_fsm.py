@@ -14,10 +14,11 @@ Implements:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 from ek_core.egm_mmap import EgmMultiModBlender, LookupResult
 from ek_core.slim_db import SearchHit, SlimHybridDB
@@ -30,7 +31,15 @@ from .agent_matcher import (
     PrivacyLevel,
     RoutingPolicyProfile,
 )
+from .cjk_purity_gate import NormalizerFn, purify_vault_text
 from .pii_scrubber import ScrubSession, Tier3PIIScrubber
+from .vault_crystallizer import (
+    VaultExtractionPayload,
+    VaultKnowledgeChunk,
+    crystallize_vault_payload,
+    parse_vault_extraction,
+    sanitize_topic_slug,
+)
 
 
 class ActionType(str, Enum):
@@ -107,6 +116,8 @@ class DelegationWorkerResponse:
     warnings: list[str] = field(default_factory=list)
     summary: str = ""
     artifact_payload: str | None = None
+    raw_vault_json: str | None = None
+    teacher_model: str = ""
     # Any nested delegation requests from workers are ignored by design (1-hop enforcement)
 
 
@@ -155,6 +166,10 @@ class TurnExecutionReport:
     cloud_friction_score: float = 0.0
     rerouted_by_friction: bool = False
     blocked_cloud_agents: list[str] = field(default_factory=list)
+    cjk_sanitized: bool = False
+    cjk_blocked: bool = False
+    vault_chunks_crystallized: int = 0
+    vault_topic_slug: str | None = None
     fsm_steps: int = 0
 
 
@@ -221,6 +236,9 @@ class HostRouterFSM:
         verification_gate: VerificationFn = default_verification_gate,
         epistemic_min_confidence: float = 0.65,
         direct_delegate: bool = False,
+        cjk_normalizer_fn: NormalizerFn | None = None,
+        overlay_mod_dir: Path | None = None,
+        on_vault_crystallized: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.core = core
         self.matcher = matcher
@@ -231,6 +249,9 @@ class HostRouterFSM:
         self.verification_gate = verification_gate
         self.epistemic_min_confidence = float(epistemic_min_confidence)
         self.direct_delegate = bool(direct_delegate)
+        self.cjk_normalizer_fn = cjk_normalizer_fn
+        self.overlay_mod_dir = overlay_mod_dir
+        self.on_vault_crystallized = on_vault_crystallized
         self.scrubber = Tier3PIIScrubber()
 
     def _has_any_l2_chunks(self) -> bool:
@@ -242,7 +263,7 @@ class HostRouterFSM:
         self,
         query_text: str,
         query_vec: Sequence[float] | None,
-        top_k: int = 6,
+        top_k: int = 8,
         *,
         matched_l1_mods: Sequence[str] = (),
     ) -> list[SearchHit]:
@@ -362,12 +383,17 @@ class HostRouterFSM:
                         if any(s.lower() in top_hay for s in specific_syms):
                             replace_floor_idx = max(replace_floor_idx, idx)
 
-        # Apply load-order priority factor & replace floor filter
+        # Apply load-order priority factor & replace floor filter.
+        # Official pinned .aimod specs take precedence over `vault_*` overlay chunks when both cover a topic.
+        has_ro_match = any(_db is not self.overlay_db for _, _db, _ in merged_entries)
         final_hits: list[SearchHit] = []
         for rank_idx, _db, h in merged_entries:
             if rank_idx < replace_floor_idx:
                 continue
-            order_factor = 1.0 + 0.015 * rank_idx
+            if _db is self.overlay_db and h.chunk_id.startswith("vault_"):
+                order_factor = 0.92 if has_ro_match else 1.10
+            else:
+                order_factor = 1.0 + 0.015 * rank_idx
             final_hits.append(
                 SearchHit(
                     chunk_id=h.chunk_id,
@@ -465,8 +491,56 @@ class HostRouterFSM:
                 sym_hit = any(s.lower() in top_hay for s in q_syms)
                 long_sym_hit = any(s.lower() in top_hay for s in long_syms)
                 exact_ov = self.overlay_db.find_verified_delegation(user_query, query_vec_256=query_vec_256)
-                if exact_ov is not None or (long_syms and long_sym_hit) or ((not long_syms) and (matched_salient >= 2 or (sym_hit and matched_salient >= 1))):
+                is_vault_chunk = ov_hits[0].chunk_id.startswith("vault_")
+                vault_kw_hit = is_vault_chunk and (
+                    any(
+                        t.lower() in top_hay or any(t.lower() in str(tag).lower() for tag in ov_hits[0].tags)
+                        for t in salient
+                        if len(t) >= 2
+                    )
+                    and (matched_salient >= 1 or sym_hit or ov_hits[0].rrf_score >= 0.015)
+                )
+                if (
+                    exact_ov is not None
+                    or vault_kw_hit
+                    or (long_syms and long_sym_hit)
+                    or ((not long_syms) and (matched_salient >= 2 or (sym_hit and matched_salient >= 1)))
+                ):
                     l2_evidence = ov_hits
+                    l2_searched = True
+                    l2_prefetched = True
+
+        # Step 0d: Null-Safe 0-Token Hybrid L2 Auto-Prefetch for mounted read-only `.aimod` cartridges.
+        # Paraphrased natural-language queries often miss exact L1 3/6/12-char spans while strongly
+        # matching mounted domain cartridge L2 SQLite FTS5+vector chunks. Gate strictly on symbol /
+        # high-RRF salient overlap so general chat and out-of-cartridge fictional specs stay 0% false-hit.
+        if (
+            (not has_hidden_socket)
+            and (self.engram_blender is not None)
+            and (not l2_evidence)
+            and any(db.has_chunks() for db in self.readonly_l2_dbs)
+            and (policy.max_delegation_tier == 0 or not explicit_delegate_intent)
+        ):
+            ro_hits = self._query_all_l2_dbs(user_query, query_vec_256, top_k=8)
+            if ro_hits:
+                q_terms, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
+                q_short = SlimHybridDB._extract_short_cjk_compounds(user_query, include_decomposed=True)
+                salient = {t.lower() for t in (*q_terms, *q_short) if len(t) >= 2}
+                long_syms = [s for s in q_syms if len(s) >= 6]
+                top_hay = "\n".join(f"{h.title}\n{h.content}" for h in ro_hits[:2]).lower()
+                matched_salient = sum(1 for t in salient if t in top_hay)
+                sym_hit = any(s.lower() in top_hay for s in q_syms)
+                long_sym_hit = any(s.lower() in top_hay for s in long_syms)
+                top_rrf = float(ro_hits[0].rrf_score)
+                if (
+                    (long_syms and long_sym_hit and top_rrf >= 0.030)
+                    or (
+                        (not long_syms)
+                        and top_rrf >= 0.055
+                        and (matched_salient >= 4 or (sym_hit and matched_salient >= 2))
+                    )
+                ):
+                    l2_evidence = ro_hits
                     l2_searched = True
                     l2_prefetched = True
 
@@ -592,7 +666,9 @@ class HostRouterFSM:
                     epistemic_guardrail_triggered=guardrail_fired,
                     l1_engram_hits=engram_res.total_hits,
                     l2_chunks_used=[h.chunk_id for h in l2_evidence],
-                    used_verified_l2_cache=any(h.chunk_id.startswith("verified_del_") for h in l2_evidence),
+                    used_verified_l2_cache=any(
+                        h.chunk_id.startswith(("verified_del_", "vault_")) for h in l2_evidence
+                    ),
                     l2_auto_prefetched=l2_prefetched,
                     fsm_steps=steps,
                 )
@@ -718,9 +794,14 @@ class HostRouterFSM:
             )
             matched = self.matcher.select_best(scrubbed_fallback_req, policy=policy)
         if matched is None:
+            fallback_facts = (
+                [h.content for h in l2_evidence]
+                if l2_evidence
+                else ["現在利用可能な外部ワーカー（機密・オフライン制約内）が存在しないためローカル範囲で応答します。"]
+            )
             honest_fallback = self.core.synthesize_with_persona(
                 user_query=user_query,
-                structured_facts=["現在利用可能な外部ワーカー（機密・オフライン制約内）が存在しないためローカル範囲で応答します。"],
+                structured_facts=fallback_facts,
                 persona_id=persona_id,
                 mode="SYNTHESIZE",
             )
@@ -834,9 +915,24 @@ class HostRouterFSM:
             warnings=worker_resp.warnings,
             summary=restored_summary,
             artifact_payload=restored_artifact,
+            raw_vault_json=worker_resp.raw_vault_json,
+            teacher_model=worker_resp.teacher_model,
         )
 
-        # 6. Verification Gate -> Stage-1 L2 verified_delegations cache (99_user_crystallized)
+        # Stage-24 Track 24-B Gate 1: NEVER bypass NPU 52K persona re-voicing for SSD Deep Vault
+        # turns even when direct_delegate=True, unless explicit PASSTHROUGH_ARTIFACT was requested.
+        is_deep_vault = (
+            matched.card.agent_id == "local.ssd.deep_vault"
+            or "requires_npu_revoice" in matched.card.tags
+            or "deep_vault" in matched.card.tags
+        )
+        effective_direct_delegate = (
+            False
+            if (is_deep_vault and frame.delegation_mode != "PASSTHROUGH_ARTIFACT")
+            else use_direct_delegate
+        )
+
+        # 6. Verification Gate -> Stage-1 L2 verified_delegations / Stage-24 multi-chunk cache
         is_verified = self.verification_gate(packet, clean_resp)
         if not is_verified:
             rejected_fact = (
@@ -844,7 +940,7 @@ class HostRouterFSM:
             )
             rejected_msg = (
                 rejected_fact
-                if use_direct_delegate
+                if effective_direct_delegate
                 else self.core.synthesize_with_persona(
                     user_query=user_query,
                     structured_facts=[rejected_fact],
@@ -863,7 +959,7 @@ class HostRouterFSM:
                 pii_scrubbed=matched.requires_pii_scrub,
                 redacted_secret_count=(scrub_sess.redacted_secret_count if scrub_sess else 0),
                 verified_and_cached=False,
-                direct_delegate_used=use_direct_delegate,
+                direct_delegate_used=effective_direct_delegate,
                 cloud_friction_score=friction_score,
                 rerouted_by_friction=matched.rerouted_by_friction,
                 blocked_cloud_agents=list(matched.blocked_cloud_agents),
@@ -871,7 +967,135 @@ class HostRouterFSM:
             )
 
         cached_ok = False
-        if is_verified and self.overlay_db is not None and not self.overlay_db.readonly:
+        cjk_sanitized = False
+        cjk_blocked = False
+        vault_chunks_written = 0
+        vault_topic_slug: str | None = None
+
+        if is_deep_vault:
+            target_lang = "en" if str(persona_id or "").strip().lower().startswith("en") else "ja"
+            if clean_resp.raw_vault_json:
+                vault_payload = parse_vault_extraction(clean_resp.raw_vault_json, fallback_query=user_query)
+            else:
+                pts = [p.strip() for p in clean_resp.key_points if isinstance(p, str) and p.strip()]
+                if not pts and clean_resp.summary.strip():
+                    pts = [clean_resp.summary.strip()]
+                slug_fb = sanitize_topic_slug(req.domain or "vault_topic")
+                chunks_fb = tuple(
+                    VaultKnowledgeChunk(
+                        heading=f"{goal_key[:60]} — Fact {i + 1}",
+                        keywords=(slug_fb,),
+                        body_facts=pt,
+                    )
+                    for i, pt in enumerate(pts[:3])
+                )
+                vault_payload = VaultExtractionPayload(
+                    topic_slug=slug_fb,
+                    topic_title=goal_key[:80] or slug_fb,
+                    answer_points=tuple(pts),
+                    knowledge_chunks=chunks_fb,
+                    parsed_structured_json=False,
+                )
+
+            if self.overlay_db is not None and not self.overlay_db.readonly:
+                cryst_res = crystallize_vault_payload(
+                    self.overlay_db,
+                    vault_payload,
+                    original_query=user_query,
+                    teacher_model=clean_resp.teacher_model or matched.card.display_name,
+                    target_lang=target_lang,
+                    normalizer_fn=self.cjk_normalizer_fn,
+                    overlay_mod_dir=self.overlay_mod_dir,
+                    refresh_egm=True,
+                )
+                cjk_sanitized = cryst_res.sanitizations_applied > 0
+                cjk_blocked = cryst_res.blocked
+                if cryst_res.ok:
+                    cached_ok = True
+                    vault_chunks_written = cryst_res.chunks_written
+                    vault_topic_slug = cryst_res.topic_slug
+                    clean_resp = DelegationWorkerResponse(
+                        key_points=list(cryst_res.answer_points) or clean_resp.key_points,
+                        warnings=clean_resp.warnings,
+                        summary=cryst_res.topic_title or clean_resp.summary,
+                        artifact_payload=clean_resp.artifact_payload,
+                        raw_vault_json=clean_resp.raw_vault_json,
+                        teacher_model=clean_resp.teacher_model,
+                    )
+                if self.on_vault_crystallized is not None:
+                    try:
+                        self.on_vault_crystallized(
+                            {
+                                "ok": cryst_res.ok,
+                                "blocked": cryst_res.blocked,
+                                "block_reason": cryst_res.block_reason,
+                                "topic_slug": cryst_res.topic_slug,
+                                "topic_title": cryst_res.topic_title,
+                                "chunks_written": cryst_res.chunks_written,
+                                "sanitizations_applied": cryst_res.sanitizations_applied,
+                                "cjk_blocks": cryst_res.cjk_blocks,
+                                "elapsed_ms": cryst_res.elapsed_ms,
+                            }
+                        )
+                    except Exception:
+                        pass
+            else:
+                purified_pts: list[str] = []
+                for pt in (clean_resp.key_points or [clean_resp.summary]):
+                    if not str(pt or "").strip():
+                        continue
+                    pr = purify_vault_text(
+                        str(pt), target_lang=target_lang, normalizer_fn=self.cjk_normalizer_fn
+                    )
+                    if pr.normalized:
+                        cjk_sanitized = True
+                    if pr.blocked:
+                        cjk_blocked = True
+                        break
+                    purified_pts.append(pr.text)
+                if not cjk_blocked and purified_pts:
+                    clean_resp = DelegationWorkerResponse(
+                        key_points=purified_pts,
+                        warnings=clean_resp.warnings,
+                        summary=clean_resp.summary,
+                        artifact_payload=clean_resp.artifact_payload,
+                        raw_vault_json=clean_resp.raw_vault_json,
+                        teacher_model=clean_resp.teacher_model,
+                    )
+
+            if cjk_blocked:
+                blocked_fact = (
+                    "書庫ワーカーの出力に浄化不能な簡体字・中国語混入を検知したため、"
+                    "Zero-Contagion 検証ゲートによりディスク結晶化（0件書込）および生出力を遮断しました。"
+                )
+                voiced_block = self.core.synthesize_with_persona(
+                    user_query=user_query,
+                    structured_facts=[blocked_fact],
+                    persona_id=persona_id,
+                    mode="SYNTHESIZE",
+                )
+                return TurnExecutionReport(
+                    final_user_text=voiced_block,
+                    final_action_taken=ActionType.DELEGATE,
+                    direct_artifact=None,
+                    epistemic_guardrail_triggered=True,
+                    l1_engram_hits=engram_res.total_hits,
+                    l2_chunks_used=[h.chunk_id for h in l2_evidence],
+                    delegated_worker_id=matched.card.agent_id,
+                    pii_scrubbed=matched.requires_pii_scrub,
+                    redacted_secret_count=(scrub_sess.redacted_secret_count if scrub_sess else 0),
+                    verified_and_cached=False,
+                    direct_delegate_used=False,
+                    cloud_friction_score=friction_score,
+                    rerouted_by_friction=matched.rerouted_by_friction,
+                    blocked_cloud_agents=list(matched.blocked_cloud_agents),
+                    cjk_sanitized=cjk_sanitized,
+                    cjk_blocked=True,
+                    vault_chunks_crystallized=0,
+                    vault_topic_slug=vault_topic_slug,
+                    fsm_steps=steps,
+                )
+        elif is_verified and self.overlay_db is not None and not self.overlay_db.readonly:
             distilled_record = "\n".join(clean_resp.key_points) or clean_resp.summary or (clean_resp.artifact_payload or "")
             if distilled_record.strip():
                 # Always scrub PII (paths, IPs, emails, secrets) BEFORE persisting to 99_user_crystallized
@@ -893,7 +1117,8 @@ class HostRouterFSM:
         # Stage-11 Track 11-A Headless Direct-Delegate fast mode skips 3rd-pass NPU persona
         # re-voicing completely (zero summarization loss, zero extra NPU wait) while preserving
         # Tier3PIIScrubber, VerificationGate, bidirectional path restoration, and crystallization.
-        if use_direct_delegate:
+        # Stage-24 Gate 1 overrides direct_delegate -> False for SSD Deep Vault turns.
+        if effective_direct_delegate:
             direct_parts: list[str] = []
             kp_text = "\n".join(
                 p for p in clean_resp.key_points if isinstance(p, str) and p.strip()
@@ -992,5 +1217,9 @@ class HostRouterFSM:
             cloud_friction_score=friction_score,
             rerouted_by_friction=matched.rerouted_by_friction,
             blocked_cloud_agents=list(matched.blocked_cloud_agents),
+            cjk_sanitized=cjk_sanitized,
+            cjk_blocked=cjk_blocked,
+            vault_chunks_crystallized=vault_chunks_written,
+            vault_topic_slug=vault_topic_slug,
             fsm_steps=steps,
         )

@@ -80,8 +80,17 @@ from poc_a_router.agent_matcher import (
     RoutingPolicyProfile,
 )
 from poc_a_router.auto_game_watcher import AutoGameWatcher, DEFAULT_WATCH_PATTERNS
+from poc_a_router.cjk_purity_gate import build_npu_52k_normalization_prompt, extract_technical_invariants
 from poc_a_router.glossary_engine import DynamicGlossaryEngine
 from poc_a_router.hud_event_bus import HudEventBus
+from poc_a_router.ssd_deep_vault import SSDDeepVaultManager, VaultConfig
+from poc_a_router.vault_crystallizer import (
+    export_vault_topic_aimod,
+    forget_vault_entries,
+    list_vault_topics,
+    parse_vault_extraction,
+    sanitize_topic_slug,
+)
 from poc_a_router.npu_preempt_scheduler import (
     ExecutionLease,
     NPUPriority,
@@ -472,6 +481,8 @@ class ResidentKernelRuntime:
         auto_game_exit_cooldown_polls: int = 3,
         auto_game_process_lister: Callable[[], Sequence[str]] | None = None,
         studio_jobs_root: str | Path | None = None,
+        deep_vault_config: VaultConfig | Mapping[str, Any] | None = None,
+        deep_vault_manager: SSDDeepVaultManager | None = None,
     ) -> None:
         if initial_profile not in DAEMON_PRESET_POLICIES:
             raise ValueError(
@@ -605,6 +616,22 @@ class ResidentKernelRuntime:
         self._gateway_stats = GatewayROIStats()
         self._closed = False
 
+        if deep_vault_manager is not None:
+            self._deep_vault = deep_vault_manager
+        else:
+            if isinstance(deep_vault_config, VaultConfig):
+                dv_cfg = deep_vault_config
+            elif isinstance(deep_vault_config, Mapping):
+                dv_cfg = VaultConfig(
+                    **{k: v for k, v in deep_vault_config.items() if hasattr(VaultConfig, k)}
+                )
+            else:
+                dv_cfg = VaultConfig()
+            self._deep_vault = SSDDeepVaultManager(
+                dv_cfg,
+                is_game_active_fn=self._is_auto_game_active_safe,
+            )
+
         try:
             mounted_ids: list[str] = []
             for mp in initial_mod_paths:
@@ -655,6 +682,26 @@ class ResidentKernelRuntime:
     @property
     def model_id(self) -> str:
         return self._model_id
+
+    def _is_auto_game_active_safe(self) -> bool:
+        watcher = getattr(self, "_auto_game_watcher", None)
+        if watcher is None:
+            return False
+        st = watcher.get_config_and_state()
+        return bool(st.get("auto_switched_active") or st.get("detected_games"))
+
+    def _normalize_cjk_with_npu_52k(self, tainted_text: str, target_lang: str) -> str:
+        invs = extract_technical_invariants(tainted_text)
+        prompt = build_npu_52k_normalization_prompt(
+            tainted_text, target_lang=target_lang, invariants=invs
+        )
+        p_id = "en_natural_default" if str(target_lang or "ja").lower().startswith("en") else self._persona_id
+        return self._core.synthesize_with_persona(
+            user_query=prompt,
+            structured_facts=[tainted_text],
+            persona_id=p_id,
+            mode="SYNTHESIZE",
+        )
 
     @property
     def hal_backend(self) -> IEngineBackend | None:
@@ -812,19 +859,90 @@ class ResidentKernelRuntime:
             )
             if self._gateway_config.upstream_api_key:
                 api_keys_by_agent[up_id] = self._gateway_config.upstream_api_key
-        probe = make_http_health_probe(timeout_ms=350) if self._check_worker_health else None
-        matcher = AgentCardMatcher(cards, health_probe=probe)
+        vault_card = self._deep_vault.build_agent_card()
+        if vault_card is not None:
+            cards.append(vault_card)
+
+        http_probe = make_http_health_probe(timeout_ms=350) if self._check_worker_health else None
+
+        def _composite_health_probe(card: AgentCapabilityCard) -> bool:
+            if card.agent_id == "local.ssd.deep_vault":
+                return self._deep_vault.is_available()
+            return True if http_probe is None else http_probe(card)
+
+        base_transport = OpenAIWorkerTransport(
+            api_keys_by_agent=api_keys_by_agent,
+            timeout_sec=self._gateway_config.upstream_timeout_sec,
+        )
+
+        def _composite_worker_transport(card: AgentCapabilityCard, packet: DelegationRequestPacket) -> Any:
+            if card.agent_id == "local.ssd.deep_vault":
+                t_lang = "en" if str(self._persona_id or "").lower().startswith("en") else "ja"
+                try:
+                    self._hud_bus.publish(
+                        event_type="vault_lookup_started",
+                        speaker_label="SSD Deep Vault",
+                        source_text=packet.goal[:160],
+                        committed_text="書庫（SSD Deep Vault）から専門知識を照会しています...",
+                        persona_id=self._persona_id,
+                        emotion_hint="thinking",
+                        ttl_ms=5000,
+                    )
+                except Exception:
+                    pass
+                v_out = self._deep_vault.query_structured_knowledge(
+                    packet.goal,
+                    context_hints=packet.distilled_context,
+                    target_lang=t_lang,
+                    privacy_level=card.privacy_level,
+                )
+                raw_content = str(v_out.get("raw_content") or "")
+                parsed_v = parse_vault_extraction(raw_content, fallback_query=packet.goal)
+                from poc_a_router.host_fsm import DelegationWorkerResponse
+
+                return DelegationWorkerResponse(
+                    key_points=list(parsed_v.answer_points) or [raw_content[:300]],
+                    summary=parsed_v.topic_title,
+                    raw_vault_json=raw_content,
+                    teacher_model=str(v_out.get("teacher_model") or self._deep_vault.get_status().get("active_preset", "")),
+                )
+            return base_transport(card, packet)
+
+        def _on_vault_crystallized(ev_info: dict[str, Any]) -> None:
+            self._deep_vault.record_crystallization_stats(
+                chunks_added=int(ev_info.get("chunks_written", 0)),
+                sanitizations=int(ev_info.get("sanitizations_applied", 0)),
+                blocks=int(ev_info.get("cjk_blocks", 0)),
+            )
+            if ev_info.get("ok"):
+                try:
+                    self._hud_bus.publish(
+                        event_type="vault_crystallized",
+                        speaker_label="SSD Deep Vault",
+                        source_text=str(ev_info.get("topic_slug") or ""),
+                        committed_text=(
+                            f"書庫から調べて記憶カートリッジ({ev_info.get('topic_slug')}, "
+                            f"{ev_info.get('chunks_written')}チャンク)にまとめておいたよ！"
+                        ),
+                        persona_id=self._persona_id,
+                        emotion_hint="warm",
+                        ttl_ms=6500,
+                    )
+                except Exception:
+                    pass
+
+        matcher = AgentCardMatcher(cards, health_probe=_composite_health_probe)
         fsm = HostRouterFSM(
             core=self._core,
             matcher=matcher,
-            worker_transport=OpenAIWorkerTransport(
-                api_keys_by_agent=api_keys_by_agent,
-                timeout_sec=self._gateway_config.upstream_timeout_sec,
-            ),
+            worker_transport=_composite_worker_transport,
             engram_blender=mount.engram_blender,
             readonly_l2_dbs=mount.readonly_dbs,
             overlay_crystallized_db=mount.overlay_db,
             direct_delegate=self._gateway_config.direct_delegate,
+            cjk_normalizer_fn=self._normalize_cjk_with_npu_52k,
+            overlay_mod_dir=self._overlay_mod_dir,
+            on_vault_crystallized=_on_vault_crystallized,
         )
         if self._gateway_config.upstream_configured:
             fsm.scrubber = Tier3PIIScrubber(path_placeholder_prefix="LOCAL_PATH")
@@ -1028,6 +1146,7 @@ class ResidentKernelRuntime:
                 "glossary_count": self._glossary.list_entries()["total_count"],
                 "voice": self._voice_io.get_lightweight_status(),
                 "scheduler": self._scheduler.get_status(),
+                "deep_vault": self._deep_vault.get_status(),
             }
 
     @property
@@ -1571,14 +1690,18 @@ class ResidentKernelRuntime:
                 # (b) Explicit >=6-char symbol completely absent from all mounted L2 & overlay DBs ->
                 #     delegate 1-hop when upstream is configured, or abstain immediately in 0-Network mode
                 #     so compact 1.7B never fabricates or wastes 2K NPU tokens on unseen identifiers.
+                has_delegate_target = (
+                    self._gateway_config.upstream_configured or self._deep_vault.is_available()
+                )
                 if (
                     (not qa_intercept_tools)
                     and (has_secret_in_query or pre_missing_sym)
                     and (not auto_recalled_mods)
-                    and self._gateway_config.upstream_configured
+                    and has_delegate_target
                     and req_allow_upstream
                     and active_policy.max_delegation_tier > 0
                 ):
+                    vault_only = (not self._gateway_config.upstream_configured) and self._deep_vault.is_available()
                     sec_frame = MicroDecisionFrame(
                         action=ActionType.DELEGATE,
                         confidence=0.95,
@@ -1589,11 +1712,17 @@ class ResidentKernelRuntime:
                             domain="security" if has_secret_in_query else "general",
                             min_quality=3,
                             sensitivity=(
-                                PrivacyLevel.PUBLIC_SAFE
-                                if self._gateway_config.should_scrub_pii
-                                else PrivacyLevel.PRIVATE_LAN
+                                PrivacyLevel.LOCAL_STRICT
+                                if (vault_only and self._deep_vault.get_status().get("resolved_backend") == "local_ssd_mmap")
+                                else (
+                                    PrivacyLevel.PUBLIC_SAFE
+                                    if self._gateway_config.should_scrub_pii
+                                    else PrivacyLevel.PRIVATE_LAN
+                                )
                             ),
-                            allow_scrubbed_cloud_fallback=self._gateway_config.should_scrub_pii,
+                            allow_scrubbed_cloud_fallback=(
+                                False if vault_only else self._gateway_config.should_scrub_pii
+                            ),
                         ),
                     )
                     rep = self._fsm._execute_single_hop_delegation(
@@ -1690,10 +1819,11 @@ class ResidentKernelRuntime:
 
                 if (
                     needs_escalation
-                    and self._gateway_config.upstream_configured
+                    and (self._gateway_config.upstream_configured or self._deep_vault.is_available())
                     and req_allow_upstream
                     and active_policy.max_delegation_tier > 0
                 ):
+                    vault_only_esc = (not self._gateway_config.upstream_configured) and self._deep_vault.is_available()
                     esc_frame = MicroDecisionFrame(
                         action=ActionType.DELEGATE,
                         confidence=0.85,
@@ -1704,11 +1834,17 @@ class ResidentKernelRuntime:
                             domain="security" if has_pii_in_query else "general",
                             min_quality=3,
                             sensitivity=(
-                                PrivacyLevel.PUBLIC_SAFE
-                                if self._gateway_config.should_scrub_pii
-                                else PrivacyLevel.PRIVATE_LAN
+                                PrivacyLevel.LOCAL_STRICT
+                                if (vault_only_esc and self._deep_vault.get_status().get("resolved_backend") == "local_ssd_mmap")
+                                else (
+                                    PrivacyLevel.PUBLIC_SAFE
+                                    if self._gateway_config.should_scrub_pii
+                                    else PrivacyLevel.PRIVATE_LAN
+                                )
                             ),
-                            allow_scrubbed_cloud_fallback=self._gateway_config.should_scrub_pii,
+                            allow_scrubbed_cloud_fallback=(
+                                False if vault_only_esc else self._gateway_config.should_scrub_pii
+                            ),
                         ),
                     )
                     rep = self._fsm._execute_single_hop_delegation(
@@ -4208,8 +4344,87 @@ class ResidentKernelRuntime:
     def voice_capture_stop(self) -> dict[str, Any]:
         return self._voice_io.stop_capture()
 
+    # ------------------------------------------------------------------
+    # Stage-24: SSD Deep Vault Management API (Loopback-Only)
+    # ------------------------------------------------------------------
+    @property
+    def deep_vault(self) -> SSDDeepVaultManager:
+        return self._deep_vault
+
+    def get_vault_status(self) -> dict[str, Any]:
+        st = self._deep_vault.get_status()
+        with self._lock:
+            ov = self._loader._overlay_db
+            topics = list_vault_topics(ov) if ov is not None else []
+        st["topic_count"] = len(topics)
+        return st
+
+    def configure_vault(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        st = self._deep_vault.configure(body)
+        with self._lock:
+            self._activate_locked(self._profile_name, self._persona_id, self._load_order)
+        return st
+
+    def evict_vault(self) -> dict[str, Any]:
+        return self._deep_vault.evict()
+
+    def list_vault_topics(self) -> dict[str, Any]:
+        with self._lock:
+            ov = self._loader._overlay_db
+            topics = list_vault_topics(ov) if ov is not None else []
+        return {
+            "status": "ok",
+            "overlay_mounted": ov is not None,
+            "topic_count": len(topics),
+            "topics": topics,
+        }
+
+    def forget_vault_topic(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ov = self._loader._overlay_db
+            if ov is None:
+                raise ValueError("No 99_user_crystallized overlay DB mounted")
+            return forget_vault_entries(
+                ov,
+                topic_slug=body.get("topic_slug"),
+                chunk_id=body.get("chunk_id"),
+                overlay_mod_dir=self._overlay_mod_dir,
+            )
+
+    def export_vault_aimod(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ov = self._loader._overlay_db
+            if ov is None:
+                raise ValueError("No 99_user_crystallized overlay DB mounted")
+            slug = sanitize_topic_slug(str(body.get("topic_slug") or ""), fallback="")
+            if not slug:
+                raise ValueError("Field 'topic_slug' is required")
+            raw_out = body.get("out_dir")
+            if raw_out is not None and str(raw_out).strip():
+                target_out = _validate_local_path(raw_out, forbid_system_write=True)
+            elif self._mod_shelf is not None and self._mod_shelf.catalog.shelf_dirs:
+                target_out = (self._mod_shelf.catalog.shelf_dirs[0] / f"vault_{slug}.aimod").resolve()
+            elif self._overlay_mod_dir is not None:
+                target_out = (self._overlay_mod_dir.parent / "mods_shelf" / f"vault_{slug}.aimod").resolve()
+            else:
+                target_out = (
+                    Path(__file__).resolve().parents[2] / "runtime" / "mods_shelf" / f"vault_{slug}.aimod"
+                ).resolve()
+            target_out = _validate_local_path(target_out, forbid_system_write=True)
+            res = export_vault_topic_aimod(
+                ov,
+                topic_slug=slug,
+                out_dir=target_out,
+                mod_id=body.get("mod_id"),
+                display_name=body.get("display_name"),
+            )
+            if bool(body.get("register_to_shelf", True)) and self._mod_shelf is not None:
+                self._mod_shelf.catalog.index_mod_dir(target_out)
+            return res
+
     def close(self) -> None:
         self._auto_game_watcher.stop()
+        self._deep_vault.close()
         self._voice_io.close()
         self._hud_bus.close()
         self._perception.close()
@@ -4640,6 +4855,16 @@ class ResidentMicroDaemonServer:
                         return
                     self._send_json(200, rt.get_scheduler_status())
                     return
+                if path == "/v1/vault/status":
+                    if not self._enforce_loopback():
+                        return
+                    self._send_json(200, rt.get_vault_status())
+                    return
+                if path == "/v1/vault/topics":
+                    if not self._enforce_loopback():
+                        return
+                    self._send_json(200, rt.list_vault_topics())
+                    return
                 if path == "/v1/hud/recent":
                     if not self._enforce_loopback():
                         return
@@ -4735,6 +4960,7 @@ class ResidentMicroDaemonServer:
                     or path.startswith("/v1/perception/")
                     or path.startswith("/v1/hud/")
                     or path.startswith("/v1/voice/")
+                    or path.startswith("/v1/vault/")
                 ):
                     if not self._enforce_loopback():
                         return
@@ -5049,6 +5275,21 @@ class ResidentMicroDaemonServer:
                             register_to_shelf=bool(body.get("register_to_shelf", True)),
                         )
                         self._send_json(200, resp)
+                        return
+                    if path == "/v1/vault/config":
+                        self._send_json(200, rt.configure_vault(body))
+                        return
+                    if path == "/v1/vault/evict":
+                        self._send_json(200, rt.evict_vault())
+                        return
+                    if path == "/v1/vault/topics":
+                        self._send_json(200, rt.list_vault_topics())
+                        return
+                    if path == "/v1/vault/forget":
+                        self._send_json(200, rt.forget_vault_topic(body))
+                        return
+                    if path == "/v1/vault/export_aimod":
+                        self._send_json(200, rt.export_vault_aimod(body))
                         return
                     self._send_json(404, {"error": "not_found", "path": path})
                 except StudioJobBusyError as exc:

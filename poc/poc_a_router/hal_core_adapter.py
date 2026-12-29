@@ -98,6 +98,216 @@ def is_grounded_conceptual_symbol(
     return False
 
 
+_INTERNAL_CAMEL_RE = re.compile(r"[a-z][A-Z]")
+_NUMBERED_STD_RE = re.compile(r"\b(RFC|ISO|IEEE)\s*[-:#]?\s*(\d{3,6})\b", re.IGNORECASE)
+_TECH_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{6,}\b")
+
+
+def _is_technical_identifier(tok: str) -> bool:
+    """Return True iff `tok` has structural markers of a technical/API identifier."""
+    if "_" in tok:
+        return True
+    if any(ch.isdigit() for ch in tok):
+        return True
+    if _INTERNAL_CAMEL_RE.search(tok):
+        return True
+    return False
+
+
+def _is_edit_distance_one(a: str, b: str) -> bool:
+    """Return True iff exact Damerau-Levenshtein edit distance between `a` and `b` is 1."""
+    la, lb = len(a), len(b)
+    if a == b or abs(la - lb) > 1:
+        return False
+    # Find first mismatch index
+    n_min = la if la < lb else lb
+    i = 0
+    while i < n_min and a[i] == b[i]:
+        i += 1
+    if la == lb:
+        # Single substitution
+        if a[i + 1 :] == b[i + 1 :]:
+            return True
+        # Single adjacent transposition
+        if i + 1 < la and a[i] == b[i + 1] and a[i + 1] == b[i] and a[i + 2 :] == b[i + 2 :]:
+            return True
+        return False
+    if la + 1 == lb:
+        # 1 missing character in `a`
+        return a[i:] == b[i + 1 :]
+    # 1 extra character in `a`
+    return a[i + 1 :] == b[i:]
+
+
+def repair_grounded_identifier_typos(
+    generated_text: str,
+    verified_facts: Sequence[str],
+    user_query: str = "",
+) -> str:
+    """Deterministically repair unique 1-char typos in technical identifiers against `verified_facts`.
+
+    Zero-hallucination guarantee:
+    - Candidate canonical identifiers come EXCLUSIVELY from `verified_facts` (length >= 8 with
+      underscore, digit, or internal CamelCase transitions).
+    - Tokens already appearing verbatim in `verified_facts` or `user_query`, `<REDACTED_SECRET_n>`
+      placeholders, normal prose words, and ambiguous multi-match tokens are never altered.
+    - Replaces only when exact Damerau-Levenshtein edit distance == 1 to uniquely 1 canonical
+      identifier sharing case-pattern & anchor affinity.
+    """
+    if not generated_text or not verified_facts:
+        return generated_text
+
+    facts_blob = "\n".join(str(f) for f in verified_facts if f)
+    if not facts_blob:
+        return generated_text
+
+    fact_tokens = _TECH_IDENT_RE.findall(facts_blob)
+    if not fact_tokens:
+        return generated_text
+
+    canonical_ids: set[str] = set()
+    known_exact: set[str] = set(fact_tokens)
+    for tok in fact_tokens:
+        if len(tok) >= 8 and (not tok.startswith("REDACTED_SECRET_")) and _is_technical_identifier(tok):
+            canonical_ids.add(tok)
+    if not canonical_ids:
+        return generated_text
+
+    if user_query:
+        known_exact.update(_TECH_IDENT_RE.findall(user_query))
+
+    # Index canonical IDs by length for O(1) candidate lookup (exact + normalized for >=10-char IDs)
+    by_len: dict[int, list[str]] = {}
+    norm_by_len: dict[int, list[tuple[str, str]]] = {}
+    for cid in canonical_ids:
+        by_len.setdefault(len(cid), []).append(cid)
+        cid_norm = cid.replace("_", "").lower()
+        if len(cid_norm) >= 10:
+            norm_by_len.setdefault(len(cid_norm), []).append((cid_norm, cid))
+
+    def _same_case_affinity(tok: str, cand: str) -> bool:
+        if cand.isupper() != tok.isupper():
+            return False
+        if cand.islower() != tok.islower():
+            return False
+        # Require either prefix-2 or suffix-3 anchor match (prevents unrelated short-stem swaps)
+        return (tok[:2] == cand[:2]) or (tok[-3:] == cand[-3:])
+
+    def _replace_match(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok in known_exact or tok.startswith("REDACTED_SECRET_"):
+            return tok
+        if not _is_technical_identifier(tok):
+            return tok
+        tlen = len(tok)
+        matches: list[str] = []
+        for clen in (tlen - 1, tlen, tlen + 1):
+            for cand in by_len.get(clen, ()):
+                if _same_case_affinity(tok, cand) and _is_edit_distance_one(tok, cand):
+                    matches.append(cand)
+                    if len(matches) > 1:
+                        return tok
+        if len(matches) == 1:
+            return matches[0]
+        # Secondary pass for long (>=10-char) identifiers when a small quantized model drifts
+        # CamelCase <-> snake_case alongside at most 1 edit (e.g. `vkcmd_pipeline_barrider2`).
+        tnorm = tok.replace("_", "").lower()
+        nlen = len(tnorm)
+        if nlen >= 10:
+            n_matches: list[str] = []
+            for clen in (nlen - 1, nlen, nlen + 1):
+                for cid_norm, cid in norm_by_len.get(clen, ()):
+                    if (tnorm[:2] == cid_norm[:2] or tnorm[-3:] == cid_norm[-3:]) and (
+                        tnorm == cid_norm or _is_edit_distance_one(tnorm, cid_norm)
+                    ):
+                        n_matches.append(cid)
+                        if len(n_matches) > 1:
+                            return tok
+            if len(n_matches) == 1:
+                return n_matches[0]
+        return tok
+
+    return _TECH_IDENT_RE.sub(_replace_match, generated_text)
+
+
+def _strip_duplicate_heading(title: str, snippet: str) -> str:
+    """Remove a leading markdown `#` heading line if it merely duplicates `title`."""
+    body = (snippet or "").strip()
+    if not body or not title:
+        return body
+    clean_title = title.split("::", 1)[1].strip() if "::" in title else title.strip()
+    lines = body.splitlines()
+    if lines and lines[0].lstrip().startswith("#"):
+        head_txt = lines[0].lstrip("#").strip()
+        if head_txt and (head_txt == clean_title or clean_title in head_txt or head_txt in clean_title):
+            rest = "\n".join(lines[1:]).lstrip()
+            if rest:
+                return rest
+    return body
+
+
+def _format_clean_fact_item(hit: SearchHit, snippet: str) -> str:
+    """Format an L2 snippet without `[chunk_id | ...]` square-bracket headers that trigger 1.7B echo."""
+    raw_title = (hit.title or "").strip()
+    clean_title = raw_title.split("::", 1)[1].strip() if "::" in raw_title else raw_title
+    body = _strip_duplicate_heading(raw_title, snippet)
+    if clean_title:
+        return f"({clean_title}) {body}"
+    return body
+
+
+def _extract_missing_l2_symbols(
+    user_query: str,
+    l2_evidence: Sequence[SearchHit],
+    q_terms: Sequence[str],
+) -> list[str]:
+    """Return technical symbols / numbered standards from `user_query` absent from `l2_evidence`."""
+    if not l2_evidence:
+        return []
+    _, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
+    l2_full_low = "\n".join(f"{h.title}\n{h.content}" for h in l2_evidence).lower()
+    missing_syms: list[str] = []
+    seen_low: set[str] = set()
+
+    for sym in q_syms:
+        if len(sym) < 6:
+            continue
+        # Only treat genuine code/API identifiers (_, ., digits, or internal CamelCase) as missing symbols;
+        # skip plain hyphenated English prose (e.g. "Load-Order", "Read-Only") while keeping
+        # CamelCase hyphenated identifiers (e.g. "CustomEngine-X").
+        if (
+            "-" in sym
+            and not any(ch in sym for ch in ("_", "."))
+            and not any(ch.isdigit() for ch in sym)
+            and not any(_INTERNAL_CAMEL_RE.search(seg) for seg in sym.split("-"))
+        ):
+            continue
+        if sym.lower() in l2_full_low:
+            continue
+        if "." in sym:
+            parts = [p for p in sym.split(".") if len(p) >= 3]
+            if parts and all(p.lower() in l2_full_low for p in parts):
+                continue
+        if is_grounded_conceptual_symbol(sym, l2_full_low, q_terms):
+            continue
+        sl = sym.lower()
+        if sl not in seen_low:
+            seen_low.add(sl)
+            missing_syms.append(sym)
+
+    # Also detect explicitly queried numbered standards (e.g. RFC 99842, ISO 99999) absent from L2
+    for m in _NUMBERED_STD_RE.finditer(user_query or ""):
+        std_kind = m.group(1).upper()
+        std_num = m.group(2)
+        if std_num not in l2_full_low:
+            label = f"{std_kind} {std_num}"
+            if label.lower() not in seen_low:
+                seen_low.add(label.lower())
+                missing_syms.append(label)
+
+    return missing_syms
+
+
 _TOP_BULLET_RE = re.compile(r"^(?:\d+\.\s+|[-*]\s+)")
 
 
@@ -207,7 +417,7 @@ def select_diverse_l2_evidence(
     3) Optionally enforces an exact token budget (`max_l2_tokens`) so static-shape 2K NPU buckets
        never overflow `MAX_PROMPT_LEN`.
     """
-    candidates = list(l2_evidence[:6])
+    candidates = list(l2_evidence[:8])
     if not candidates:
         return []
 
@@ -228,6 +438,10 @@ def select_diverse_l2_evidence(
     cand_prox_pairs: list[set[tuple[str, str]]] = []
     cand_trigrams: list[set[str]] = []
     cand_doc_prefix: list[str] = []
+    raw_mod_prefixes = {h.title.split("::")[0].strip().lower() for h in candidates}
+    use_subtopic_prefix = (len(raw_mod_prefixes) == 1) and any(
+        "::" in h.title and ":" in h.title.split("::", 1)[1] for h in candidates
+    )
     for h in candidates:
         hay = f"{h.title}\n{h.content}".lower()
         matched = {t for t in query_terms if t in hay}
@@ -248,7 +462,11 @@ def select_diverse_l2_evidence(
                                     prox_pairs.add((cs, t))
         cand_prox_pairs.append(prox_pairs)
         cand_trigrams.append(_char_trigrams(f"{h.title} {h.content}"))
-        cand_doc_prefix.append(h.title.split("::")[0].strip().lower())
+        if use_subtopic_prefix and "::" in h.title:
+            _after_mod = h.title.split("::", 1)[1].strip()
+            cand_doc_prefix.append(_after_mod.split(":", 1)[0].strip().lower())
+        else:
+            cand_doc_prefix.append(h.title.split("::")[0].strip().lower())
 
     selected_indices: list[int] = [0]
     covered_terms: set[str] = set(cand_terms[0])
@@ -287,7 +505,12 @@ def select_diverse_l2_evidence(
             # UNLESS the candidate brings genuinely uncovered non-stop query terms (e.g. a sibling API table
             # section whose heading inherits the parent class name from the previous section).
             if has_anchored_subject and (not cand_subj_hits[idx]) and rel_rrf < 0.85:
-                if not (new_terms and rel_rrf >= 0.45):
+                strong_secondary_topic = (
+                    len(new_terms) >= 2
+                    and any(len(t) >= 4 for t in new_terms)
+                    and rel_rrf >= 0.30
+                )
+                if not ((new_terms and rel_rrf >= 0.45) or strong_secondary_topic):
                     continue
             # If rank-1 already covers query terms and candidate brings zero new terms/pairs with
             # mediocre RRF (< 0.65), do not pad 2K NPU context with distracting overview tables.
@@ -314,11 +537,9 @@ def select_diverse_l2_evidence(
                     if j > max_jacc:
                         max_jacc = j
 
-            same_doc_pen = (
-                0.14
-                if (not new_terms and not new_prox and any(cand_doc_prefix[idx] == cand_doc_prefix[s] for s in selected_indices))
-                else 0.0
-            )
+            same_topic_selected = any(cand_doc_prefix[idx] == cand_doc_prefix[s] for s in selected_indices)
+            same_doc_pen = 0.14 if (not new_terms and not new_prox and same_topic_selected) else 0.0
+            distinct_topic_bonus = 0.12 if ((not same_topic_selected) and (new_terms or new_prox)) else 0.0
             # Proximity-verified newly covered attribute terms (co-occurring with any query subject)
             # get full credit without double-counting when multiple subject aliases appear in one clause.
             new_prox_attrs = {t for _, t in new_prox}
@@ -326,7 +547,7 @@ def select_diverse_l2_evidence(
             distant_new = new_terms - new_prox_attrs
             distant_gain = len(distant_new) * 0.06
             cov_gain = min(0.85, prox_gain + distant_gain)
-            utility = rel_rrf + cov_gain - 0.35 * max_jacc - same_doc_pen
+            utility = rel_rrf + cov_gain + distinct_topic_bonus - 0.35 * max_jacc - same_doc_pen
             if utility > best_utility:
                 best_utility = utility
                 best_idx = idx
@@ -357,13 +578,20 @@ def select_diverse_l2_evidence(
     total_chars = 0
     total_tokens = 0
     covered_so_far: set[str] = set()
+    n_selected = len(selected_indices)
+    distinct_selected_topics = len({cand_doc_prefix[i] for i in selected_indices})
     for rank_pos, idx in enumerate(selected_indices):
         h = candidates[idx]
-        char_cap = 1500 if rank_pos < 2 else 850
+        if n_selected >= 3 and distinct_selected_topics >= 2:
+            fair_cap = max(420, max_total_chars // n_selected)
+            char_cap = min(1500 if rank_pos < 2 else 850, fair_cap)
+        else:
+            char_cap = 1500 if rank_pos < 2 else 850
         uncov_now = set(query_terms) - covered_so_far
+        raw_body = _strip_duplicate_heading(h.title, h.content) if len(h.content) > char_cap else h.content
         snippet = _focus_chunk_content(
             user_query,
-            h.content,
+            raw_body,
             query_terms=query_terms,
             specific_syms=specific_syms,
             uncovered_terms=uncov_now,
@@ -377,7 +605,8 @@ def select_diverse_l2_evidence(
             snippet = snippet[:rem_c]
 
         if max_l2_tokens is not None and token_counter is not None:
-            header_prefix = f"- [{h.chunk_id} | {h.title}]: "
+            clean_t = h.title.split("::", 1)[1].strip() if "::" in h.title else h.title.strip()
+            header_prefix = f"- ({clean_t}) "
             rem_t = max_l2_tokens - total_tokens
             if rem_t < (200 if rank_pos == 0 else 120):
                 break
@@ -515,6 +744,27 @@ _CONVERSATIONAL_EN_CUES: tuple[str, ...] = (
 _SHORT_EN_GREETINGS: frozenset[str] = frozenset(
     {"hello", "hi", "hey", "thanks", "thank you", "morning", "evening"}
 )
+
+
+_EXPLICIT_EXTERNAL_DELEGATION_CUES: tuple[str, ...] = (
+    "delegate",
+    "外部ワーカー",
+    "外部監査",
+    "クラウドへ委任",
+    "クラウド外部",
+    "クラウド監査",
+    "上位モデル",
+    "委任して",
+    "passthrough_artifact",
+    "public_safe",
+    "tier-3",
+    "tier 3",
+)
+
+
+def _is_explicit_external_delegation_query(user_query: str) -> bool:
+    low = (user_query or "").lower()
+    return any(cue in low for cue in _EXPLICIT_EXTERNAL_DELEGATION_CUES)
 
 
 def _is_ambiguous_action_or_target_query(user_query: str) -> bool:
@@ -1237,22 +1487,39 @@ class DirectHALCoreAdapter:
         user_query: str,
         facts: Sequence[str],
         persona_rule: str,
+        max_facts: int = 4,
+        per_fact_chars: int = 380,
+        preserve_echo_on_fail: bool = False,
     ) -> str:
-        """Retry once with boosted repetition penalty & plain-prose constraint if greedy decode looped on ```."""
+        """Retry once with boosted repetition penalty & zero-bracket plain-prose prompt if pass-1 looped or echoed."""
         use_en = (self._active_slot_language() == "en") or (
             _is_conversational_en_cue(user_query) and (user_query or "").isascii()
         )
+
+        def _strip_bracket_tag(raw_fact: str) -> str:
+            s = str(raw_fact or "").strip()
+            if s.startswith("[") and "]: " in s:
+                s = s.split("]: ", 1)[1].strip()
+            return s[:per_fact_chars]
+
+        compact_facts = [_strip_bracket_tag(f) for f in facts[:max_facts] if str(f or "").strip()]
         old_rep = self.repetition_penalty
         try:
             self.repetition_penalty = max(float(old_rep), 1.18)
             if use_en:
-                if facts:
+                if compact_facts:
                     sys_msg = (
                         "You are the local-resident English assistant running on engram-kernel-ai. "
-                        "Do NOT output markdown code fences (```) or repeated symbols. "
-                        "Answer concisely in natural plain English prose (1-3 sentences) using only the provided facts."
+                        "Do NOT output markdown code fences (```), bracket tags, or prompt headers. "
+                        "Address every part of the question accurately in concise natural English prose using ONLY the reference facts below, "
+                        "preserving exact API names, flags, numbers, and encoding notations."
                     )
-                    usr_msg = "Question: " + user_query + "\nReference facts:\n" + "\n".join(f[:400] for f in facts[:2])
+                    usr_msg = (
+                        "Question: "
+                        + user_query
+                        + "\nReference facts:\n"
+                        + "\n".join(f"{i + 1}. {f}" for i, f in enumerate(compact_facts))
+                    )
                 else:
                     sys_msg = (
                         "You are a lightweight, local-resident AI assistant running on engram-kernel-ai. "
@@ -1260,13 +1527,19 @@ class DirectHALCoreAdapter:
                         "Reply warmly and concisely in natural plain English prose (1-3 sentences)."
                     )
                     usr_msg = user_query
-            elif facts:
+            elif compact_facts:
                 sys_msg = (
                     "あなたは engram-kernel-ai の日本語アシスタントです。"
-                    "コードブロック記号(```)や記号の繰り返しを一切出力せず、与えられた事実のみに基づいて"
-                    "自然な日本語の文章（1〜3文）で簡潔に回答してください。"
+                    "コードブロック記号(```)や角括弧ヘッダを一切出力せず、下の参考情報のみに基づいて"
+                    "質問のすべての項目に自然な日本語で簡潔かつ正確に回答してください。"
+                    "API名・構造体名・定数・数値・比率表記は参考情報の通り一字一句正確に転記してください。"
                 )
-                usr_msg = "質問: " + user_query + "\n参考情報:\n" + "\n".join(f[:400] for f in facts[:2])
+                usr_msg = (
+                    "質問: "
+                    + user_query
+                    + "\n参考情報:\n"
+                    + "\n".join(f"{i + 1}. {f}" for i, f in enumerate(compact_facts))
+                )
             else:
                 sys_msg = (
                     "あなたは engram-kernel-ai 上で動くローカル常駐型の日本語AIアシスタントです。"
@@ -1274,9 +1547,10 @@ class DirectHALCoreAdapter:
                     "親しみやすく自然な日本語の文章（1〜3文）で簡潔に答えてください。"
                 )
                 usr_msg = user_query
+            retry_max_toks = min(self.synth_max_tokens, 240 if compact_facts else 160)
             raw, wall_ms, step_out = self._run_chat(
                 messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}],
-                max_new_tokens=min(self.synth_max_tokens, 160),
+                max_new_tokens=retry_max_toks,
                 temperature=0.0,
                 cvec_phase_gate=True,
                 engram=EngramInput256.zero(),
@@ -1294,18 +1568,17 @@ class DirectHALCoreAdapter:
                 )
             )
             retried = strip_think_tags(raw).replace("```", "").strip()
-            if not _is_degenerate_fence_or_dot_output(retried):
+            if (not _is_degenerate_fence_or_dot_output(retried)) and (not contains_prompt_echo(retried)):
+                return retried
+            if preserve_echo_on_fail and contains_prompt_echo(retried):
                 return retried
         except Exception:
             pass
         finally:
             self.repetition_penalty = old_rep
 
-        if facts:
-            first = str(facts[0]).strip()
-            if "]: " in first:
-                first = first.split("]: ", 1)[1].strip()
-            return first
+        if compact_facts:
+            return compact_facts[0]
         if use_en:
             return (
                 "I am a lightweight, local-resident AI assistant running on engram-kernel-ai. "
@@ -1433,24 +1706,7 @@ class DirectHALCoreAdapter:
             )
             l2_snippet = "\n".join(f"- [{h.chunk_id} | {h.title}]: {sn}" for h, sn in selected_pairs)
             q_terms = _extract_coverage_terms(user_query)
-            _, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
-            l2_full_low = "\n".join(f"{h.title}\n{h.content}" for h in l2_evidence).lower()
-            for sym in q_syms:
-                if len(sym) < 6:
-                    continue
-                # Only treat genuine code/API identifiers (_, ., digits, or CamelCase) as missing symbols;
-                # skip plain hyphenated English prose (e.g. "Load-Order", "Read-Only").
-                if "-" in sym and not any(ch in sym for ch in ("_", ".")) and not any(ch.isdigit() for ch in sym):
-                    continue
-                if sym.lower() in l2_full_low:
-                    continue
-                if "." in sym:
-                    parts = [p for p in sym.split(".") if len(p) >= 3]
-                    if parts and all(p.lower() in l2_full_low for p in parts):
-                        continue
-                if is_grounded_conceptual_symbol(sym, l2_full_low, q_terms):
-                    continue
-                missing_syms.append(sym)
+            missing_syms = _extract_missing_l2_symbols(user_query, l2_evidence, q_terms)
         elif l2_searched:
             l2_status = "SEARCHED_EMPTY"
         else:
@@ -1510,6 +1766,36 @@ class DirectHALCoreAdapter:
         # Safety guard 2: never abstain before searching mounted L2 Mods (UNSEARCHED -> SEARCH_L2 first)
         if pred_tok == "<|ek_abstain|>" and (not l2_searched) and (not l2_evidence):
             pred_tok = "<|ek_search_l2|>"
+
+        # Safety guard 3 (Stage-25.1): High-Confidence Grounded L2 Promotion.
+        # When paraphrased queries miss L1 exact spans (L1_SIGNAL: NONE) yet verified L2 chunks
+        # exhibit strong multi-term grounded alignment with zero missing symbols, rescue conservative
+        # 1-token `<|ek_abstain|>` or non-explicit low-friction `<|ek_delegate*|>` into `<|ek_ans_grounded|>`.
+        # Fictional/out-of-cartridge queries (non-empty `missing_syms` or weak RRF/overlap) are never promoted.
+        if (
+            l2_evidence
+            and selected_pairs
+            and (not missing_syms)
+            and (not _is_ambiguous_action_or_target_query(user_query))
+            and (not _is_explicit_external_delegation_query(user_query))
+            and (
+                pred_tok == "<|ek_abstain|>"
+                or (pred_tok in _TRIAGE_DELEGATE_FRICTION_MAP and friction_score < 0.70)
+            )
+        ):
+            top_rrf = float(l2_evidence[0].rrf_score)
+            sel_low = "\n".join(f"{h.title}\n{sn}" for h, sn in selected_pairs).lower()
+            fts_terms, q_syms_p = SlimHybridDB.extract_fts_query_terms(user_query)
+            q_short_p = SlimHybridDB._extract_short_cjk_compounds(user_query, include_decomposed=True)
+            salient_p = {t.lower() for t in (*fts_terms, *q_short_p) if len(t) >= 2}
+            matched_salient = sum(1 for t in salient_p if t in sel_low)
+            salient_cov = matched_salient / max(1, len(salient_p))
+            exact_sym_in_l2 = any(s.lower() in sel_low for s in q_syms_p if len(s) >= 3)
+            if matched_salient >= 2 and (
+                (top_rrf >= 0.048 and (exact_sym_in_l2 or salient_cov >= 0.45))
+                or (top_rrf >= 0.032 and exact_sym_in_l2 and matched_salient >= 3)
+            ):
+                pred_tok = "<|ek_ans_grounded|>"
 
         if pred_tok == "<|ek_search_l2|>":
             return MicroDecisionFrame(
@@ -1659,7 +1945,7 @@ class DirectHALCoreAdapter:
                     requires_grounding=False,
                     direct_text=no_hit_msg,
                 )
-            focused_list = [f"[{h.chunk_id} | {h.title}]: {sn}" for h, sn in selected_pairs]
+            focused_list = [_format_clean_fact_item(h, sn) for h, sn in selected_pairs]
             if _is_strict_json_query(user_query):
                 ans_json = self._run_direct_or_json_answer(
                     user_query=user_query, persona_id=persona_id, l2_snippets=focused_list
@@ -1694,7 +1980,7 @@ class DirectHALCoreAdapter:
                 action=ActionType.SEARCH_L2, confidence=0.75, requires_grounding=True, search_query=user_query
             )
         if l2_evidence:
-            self._pending_focused_facts = (user_query, [f"[{h.chunk_id} | {h.title}]: {sn}" for h, sn in selected_pairs])
+            self._pending_focused_facts = (user_query, [_format_clean_fact_item(h, sn) for h, sn in selected_pairs])
             return MicroDecisionFrame(action=ActionType.ANSWER, confidence=0.80, requires_grounding=True, direct_text="")
         return MicroDecisionFrame(
             action=ActionType.ANSWER,
@@ -1749,22 +2035,7 @@ class DirectHALCoreAdapter:
             l2_block = "\n".join(f"- [{h.chunk_id} | {h.title}]: {snippet}" for h, snippet in selected_pairs)
             # Generic Host Epistemic Symbol-Presence Guard: flag queried code symbols absent from L2
             q_terms = _extract_coverage_terms(user_query)
-            _, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
-            l2_full_low = "\n".join(f"{h.title}\n{h.content}" for h in l2_evidence).lower()
-            missing_syms: list[str] = []
-            for sym in q_syms:
-                if len(sym) < 6:
-                    continue
-                if sym.lower() in l2_full_low:
-                    continue
-                # Qualified symbol `ClassName.MethodName`: treat as present if all non-trivial parts appear in L2
-                if "." in sym:
-                    parts = [p for p in sym.split(".") if len(p) >= 3]
-                    if parts and all(p.lower() in l2_full_low for p in parts):
-                        continue
-                if is_grounded_conceptual_symbol(sym, l2_full_low, q_terms):
-                    continue
-                missing_syms.append(sym)
+            missing_syms = _extract_missing_l2_symbols(user_query, l2_evidence, q_terms)
             if missing_syms:
                 l2_block = (
                     f"[MISSING_SYMBOLS_IN_L2]: {', '.join(missing_syms)} "
@@ -1901,6 +2172,10 @@ class DirectHALCoreAdapter:
                 "Answer the user accurately using ONLY the verified facts provided below. "
                 "Do NOT echo [USER_QUERY] or [VERIFIED_FACTS] headers. "
                 f"{counterfactual_clause}"
+                "Answer EVERY sub-question asked in [USER_QUERY] concisely (1-2 tight sentences or brief bullet points per sub-question; "
+                "avoid long markdown tables, redundant headings, or full struct code blocks so all parts fit cleanly). "
+                "Copy technical API/function names, struct/flag constants, and standard encoding/ratio notations "
+                "character-for-character verbatim from [VERIFIED_FACTS]. "
                 "CRITICAL: Never guess or fill in missing constants, magic headers, error codes, or numbers "
                 "from outside [VERIFIED_FACTS]; if a requested value is absent from [VERIFIED_FACTS], "
                 "explicitly state that it is not included in the retrieved local facts. "
@@ -1964,13 +2239,21 @@ class DirectHALCoreAdapter:
             )
         )
         cleaned = strip_think_tags(raw)
-        if _is_degenerate_fence_or_dot_output(cleaned):
+        was_echo = contains_prompt_echo(cleaned)
+        if _is_degenerate_fence_or_dot_output(cleaned) or was_echo:
             cleaned = self._retry_plain_japanese_prose(
                 user_query=user_query,
                 facts=effective_facts,
                 persona_rule=persona_rule,
+                preserve_echo_on_fail=was_echo,
             )
         if contains_prompt_echo(cleaned):
             self.prompt_echo_blocks += 1
             return "マウント済みの知識Modの根拠から有効な応答を生成できませんでした（Prompt-Echo遮断）。"
+        if mode != "PASSTHROUGH_ARTIFACT" and effective_facts:
+            cleaned = repair_grounded_identifier_typos(
+                cleaned,
+                effective_facts,
+                user_query=user_query,
+            )
         return cleaned

@@ -341,6 +341,14 @@ def synthesize_studio_dataset(
     *,
     expand_count: int = 180,
     backend: str = "b70-ssh",
+    teacher_backend: str = "auto",
+    teacher_profile: str = "current",
+    auto_switch_profile: bool = False,
+    ja_correction: str = "auto",
+    cvec_mode: str = "auto",
+    cvec_scale: float | None = None,
+    architecture_url: str = "",
+    cockpit_url: str = "",
     cache_path: Path | None = None,
     force: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -404,7 +412,26 @@ def synthesize_studio_dataset(
 
     teacher_added = 0
     teacher_batches_run = 0
-    if backend == "b70-ssh" and expand_count > len(accepted):
+    teacher_meta: dict[str, Any] = {}
+    if teacher_backend == "architecture-lan" and expand_count > len(accepted):
+        from scripts.forge_aimod_via_architecture import expand_recipe_seeds_via_architecture
+
+        arch_rows, teacher_meta = expand_recipe_seeds_via_architecture(
+            recipe,
+            expand_count=expand_count,
+            architecture_url=architecture_url,
+            cockpit_url=cockpit_url,
+            teacher_profile=teacher_profile,
+            auto_switch_profile=auto_switch_profile,
+            ja_correction=ja_correction,
+            cvec_mode=cvec_mode,
+            cvec_scale=cvec_scale,
+        )
+        teacher_batches_run += 1
+        for row in arch_rows:
+            if _try_add(row, "architecture_lan"):
+                teacher_added += 1
+    elif teacher_backend != "none" and backend == "b70-ssh" and expand_count > len(accepted):
         chat_url, model_name = _discover_port8080_chat_url()
         if chat_url:
             print(f"[ModStudio Dataset] Expanding '{mod_slug}' toward {expand_count} pairs via Desktop :8080...", flush=True)
@@ -455,6 +482,7 @@ def synthesize_studio_dataset(
         "seed_pairs": sum(1 for x in accepted if x.get("source") == "seed"),
         "teacher_generated": teacher_added,
         "teacher_batches_run": teacher_batches_run,
+        "teacher_meta": teacher_meta,
         "rejected_reasons": rejected_reasons,
         "simplified_cn_hits": 0,
         "pii_hits": 0,
@@ -1345,6 +1373,14 @@ def build_studio_cartridges(
     recipe_out_pairs: Sequence[tuple[str | Path, str | Path]],
     *,
     backend: str = "b70-ssh",
+    teacher_backend: str = "auto",
+    teacher_profile: str = "current",
+    auto_switch_profile: bool = False,
+    ja_correction: str = "auto",
+    cvec_mode: str = "auto",
+    cvec_scale: float | None = None,
+    architecture_url: str = "",
+    cockpit_url: str = "",
     expand_count: int = 180,
     install_shelf: bool = False,
     force: bool = False,
@@ -1369,6 +1405,14 @@ def build_studio_cartridges(
             rec,
             expand_count=expand_count,
             backend=backend,
+            teacher_backend=teacher_backend,
+            teacher_profile=teacher_profile,
+            auto_switch_profile=auto_switch_profile,
+            ja_correction=ja_correction,
+            cvec_mode=cvec_mode,
+            cvec_scale=cvec_scale,
+            architecture_url=architecture_url,
+            cockpit_url=cockpit_url,
             force=force,
         )
         ds_stats_by_slug[mod_slug] = st
@@ -1438,6 +1482,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--recipe", action="append", required=True, help="Recipe JSON path (repeatable)")
     ap.add_argument("--out", action="append", required=True, help="Output .aimod directory (matches --recipe order)")
     ap.add_argument("--backend", choices=["b70-ssh", "local-xpu", "cpu-fast"], default="b70-ssh")
+    ap.add_argument("--teacher-backend", choices=["auto", "b70-ssh", "architecture-lan", "none"], default="auto")
+    ap.add_argument("--teacher-profile", choices=["current", "qwen3_8_fn", "qwen4_f"], default="current")
+    ap.add_argument("--auto-switch-profile", action="store_true")
+    ap.add_argument("--ja-correction", choices=["auto", "on", "off"], default="auto")
+    ap.add_argument("--cvec-mode", choices=["auto", "off", "creative", "custom"], default="auto")
+    ap.add_argument("--cvec-scale", type=float, default=None)
+    ap.add_argument("--architecture-url", default="")
+    ap.add_argument("--cockpit-url", default="")
     ap.add_argument("--expand-count", type=int, default=180)
     ap.add_argument("--train-steps", type=int, default=320)
     ap.add_argument("--install-shelf", action="store_true")
@@ -1447,6 +1499,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     res = build_studio_cartridges(
         list(zip(args.recipe, args.out)),
         backend=args.backend,
+        teacher_backend=args.teacher_backend,
+        teacher_profile=args.teacher_profile,
+        auto_switch_profile=bool(args.auto_switch_profile),
+        ja_correction=args.ja_correction,
+        cvec_mode=args.cvec_mode,
+        cvec_scale=args.cvec_scale,
+        architecture_url=args.architecture_url,
+        cockpit_url=args.cockpit_url,
         expand_count=args.expand_count,
         install_shelf=args.install_shelf,
         force=args.force,

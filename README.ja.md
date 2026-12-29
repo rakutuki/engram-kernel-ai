@@ -1,6 +1,6 @@
 [English](./README.md) | [日本語](./README.ja.md)
 
-# engram-kernel-ai（`v0.7.1` Public Beta）
+# engram-kernel-ai（`v0.8.0` Public Beta）
 
 **基礎は最小、拡張幅は最大級！** — 肥大化する単一 LLM を脱却し、軽量 NPU 常駐コアに純粋データ `.aimod`（知識・言語・画面 OCR/通訳・ツール委任）を `0.013 ms` で後付け。薄型ノート PC から上位 GPU まで同一資産で動くマイクロカーネル AI ランタイム（`NPU → GPU → CPU` 自動対応）。
 
@@ -20,7 +20,7 @@
 - **純粋データセキュリティ境界（実行ファイル `0`）**: `AimodLoader.verify_pure_data_safety` が実行可能ファイル・スクリプト（`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`）の混入を厳格に遮断します。
 - **3D-GPU 負荷 `0%` の NPU 常駐**: Intel AI Boost（48 TOPS）上で推論を実行し、`Arc 140V` / dGPU をゲームや Web 会議・制作アプリのために完全に空けておきます。
 - **`NPU → GPU → CPU` 自動フォールバック**: NPU 非搭載の標準 Windows PC でも、`SETUP-ENGRAM.bat` が環境を自動検出し、`NPU → GPU → CPU` の順に安全にフォールバックします。
-- **肥大化ゼロの Layer-0 コア**: `poc/ek_core/` は Python 標準ライブラリ + `numpy` + `xxhash` のみで構成され、`v0.2.0 → v0.6.0` を通じて変更 **`0 bytes`** を維持しています。
+- **肥大化ゼロの Layer-0 コア**: `poc/ek_core/` は Python 標準ライブラリ + `numpy` + `xxhash` のみで構成され、`v0.2.0 → v0.8.0` を通じて変更 **`0 bytes`** を維持しています。
 
 ---
 
@@ -50,10 +50,12 @@
 
 ## 実機検証ベンチマーク（Lunar Lake / Intel AI Boost 48 TOPS NPU）
 
-すべて実機シリコン上での Stage 1〜20 監査実測値です（詳細な測定条件・全監査レポートは [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) を参照してください）。
+すべて実機シリコン上での Stage 1〜26 監査実測値です（詳細な測定条件・全監査レポートは [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) を参照してください）。
 
 | 項目 | 実測値 | 備考 |
 | --- | --- | --- |
+| **事前結晶化 `.aimod` 装着・純 NPU 単体専門応答** | **`87.5%`（`21/24`）** | `2.86 MB` 36トピック、**外部 LLM 起動 `0`**・未収録架空規格の幻覚防止 **`100%`（`6/6`）**・Shelf 自動召還 **`0.58 ms`**（`83.3%`, `32.0 tok/s`）・RAM 増分 **`+4.4 MB`** |
+| **オンデマンド SSD Deep Vault（`30.5 GB` `Qwen4` `mmap`）** | **待機/解放後 RAM `0.0 MB`** | 未見質問の初回のみ Private RAM 約 `3.46 GB`（`--cpu-moe` Vulkan Hybrid）で自動結晶化 → 2回目以降は純 NPU 単体 TTFT **`~0.51 s`** 即答・3D ゲーム起動時は `3,584 MB` ハード制限＆iGPU 負荷 `0%` |
 | **2-Slot LoRA ホットスワップ** | **`0.013 ms`** | グラフ再コンパイル `0` 回（`compile_count = 1`, `MODE_STATIC_RANK`） |
 | **0%-GPU 空間画面 OCR** | **`55.0 ms`**（ウォーム平均） | Win32 GDI + 常駐 WinRT `Windows.Media.Ocr`・3D-GPU 負荷 `0%` |
 | **文単位ストリーミング TTS + 50 Hz 口パク** | **`867 ms`**（初回音声準備） | 全文生成待ち（`2,934.8 ms`）比 **`3.39×` 高速**・欠落/重複文字 `0` |
@@ -66,7 +68,10 @@
 
 ## 主な機能
 
-- **ブラウザ不要ネイティブデスクトップ GUI ＆ Win32 トレイ常駐（表示中 `~20 MB` / 閉じると `0 MB`）**: `< 0.2 秒` で即座に起動するダークスレート Tkinter/ttk 管理画面から、NPU 起動進捗・ライブ `日本語 ⇄ English` 切替・コア切替（`balanced` ⇄ `ultra-slim`）・2-Slot LoRA ミキサー（`Σα ≤ 1.05`）・`.aimod.zip` 純粋データ導入・日⇄英翻訳＆用語集・Setup Doctor 6 項目診断を操作可能。ウィンドウを閉じると UI プロセスを終了してメモリを `0 MB` へ解放し、高度な Mod 鍛造時は Web Mod Studio（`http://127.0.0.1:18080/ui`）を随時呼び出せます。
+- **事前結晶化 `.aimod` 装着・純 NPU 単体専門応答（総合 `87.5%` `21/24`・外部 LLM 起動 `0`）**: わずか `2.86 MB`（RAM 増分 `+4.4 MB`）の 36 トピック純粋データ知識パックを装着し、外部推論サーバーを一切起動せず 48 TOPS NPU 単体で専門技術質問へ応答。未収録架空規格の幻覚防止 **`100%`（`6/6`）**、Shelf 自動召還 **`0.58 ms`**（`83.3%` / `32.0 tok/s`）を実証。
+- **オンデマンド SSD Deep Vault（`30.5 GB` `Qwen4` `mmap` + `--cpu-moe` Vulkan Hybrid）**: 待機/解放後 RAM **`0.0 MB`** を維持し、未見質問の初回のみ Private RAM 約 `3.46 GB` で知識抽出・`CJKPurityGate` 簡体字ゼロ浄化・`.aimod` 自動結晶化を実施。2 回目以降は言い換え質問も純 NPU 単体 TTFT **`~0.51 s`** で即答し、3D ゲーム起動時は `3,584 MB` ハード制限＆iGPU 負荷 `0%` で安全共存。
+- **バッチ `.aimod` 知識パック鍛造 CLI（`forge_aimod_via_architecture.py` ＆ `mod_studio.py`）**: サンプル 36 トピック仕様（[`05_poc_and_eval/specs/qwen4_tech_core_36topics_ja.json`](./05_poc_and_eval/specs/qwen4_tech_core_36topics_ja.json)）などを入力とし、**任意の OpenAI 互換 `/v1` 教師サーバー**（`llama-server`, `vLLM`, `LM Studio` 等・既定 `--teacher-profile current`）から再開可能・検証済み純粋データ `.aimod` を一括蒸留（`CJKPurityGate` 簡体字 `0`、オプションで `ArcHitecture` Cockpit プロファイル切替・日本語補正・`ControlVector` 連携にも対応）。
+- **ブラウザ不要ネイティブデスクトップ GUI ＆ Win32 トレイ常駐（表示中 `~20 MB` / 閉じると `0 MB`）**: `< 0.2 秒` で即座に起動するダークスレート Tkinter/ttk 管理画面から、NPU 起動進捗・ライブ `日本語 ⇄ English` 切替・コア切替（`balanced` ⇄ `ultra-slim`）・2-Slot LoRA ミキサー（`Σα ≤ 1.05`）・`.aimod.zip` 純粋データ導入・SSD Deep Vault 制御・日⇄英翻訳＆用語集・Setup Doctor 6 項目診断を操作可能。ウィンドウを閉じると UI プロセスを終了してメモリを `0 MB` へ解放し、高度な Mod 鍛造時は Web Mod Studio（`http://127.0.0.1:18080/ui`）を随時呼び出せます。
 - **日本語・英語の日常会話＆自己紹介 `.aimod` 標準搭載（`Slot-A`）**: 初期構築時に純粋データ `ja_conversation.aimod`（初期マウント）と `en_conversation.aimod` を `runtime/mods_shelf/` へ自動生成。Mod Shelf からワンクリックで `Slot-A`（`base_lang`）を日本語／英語会話モードへ再コンパイル `0` 回で着脱できます。
 - **3D ゲーム起動自動連動（`AutoGameWatcher`）**: ヒステリシス制御付き Win32 プロセス監視で、ゲームやエディタ起動時に `balanced → ultra-slim` へ自動退避し、終了時に自動復帰。
 - **高速日⇄英翻訳＆動的自律用語集**: `Slot-B` 翻訳 `.aimod` に `< 0.1 ms` の動的用語アンカリングと重複ゼロ逐次 TTS ロックを組み合わせたリアルタイム翻訳基盤。
@@ -81,7 +86,7 @@
 - **ゲーム・アプリ連携 C# SDK（`.NET 8`）**: [C# SDK ディレクトリ](./sdk/godot_csharp/) — 外部 NuGet 依存ゼロ・単一ファイルの非同期 C# クライアント（非ブロッキング NPC 対話・`< 5 ms` シーン連動 Mod 切替）。
 - **外部依存ゼロ MCP サーバー**: `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` で IDE・コーディングエージェントへ `stdio` JSON-RPC 2.0 ツール（`ek_triage_query` 含む）を提供。
 - **開発者・クリエイター向け総合マニュアル**: [`./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md`](./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md) — `.aimod` 作成・チューニング・2 コア切替・翻訳・画面 OCR・ストリーミング音声・プリエンプション運用ガイド。
-- **完全研究クロニクル ＆ Stage 1–21 監査一覧（日本語）**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Stage 1 から Stage 21 までの全開発記録・設計仕様・実機監査レポートの完全アーカイブ。
+- **完全研究クロニクル ＆ Stage 1–26 監査一覧（日本語）**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Stage 1 から Stage 26 までの全開発記録・設計仕様・実機監査レポートの完全アーカイブ。
 - **非破壊クリーン公開エクスポーター**: [`./poc/scripts/export_public_repo.py`](./poc/scripts/export_public_repo.py) — 元リポジトリを破壊せず公開用 Git を生成し、5 ゲート（ユーザー名・プライベート LAN IP・容量・禁止成果物・必須ファイル）を自動監査。
 
 ---

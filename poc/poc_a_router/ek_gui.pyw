@@ -1,6 +1,6 @@
 """Zero-Dependency Dark-Slate Native Desktop Cockpit GUI (`ek_gui.pyw`).
 
-Stage-23 (`v0.7.1`) On-Demand Desktop UI Process:
+Stage-23–26 (`v0.8.0`) On-Demand Desktop UI Process:
 - 100% Python stdlib (`tkinter`, `tkinter.ttk`, `tkinter.filedialog`, `ctypes`, `urllib.request`,
   `threading`, `queue`, `json`, `base64`, `subprocess`, `socket`, `webbrowser`). Zero extra pip packages.
 - Memory model: ~18-25 MB while open, 100% (0 MB) released immediately when closed (`[x]`),
@@ -617,22 +617,25 @@ class EngramNativeCockpitApp:
         self.lbl_footer_right = ttk.Label(footer, style="CardMuted.TLabel")
         self.lbl_footer_right.pack(side="right")
 
-        # 4. Main 4-Tab Notebook
+        # 4. Main 5-Tab Notebook
         self.notebook = ttk.Notebook(self.root, style="Dark.TNotebook")
         self.notebook.pack(fill="both", expand=True, padx=10, pady=(6, 4))
 
         self.tab_overview = ttk.Frame(self.notebook, padding=10)
         self.tab_mods = ttk.Frame(self.notebook, padding=10)
+        self.tab_vault = ttk.Frame(self.notebook, padding=10)
         self.tab_translate = ttk.Frame(self.notebook, padding=10)
         self.tab_doctor = ttk.Frame(self.notebook, padding=10)
 
         self.notebook.add(self.tab_overview, text="")
         self.notebook.add(self.tab_mods, text="")
+        self.notebook.add(self.tab_vault, text="")
         self.notebook.add(self.tab_translate, text="")
         self.notebook.add(self.tab_doctor, text="")
 
         self._build_tab_overview()
         self._build_tab_mods()
+        self._build_tab_vault()
         self._build_tab_translate()
         self._build_tab_doctor()
 
@@ -974,6 +977,77 @@ class EngramNativeCockpitApp:
         self.tree_doctor.tag_configure("error", foreground=PALETTE["red"])
         self.tree_doctor.pack(fill="both", expand=True)
 
+    def _build_tab_vault(self) -> None:
+        # Deep Vault Status & Quick Evict Card
+        st_card = ttk.Frame(self.tab_vault, style="Card.TFrame", padding=12)
+        st_card.pack(fill="x", pady=(0, 8))
+        self.lbl_sec_vault = ttk.Label(st_card, style="Section.TLabel")
+        self.lbl_sec_vault.pack(anchor="w")
+
+        badge_row = ttk.Frame(st_card, style="Card.TFrame")
+        badge_row.pack(fill="x", pady=(8, 6))
+        self.lbl_vault_state_badge = tk.Label(
+            badge_row,
+            text="",
+            bg="#15322A",
+            fg=PALETTE["emerald"],
+            font=(self._font_family, 9, "bold"),
+            padx=10,
+            pady=3,
+            bd=0,
+        )
+        self.lbl_vault_state_badge.pack(side="left", padx=(0, 8))
+
+        self.lbl_vault_profile_badge = tk.Label(
+            badge_row,
+            text="",
+            bg="#1E293B",
+            fg=PALETTE["sky"],
+            font=(self._font_family, 9, "bold"),
+            padx=10,
+            pady=3,
+            bd=0,
+        )
+        self.lbl_vault_profile_badge.pack(side="left", padx=(0, 8))
+
+        self.btn_vault_evict = ttk.Button(badge_row, style="Accent.TButton", command=self._on_vault_evict)
+        self.btn_vault_evict.pack(side="right", padx=(6, 0))
+        self.btn_vault_refresh = ttk.Button(badge_row, command=self._refresh_vault_topics_async)
+        self.btn_vault_refresh.pack(side="right")
+
+        self.lbl_vault_summary = ttk.Label(st_card, style="CardMuted.TLabel", wraplength=760)
+        self.lbl_vault_summary.pack(anchor="w", pady=(2, 0))
+
+        # Crystallized Topics Card
+        topics_card = ttk.Frame(self.tab_vault, style="Card.TFrame", padding=12)
+        topics_card.pack(fill="both", expand=True)
+        self.lbl_sec_vault_topics = ttk.Label(topics_card, style="Section.TLabel")
+        self.lbl_sec_vault_topics.pack(anchor="w")
+
+        cols = ("slug", "title", "chunks", "preview")
+        self.tree_vault_topics = ttk.Treeview(
+            topics_card,
+            columns=cols,
+            show="headings",
+            style="Dark.Treeview",
+            height=9,
+        )
+        self.tree_vault_topics.column("slug", width=155, anchor="w")
+        self.tree_vault_topics.column("title", width=180, anchor="w")
+        self.tree_vault_topics.column("chunks", width=75, anchor="center")
+        self.tree_vault_topics.column("preview", width=330, anchor="w")
+        self.tree_vault_topics.pack(fill="both", expand=True, pady=(8, 8))
+
+        act_row = ttk.Frame(topics_card, style="Card.TFrame")
+        act_row.pack(fill="x")
+        self.btn_vault_export = ttk.Button(act_row, style="Accent.TButton", command=self._on_vault_export)
+        self.btn_vault_export.pack(side="left", padx=(0, 8))
+        self.btn_vault_forget = ttk.Button(act_row, command=self._on_vault_forget)
+        self.btn_vault_forget.pack(side="left", padx=(0, 8))
+        self.lbl_vault_feedback = ttk.Label(act_row, style="CardMuted.TLabel")
+        self.lbl_vault_feedback.pack(side="left", padx=(8, 0))
+        self._last_vault_status: dict[str, Any] = {}
+
     # ------------------------------------------------------------------
     # Live Bilingual Language Switching (`ja` <-> `en`)
     # ------------------------------------------------------------------
@@ -1011,8 +1085,9 @@ class EngramNativeCockpitApp:
 
         self.notebook.tab(0, text=t("tab_overview", L))
         self.notebook.tab(1, text=t("tab_mods", L))
-        self.notebook.tab(2, text=t("tab_translate", L))
-        self.notebook.tab(3, text=t("tab_doctor", L))
+        self.notebook.tab(2, text=t("tab_vault", L))
+        self.notebook.tab(3, text=t("tab_translate", L))
+        self.notebook.tab(4, text=t("tab_doctor", L))
 
         # Tab 1
         self.lbl_sec_core.configure(text=t("sec_core_profile", L))
@@ -1075,6 +1150,19 @@ class EngramNativeCockpitApp:
         self.btn_open_log.configure(text=t("btn_open_log", L))
         self.btn_open_web.configure(text=t("btn_open_web_studio", L))
         self.lbl_tools_hint.configure(text=t("lbl_tools_hint", L))
+
+        # Deep Vault Tab
+        self.lbl_sec_vault.configure(text=t("sec_vault_status", L))
+        self.btn_vault_evict.configure(text=t("btn_vault_evict", L))
+        self.btn_vault_refresh.configure(text=t("btn_vault_refresh", L))
+        self.lbl_sec_vault_topics.configure(text=t("sec_vault_topics", L))
+        self.tree_vault_topics.heading("slug", text=t("col_vault_slug", L))
+        self.tree_vault_topics.heading("title", text=t("col_vault_title", L))
+        self.tree_vault_topics.heading("chunks", text=t("col_vault_chunks", L))
+        self.tree_vault_topics.heading("preview", text=t("col_vault_preview", L))
+        self.btn_vault_export.configure(text=t("btn_vault_export", L))
+        self.btn_vault_forget.configure(text=t("btn_vault_forget", L))
+        self._render_vault_status_badges(self._last_vault_status)
 
     # ------------------------------------------------------------------
     # Background Polling & Non-Blocking Worker Queue
@@ -1174,6 +1262,7 @@ class EngramNativeCockpitApp:
         if not was_ready or not self._initial_data_loaded:
             self._initial_data_loaded = True
             self._refresh_shelf_async()
+            self._refresh_vault_topics_async()
             self._refresh_glossary_async()
             self._refresh_doctor_async()
 
@@ -1311,8 +1400,123 @@ class EngramNativeCockpitApp:
                 self._cvec_name = ""
                 self.var_cvec.set(0.0)
             self._update_mixer_labels()
+            dv = st.get("deep_vault") or {}
+            self._last_vault_status = dict(dv) if isinstance(dv, dict) else {}
+            self._render_vault_status_badges(self._last_vault_status)
         finally:
             self._updating_vars = False
+
+    def _render_vault_status_badges(self, dv: dict[str, Any]) -> None:
+        L = self.lang
+        v_state = str(dv.get("state") or "asleep_0mb")
+        ws_mb = float(dv.get("worker_working_set_mb", 0.0) or 0.0)
+        if v_state == "starting":
+            st_txt = t("vault_state_starting", L)
+            st_bg, st_fg = "#3B2F12", PALETTE["amber"]
+        elif v_state == "querying":
+            st_txt = t("vault_state_querying", L, mb=ws_mb)
+            st_bg, st_fg = "#3B2F12", PALETTE["amber"]
+        elif v_state == "ready_warm":
+            st_txt = t("vault_state_ready", L, mb=ws_mb)
+            st_bg, st_fg = "#1E293B", PALETTE["sky"]
+        else:
+            st_txt = t("vault_state_asleep", L)
+            st_bg, st_fg = "#15322A", PALETTE["emerald"]
+        self.lbl_vault_state_badge.configure(text=st_txt, bg=st_bg, fg=st_fg)
+
+        prof = str(dv.get("profile") or "desktop_boost")
+        cap_mb = int(dv.get("effective_working_set_cap_mb", dv.get("max_working_set_mb", 12288)) or 12288)
+        accel_raw = str(dv.get("desktop_accel_mode") or "hybrid_cmoe")
+        accel_key = (
+            "vault_accel_hybrid_cmoe"
+            if accel_raw == "hybrid_cmoe"
+            else ("vault_accel_full_gpu" if accel_raw == "full_gpu" else "vault_accel_cpu_only")
+        )
+        if prof == "game_safe_coexist":
+            prof_txt = t("vault_profile_game", L, cap_gb=cap_mb / 1024.0)
+        else:
+            prof_txt = t("vault_profile_desktop", L, accel=t(accel_key, L), cap=cap_mb)
+        self.lbl_vault_profile_badge.configure(text=prof_txt)
+
+        self.lbl_vault_summary.configure(
+            text=t(
+                "vault_summary_line",
+                L,
+                mode=str(dv.get("vault_mode") or "disabled"),
+                preset=str(dv.get("active_preset") or "qwen4_35b_a3b"),
+                queries=int(dv.get("queries_served", 0) or 0),
+                chunks=int(dv.get("chunks_crystallized", 0) or 0),
+                sanitized=int(dv.get("cjk_sanitizations_applied", 0) or 0),
+            )
+        )
+
+    def _refresh_vault_topics_async(self) -> None:
+        def _done(data: Any, err: Exception | None) -> None:
+            if err is not None or not isinstance(data, dict):
+                return
+            for iid in self.tree_vault_topics.get_children():
+                self.tree_vault_topics.delete(iid)
+            for item in data.get("topics") or []:
+                slug = str(item.get("topic_slug") or "")
+                title = str(item.get("topic_title") or slug)
+                cnt = int(item.get("chunk_count", 0) or 0)
+                prev = str(item.get("preview") or "")
+                self.tree_vault_topics.insert("", "end", values=(slug, title, cnt, prev))
+
+        self._run_async(lambda: self.http.request_json("GET", "/v1/vault/topics", timeout=3.0), _done)
+
+    def _on_vault_evict(self) -> None:
+        def _done(_res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_vault_feedback.configure(text=str(err))
+                return
+            self.lbl_vault_feedback.configure(text=t("msg_vault_evicted", self.lang))
+
+        self._run_async(lambda: self.http.request_json("POST", "/v1/vault/evict", {}, timeout=5.0), _done)
+
+    def _selected_vault_slug(self) -> str:
+        sel = self.tree_vault_topics.selection()
+        if not sel:
+            return ""
+        vals = self.tree_vault_topics.item(sel[0], "values")
+        return str(vals[0]) if vals else ""
+
+    def _on_vault_export(self) -> None:
+        slug = self._selected_vault_slug()
+        if not slug:
+            self.lbl_vault_feedback.configure(text=t("msg_vault_select_topic", self.lang))
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_vault_feedback.configure(text=str(err))
+                return
+            mod_id = str((res or {}).get("mod_id") or f"user.vault.{slug}")
+            self.lbl_vault_feedback.configure(text=t("msg_vault_exported", self.lang, mod_id=mod_id))
+            self._refresh_shelf_async()
+
+        self._run_async(
+            lambda: self.http.request_json("POST", "/v1/vault/export_aimod", {"topic_slug": slug}, timeout=15.0),
+            _done,
+        )
+
+    def _on_vault_forget(self) -> None:
+        slug = self._selected_vault_slug()
+        if not slug:
+            self.lbl_vault_feedback.configure(text=t("msg_vault_select_topic", self.lang))
+            return
+
+        def _done(_res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_vault_feedback.configure(text=str(err))
+                return
+            self.lbl_vault_feedback.configure(text=t("msg_vault_forgotten", self.lang, slug=slug))
+            self._refresh_vault_topics_async()
+
+        self._run_async(
+            lambda: self.http.request_json("POST", "/v1/vault/forget", {"topic_slug": slug}, timeout=5.0),
+            _done,
+        )
 
     def _update_mixer_labels(self) -> None:
         empty_txt = t("lbl_slot_empty", self.lang)
@@ -1900,8 +2104,27 @@ def run_headless_self_check() -> dict[str, Any]:
                             "voice": {"capture_active": False, "tts_muted": False},
                             "active_lora_slots": {"base_lang": None, "domain": None},
                             "active_cvec_mods": [],
+                            "deep_vault": {
+                                "enabled": True,
+                                "vault_mode": "local_ssd_mmap",
+                                "state": "asleep_0mb",
+                                "active_preset": "qwen4_35b_a3b",
+                                "profile": "desktop_boost",
+                                "desktop_accel_mode": "hybrid_cmoe",
+                                "no_repack_active": True,
+                                "standalone_local_only": True,
+                                "worker_working_set_mb": 0.0,
+                                "max_working_set_mb": 16384,
+                                "effective_working_set_cap_mb": 16384,
+                                "queries_served": 0,
+                                "chunks_crystallized": 0,
+                                "cjk_sanitizations_applied": 0,
+                            },
                         },
                     )
+                return
+            if self.path == "/v1/vault/topics":
+                self._send(200, {"status": "ok", "topic_count": 0, "topics": []})
                 return
             if self.path == "/v1/mods/shelf":
                 self._send(
@@ -2033,7 +2256,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-mutex", action="store_true")
     p.add_argument("--ensure-tray", action="store_true", help="Start ek_tray.pyw --minimized if neither tray nor daemon is running")
     p.add_argument("--withdraw", action="store_true", help="Create Tk window in withdrawn headless mode")
-    p.add_argument("--headless-self-check", action="store_true", help="Run headless CI self-check and exit 0")
+    p.add_argument(
+        "--headless-self-check",
+        "--headless-self-test",
+        dest="headless_self_check",
+        action="store_true",
+        help="Run headless CI self-check and exit 0",
+    )
     return p
 
 

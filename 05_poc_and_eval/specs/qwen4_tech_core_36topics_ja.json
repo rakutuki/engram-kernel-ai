@@ -1,0 +1,226 @@
+{
+  "spec_version": "1.0.0",
+  "mod_id": "user.pack.qwen4_tech_core_ja",
+  "display_name": "Qwen4 Technical Core Encyclopedia (JA)",
+  "slot_role": "domain",
+  "target_lang": "ja",
+  "description": "36-topic pre-crystallized technical reference cartridge (6 categories x 6 topics) distilled from Desktop ArcHitecture-F (Qwen4-35B-A3B) with Japanese correction for standalone offline NPU inference.",
+  "topics": [
+    {
+      "id": "T01",
+      "category": "graphics_vulkan",
+      "topic": "Vulkan Synchronization2 の vkCmdPipelineBarrier2 と VkDependencyInfo 構造体仕様",
+      "context": "VkImageMemoryBarrier2, VkBufferMemoryBarrier2, VkPipelineStageFlags2 (64-bit), VkAccessFlags2, srcStageMask, dstStageMask, srcAccessMask, dstAccessMask, oldLayout/newLayout 遷移と旧 vkCmdPipelineBarrier との違い。"
+    },
+    {
+      "id": "T02",
+      "category": "graphics_vulkan",
+      "topic": "Vulkan Timeline Semaphore (VK_SEMAPHORE_TYPE_TIMELINE) の 64-bit 単調増加カウンタ同期機構",
+      "context": "VkSemaphoreTypeCreateInfo, vkWaitSemaphores, vkSignalSemaphore, vkGetSemaphoreCounterValue, VK_SEMAPHORE_WAIT_ANY_BIT, ホスト・デバイス間同期と Binary Semaphore との比較。"
+    },
+    {
+      "id": "T03",
+      "category": "graphics_vulkan",
+      "topic": "Vulkan Descriptor Indexing と Bindless リソース設計フラグ仕様",
+      "context": "VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT, nonuniformEXT 修飾子と大規模テクスチャ配列の注意点。"
+    },
+    {
+      "id": "T04",
+      "category": "graphics_vulkan",
+      "topic": "Vulkan Mesh Shader (VK_EXT_mesh_shader) の Task/Mesh パイプラインとハードウェア出力上限",
+      "context": "VkPhysicalDeviceMeshShaderPropertiesEXT, maxMeshOutputVertices, maxMeshOutputPrimitives, maxMeshWorkGroupInvocations, maxTaskPayloadSize, メッシュレット単位のカリングと従来 IA+VS パイプラインとの違い。"
+    },
+    {
+      "id": "T05",
+      "category": "graphics_vulkan",
+      "topic": "Vulkan Dynamic Rendering (VK_KHR_dynamic_rendering) の vkCmdBeginRendering とアタッチメント構成",
+      "context": "VkRenderingInfo, VkRenderingAttachmentInfo, loadOp/storeOp, VkPipelineRenderingCreateInfo, 従来 VkRenderPass と VkFramebuffer オブジェクトの廃止によるパイプライン簡素化。"
+    },
+    {
+      "id": "T06",
+      "category": "graphics_vulkan",
+      "topic": "統合メモリ (UMA) における Vulkan Zero-Copy バッファ設計とメモリプロパティフラグ",
+      "context": "VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, HOST_CACHED との読み書き特性差、staging buffer 省略条件と vkFlushMappedMemoryRanges。"
+    },
+    {
+      "id": "T07",
+      "category": "pc_arch_npu_uma",
+      "topic": "Intel Lunar Lake (Core Ultra 7 258V) の 4P+4LPE コア構成と LPDDR5X-8533 統合メモリ帯域計算",
+      "context": "Lion Cove Pコア4基 + Skymont LPEコア4基 (SMT非搭載8スレッド)、パッケージ内 MoP LPDDR5X-8533 32GB、128-bit バス幅 (16 Byte) から導出される理論ピーク帯域幅 (約 136.5 GB/s) の計算式。"
+    },
+    {
+      "id": "T08",
+      "category": "pc_arch_npu_uma",
+      "topic": "PCIe Gen4 と PCIe Gen5 の 128b/130b エンコーディング効率と実効帯域幅計算",
+      "context": "Gen4 (16 GT/s) と Gen5 (32 GT/s)、128b/130b 伝送符号のオーバーヘッド約 1.54%、x1 / x4 (NVMe SSD) / x16 (GPU) の片方向理論帯域幅 (GB/s) と実測ペイロード上限。"
+    },
+    {
+      "id": "T09",
+      "category": "pc_arch_npu_uma",
+      "topic": "Intel Xe2 アーキテクチャ XMX (Xe Matrix Extensions) の DPAS シストリック演算幅とネイティブ SIMD16",
+      "context": "XMX シストリックアレイ、DPAS (Dot Product Accumulate Systolic) 命令、Xe2 のネイティブ実行幅 SIMD16、FP16/BF16 と INT8 のサイクルあたり MAC 演算数、LLM 行列積への影響。"
+    },
+    {
+      "id": "T10",
+      "category": "pc_arch_npu_uma",
+      "topic": "OpenVINO / NNCF の INT4 グループ量子化における対称 (SYM) と非対称 (ASYM) 表現の数式比較",
+      "context": "group_size=128、INT4_SYM (w = q * scale, ゼロ点なし) vs INT4_ASYM (w = (q - zp) * scale)、NPU 推論でのデクオンタイズ演算オーバーヘッドと精度劣化のトレードオフ。"
+    },
+    {
+      "id": "T11",
+      "category": "pc_arch_npu_uma",
+      "topic": "NVMe の Submission Queue (SQ) / Completion Queue (CQ) 機構と Queue Depth (QD) スケーリング",
+      "context": "最大 64K キュー × 64K エントリ、MMIO Doorbell レジスタ書き込み、MSI-X 割り込み、QD=1 ランダムレイテンシと高 QD (QD=32/64) 並列 IOPS 飽和特性。"
+    },
+    {
+      "id": "T12",
+      "category": "pc_arch_npu_uma",
+      "topic": "Lunar Lake の 8MB Memory-Side Cache (MSC) と UMA 環境における CPU/iGPU/NPU 帯域調停",
+      "context": "SLC 相当の 8MB Memory-Side Cache、LPDDR5X アクセス削減による省電力効果、iGPU・NPU・CPU が共通メモリファブリックを共有する際の競合緩和設計。"
+    },
+    {
+      "id": "T13",
+      "category": "windows_sys_mem",
+      "topic": "Win32 Job Object と JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE による子プロセス確実終了設計",
+      "context": "CreateJobObjectW, SetInformationJobObject (JobObjectExtendedLimitInformation), JOBOBJECT_EXTENDED_LIMIT_INFORMATION, AssignProcessToJobObject による親プロセス異常終了時の孤児プロセス防止。"
+    },
+    {
+      "id": "T14",
+      "category": "windows_sys_mem",
+      "topic": "Win32 SetProcessWorkingSetSizeEx と QUOTA_LIMITS_HARDWS_MAX_ENABLE による物理メモリ上限クランプ",
+      "context": "QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, ソフト上限とハード上限の違い、Working Set トリミングとページフォルト増加のトレードオフ、GlobalMemoryStatusEx との併用。"
+    },
+    {
+      "id": "T15",
+      "category": "windows_sys_mem",
+      "topic": "Windows メモリ管理の Standby List・Modified Page List と読み取り専用 mmap ファイルの回収挙動",
+      "context": "CreateFileMapping / MapViewOfFile による読み取り専用ビュー、Active Working Set から Standby List への移行、ダーティでないページはページファイルへ書き戻さず即破棄・再利用できる特性。"
+    },
+    {
+      "id": "T16",
+      "category": "windows_sys_mem",
+      "topic": "Win32 PrefetchVirtualMemory API による大規模 mmap 領域のバッチ先読み最適化",
+      "context": "PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY (VirtualAddress, NumberOfBytes), ハードページフォルトのクラスタリング読み込みと順次・並列 NVMe スループット活用。"
+    },
+    {
+      "id": "T17",
+      "category": "windows_sys_mem",
+      "topic": "Windows DirectStorage パイプラインと GDeflate GPU デコンプレッション機構",
+      "context": "IDStorageFactory, IDStorageQueue, DSTORAGE_REQUEST, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, NVMe から GPU メモリへの高並列非同期転送と CPU 解凍ボトルネック回避。"
+    },
+    {
+      "id": "T18",
+      "category": "windows_sys_mem",
+      "topic": "Win32 Overlapped I/O と I/O Completion Ports (IOCP) のスケーラブル非同期設計",
+      "context": "CreateIoCompletionPort, NumberOfConcurrentThreads, GetQueuedCompletionStatus / GetQueuedCompletionStatusEx, OVERLAPPED 構造体、LIFO スレッドスケジューリングによるコンテキストスイッチ削減。"
+    },
+    {
+      "id": "T19",
+      "category": "algo_data_struct",
+      "topic": "HNSW (Hierarchical Navigable Small World) 近傍探索グラフの M・efConstruction・efSearch パラメータ設計",
+      "context": "階層スキップリスト構造、ノードあたり最大辺数 M (レイヤ0は 2M)、構築時探索幅 efConstruction、検索時ビーム幅 efSearch の Recall@K・メモリ使用量・検索レイテンシへの影響。"
+    },
+    {
+      "id": "T20",
+      "category": "algo_data_struct",
+      "topic": "BM25 語彙検索と Reciprocal Rank Fusion (RRF) によるハイブリッド順位融合の数式仕様",
+      "context": "Okapi BM25 の k1 (通常 1.2〜2.0) と文書長正規化 b (通常 0.75)、RRF 融合式 score(d) = sum(1 / (k + rank_i(d))) における平滑化定数 k=60 の役割とスケール非依存性。"
+    },
+    {
+      "id": "T21",
+      "category": "algo_data_struct",
+      "topic": "RoPE (Rotary Position Embedding) と YaRN による長文コンテキスト周波数スケーリング",
+      "context": "回転位置埋め込みの基底周波数 theta、高周波・低周波次元を波長比で区分する NTK-by-parts 補間、YaRN の注意ロジット温度補正係数 sqrt(1/t) = 0.1 * ln(s) + 1。"
+    },
+    {
+      "id": "T22",
+      "category": "algo_data_struct",
+      "topic": "FlashAttention-2 のオンライン Softmax と SRAM タイル分割による I/O 意識型 Attention 最適化",
+      "context": "Q/K/V ブロック分割、running max (m) と指数和 (l) のオンライン正規化、N×N 中間注意行列を HBM へ書き出さない設計によるメモリ量 O(N) 化と並列ループのシーケンス長軸優先化。"
+    },
+    {
+      "id": "T23",
+      "category": "algo_data_struct",
+      "topic": "SPSC (Single-Producer Single-Consumer) ロックフリー・リングバッファのメモリ順序とキャッシュ最適化",
+      "context": "head/tail インデックスに対する std::memory_order_acquire / std::memory_order_release ペアリング、2 の冪サイズによるビットマスク剰余、64バイト alignas(64) による False Sharing 回避。"
+    },
+    {
+      "id": "T24",
+      "category": "algo_data_struct",
+      "topic": "Bloom Filter と Count-Min Sketch の確率的データ構造と誤差バウンド数式",
+      "context": "Bloom Filter の最適ハッシュ数 k = (m/n) * ln(2) と偽陽性率近似 p ≈ (1 - exp(-kn/m))^k、Count-Min Sketch の幅 w = ceil(e/epsilon)・深さ d = ceil(ln(1/delta)) による過大評価片側誤差保証。"
+    },
+    {
+      "id": "T25",
+      "category": "network_protocol",
+      "topic": "HTTP/3 (QUIC / RFC 9000) のストリーム独立多重化と HTTP/2 (TCP) Head-of-Line Blocking の比較",
+      "context": "UDP 上の暗号化トランスポート、単一パケット損失時の独立ストリーム継続配送、Connection ID によるネットワーク切替維持、QUIC 1-RTT / 0-RTT ハンドシェイクとリプレイ攻撃注意点。"
+    },
+    {
+      "id": "T26",
+      "category": "network_protocol",
+      "topic": "Server-Sent Events (SSE / text/event-stream) のフレーム構文と Last-Event-ID 自動再接続仕様",
+      "context": "Content-Type: text/event-stream、data: / event: / id: / retry: フィールド、空行 (\\n\\n) によるイベント区切り、再接続時の Last-Event-ID HTTP ヘッダ送信とコメント行 (: keep-alive)。"
+    },
+    {
+      "id": "T27",
+      "category": "network_protocol",
+      "topic": "TLS 1.3 (RFC 8446) の 1-RTT ハンドシェイク手順と暗号スイート刷新仕様",
+      "context": "ClientHello での supported_versions と key_share 拡張事前送信、ECDHE 前方秘匿性 (PFS) 必須化、静的 RSA 鍵交換や CBC モードの廃止、AEAD (AES-GCM / ChaCha20-Poly1305) 専用化。"
+    },
+    {
+      "id": "T28",
+      "category": "network_protocol",
+      "topic": "WebSocket (RFC 6455) バイナリフレーム構造・Opcode 定義・クライアントマスク必須規定",
+      "context": "FIN ビット、Opcode (0x0 継続, 0x1 テキスト, 0x2 バイナリ, 0x8 Close, 0x9 Ping, 0xA Pong)、MASK ビット=1 と 4 バイト Masking-Key によるクライアント→サーバ XOR マスク義務 (サーバ→クライアントは非マスク)。"
+    },
+    {
+      "id": "T29",
+      "category": "network_protocol",
+      "topic": "mDNS (RFC 6762) と DNS-SD (RFC 6763) によるローカルネットワークサービス発見仕様",
+      "context": "IPv4 マルチキャスト 224.0.0.251 / IPv6 ff02::fb、UDP ポート 5353、.local ドメイン、PTR (サービス列挙)・SRV (ホストとポート)・TXT (メタデータ Key=Value) レコード連携。"
+    },
+    {
+      "id": "T30",
+      "category": "network_protocol",
+      "topic": "gRPC over HTTP/2 の 5 バイト Length-Prefixed Message ワイヤフォーマットとトレーラ仕様",
+      "context": "Content-Type: application/grpc、DATA フレーム内の 1 バイト Compressed-Flag (0/1) + 4 バイト Big-Endian Message-Length + Protobuf ペイロード、終了時 HEADERS トレーラの grpc-status と grpc-message。"
+    },
+    {
+      "id": "T31",
+      "category": "game_ai_physics_dsp",
+      "topic": "50Hz RMS 音声エンベロープと母音フォルマント (F1/F2) によるリアルタイム口パク (Viseme) 推定",
+      "context": "20ms フレーム (50Hz) の二乗平均平方根 (RMS) 振幅による開口度推定、LPC または FFT スペクトル包絡からの第1フォルマント F1 (顎の開き) と第2フォルマント F2 (舌の前後位置) による日本語5母音 (a/i/u/e/o) 判別。"
+    },
+    {
+      "id": "T32",
+      "category": "game_ai_physics_dsp",
+      "topic": "固定タイムステップ物理シミュレーションの accumulator パターンと alpha 描画補間",
+      "context": "固定物理刻み dt (例 1/60s)、フレーム経過時間 frameTime のクランプ (Spiral of Death 防止)、accumulator >= dt の間ステップ更新し、描画時に alpha = accumulator / dt で prevState と currState を補間する手法。"
+    },
+    {
+      "id": "T33",
+      "category": "game_ai_physics_dsp",
+      "topic": "大規模群衆 (5,000体以上) 制御における Flow Field 経路探索と Boids 空間ハッシュの計算量境界",
+      "context": "Dijkstra 統合場からベクトル場を生成する Flow Field (目標数に依存・エージェント数に対して O(1) 参照)、Boids 3原則 (分離・整列・結合) の素朴 O(N^2) から Uniform Grid 空間ハッシュによる近傍 O(N) 化。"
+    },
+    {
+      "id": "T34",
+      "category": "game_ai_physics_dsp",
+      "topic": "単位クォータニオン SLERP (球面線形補間) の数式と最短弧保証・ジンバルロック回避",
+      "context": "slerp(q1, q2, t) = (sin((1-t)*theta)*q1 + sin(t*theta)*q2) / sin(theta)、内積 dot(q1, q2) < 0 時の q2 符号反転による最短弧補間、theta が微小な場合の NLERP フォールバック、オイラー角のジンバルロック解消。"
+    },
+    {
+      "id": "T35",
+      "category": "game_ai_physics_dsp",
+      "topic": "指数移動平均 (EMA) の 1 次 IIR ローパスフィルタ特性とカットオフ周波数・平滑化係数 alpha の関係式",
+      "context": "y[n] = alpha * x[n] + (1 - alpha) * y[n-1]、サンプリング間隔 dt = 1/fs と時定数 tau = 1/(2*pi*fc) から導かれる alpha = dt / (tau + dt) または 1 - exp(-2*pi*fc/fs) の関係と遅延特性。"
+    },
+    {
+      "id": "T36",
+      "category": "game_ai_physics_dsp",
+      "topic": "均一グリッド経路探索における A* アルゴリズムと Jump Point Search (JPS) の対称性枝刈り条件",
+      "context": "A* の評価関数 f(n) = g(n) + h(n) (許容的ヒューリスティック: オクタイル距離等)、JPS の直線・斜め方向ジャンプ走査と Forced Neighbor (強制隣接ノード) 検出による Open List 展開数の大幅削減と均一コスト前提。"
+    }
+  ]
+}
