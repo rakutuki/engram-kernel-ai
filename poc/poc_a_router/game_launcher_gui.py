@@ -104,6 +104,81 @@ def _configure_utf8_stdio() -> None:
                 pass
 
 
+def _ensure_tcl_tk_library_env() -> dict[str, str]:
+    """Ensure `TCL_LIBRARY` / `TK_LIBRARY` are populated for Astral/uv venvs before `tk.Tk()`."""
+    resolved: dict[str, str] = {}
+    if sys.platform != "win32":
+        return resolved
+    bases: list[Path] = []
+    for raw in (getattr(sys, "base_prefix", None), sys.prefix, Path(sys.executable).resolve().parent.parent):
+        if raw:
+            p = Path(raw)
+            if p not in bases:
+                bases.append(p)
+    if not os.environ.get("TCL_LIBRARY"):
+        for base in bases:
+            for cand in (base / "tcl" / "tcl8.6", base / "lib" / "tcl8.6", base / "tcl8.6"):
+                if (cand / "init.tcl").is_file():
+                    os.environ["TCL_LIBRARY"] = str(cand)
+                    resolved["TCL_LIBRARY"] = str(cand)
+                    break
+            if "TCL_LIBRARY" in resolved:
+                break
+    if not os.environ.get("TK_LIBRARY"):
+        for base in bases:
+            for cand in (base / "tcl" / "tk8.6", base / "lib" / "tk8.6", base / "tk8.6"):
+                if (cand / "tk.tcl").is_file():
+                    os.environ["TK_LIBRARY"] = str(cand)
+                    resolved["TK_LIBRARY"] = str(cand)
+                    break
+            if "TK_LIBRARY" in resolved:
+                break
+    return resolved
+
+
+def _write_crash_log_and_notify(
+    exc: BaseException,
+    *,
+    prefs_file: str | Path | None = None,
+    show_dialog: bool = True,
+) -> Path | None:
+    """Write a PII-scrubbed startup crash trace and show a Win32 dialog when running console-less."""
+    import traceback
+
+    crash_dir = Path(prefs_file).resolve().parent if prefs_file else (REPO_ROOT / "runtime")
+    log_path = crash_dir / "launcher_crash.log"
+    tb_raw = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    tb_clean = scrub_launcher_text(tb_raw)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    payload = f"[{stamp}] GameLauncher GUI error:\n{tb_clean}\n"
+    written_path: Path | None = None
+    try:
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(payload, encoding="utf-8")
+        written_path = log_path
+    except Exception:
+        written_path = None
+
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write(payload)
+            sys.stderr.flush()
+        except Exception:
+            pass
+    elif show_dialog and sys.platform == "win32":
+        try:
+            msg = (
+                "GUI ランチャーの起動中にエラーが発生しました。\n\n"
+                f"{scrub_launcher_text(f'{type(exc).__name__}: {exc}')}\n\n"
+                "詳細ログ: launcher_crash.log\n"
+                "※ コンソールモードで起動するには --no-gui オプションを付けて実行してください。"
+            )
+            ctypes.windll.user32.MessageBoxW(0, msg, "Engram Game Launcher Error", 0x10)
+        except Exception:
+            pass
+    return written_path
+
+
 def enable_high_dpi_awareness() -> str:
     """Enable Per-Monitor v2 DPI awareness on Windows before `tk.Tk()`."""
     if sys.platform != "win32":
@@ -1033,10 +1108,31 @@ class GameLauncherApp:
         self._apply_dpi_geometry()
         self._refresh_ui_state()
 
+        if not hidden_for_self_check:
+            self._bring_to_front()
         if autostart and not hidden_for_self_check:
             self.root.after(150, self._on_start_or_restart)
         if not hidden_for_self_check:
             self._schedule_poll()
+
+    def _bring_to_front(self) -> None:
+        """Ensure the newly created GUI window surfaces above Explorer/browser after console exit."""
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.focus_force()
+            self.root.after(450, self._clear_topmost)
+        except Exception:
+            pass
+
+    def _clear_topmost(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.root.attributes("-topmost", False)
+        except Exception:
+            pass
 
     def _configure_ttk_styles(self) -> None:
         style = self.ttk.Style(self.root)
@@ -1567,6 +1663,8 @@ class GameLauncherApp:
 def run_console_fallback(controller: GameLauncherController, *, autostart: bool = True) -> int:
     """Interactive numbered console switcher used only if `_tkinter` is unavailable."""
     _configure_utf8_stdio()
+    if sys.stdin is None or sys.stdout is None:
+        return 1
     print(f"=== {controller.ui_config.window_title} (コンソール互換モード) ===")
     print("※ tkinter が利用できない Python 環境のため、コンソール切替モードで起動しました。")
     print(controller.ui_config.guide_text)
@@ -1610,45 +1708,54 @@ def run_console_fallback(controller: GameLauncherController, *, autostart: bool 
 def run_game_gui_cli(args: argparse.Namespace) -> int:
     """Entry point invoked by `ek_cli.py game-gui`."""
     _configure_utf8_stdio()
-    controller = GameLauncherController(
-        host=getattr(args, "host", DEFAULT_HOST),
-        port=getattr(args, "port", DEFAULT_PORT),
-        mod_paths=getattr(args, "mod", None) or (),
-        mod_shelf_dirs=getattr(args, "mod_shelf", None) or (),
-        prefs_file=getattr(args, "prefs_file", None),
-    )
-
+    _ensure_tcl_tk_library_env()
+    prefs_file = getattr(args, "prefs_file", None)
     self_check = bool(getattr(args, "self_check", False))
     autostart = not bool(getattr(args, "no_autostart", False))
 
     try:
-        import tkinter as _tk  # noqa: F401
-    except Exception as exc:
-        if self_check:
-            print(
-                json.dumps(
-                    {
-                        "status": "fallback_no_tkinter",
-                        "error": scrub_launcher_text(f"{type(exc).__name__}: {exc}"),
-                        "available_modes": [o.key for o in controller.device_options if o.available],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 0
-        return run_console_fallback(controller, autostart=autostart)
+        controller = GameLauncherController(
+            host=getattr(args, "host", DEFAULT_HOST),
+            port=getattr(args, "port", DEFAULT_PORT),
+            mod_paths=getattr(args, "mod", None) or (),
+            mod_shelf_dirs=getattr(args, "mod_shelf", None) or (),
+            prefs_file=prefs_file,
+        )
 
-    app = GameLauncherApp(
-        controller,
-        autostart=autostart,
-        hidden_for_self_check=self_check,
-    )
-    if self_check:
-        snap = app.run_self_check_snapshot()
-        print(json.dumps(snap, ensure_ascii=False, indent=2))
-        return 0
-    return app.run()
+        try:
+            import tkinter as _tk  # noqa: F401
+        except Exception as exc:
+            if self_check:
+                print(
+                    json.dumps(
+                        {
+                            "status": "fallback_no_tkinter",
+                            "error": scrub_launcher_text(f"{type(exc).__name__}: {exc}"),
+                            "available_modes": [o.key for o in controller.device_options if o.available],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            if sys.stdin is None or sys.stdout is None:
+                _write_crash_log_and_notify(exc, prefs_file=prefs_file, show_dialog=True)
+                return 1
+            return run_console_fallback(controller, autostart=autostart)
+
+        app = GameLauncherApp(
+            controller,
+            autostart=autostart,
+            hidden_for_self_check=self_check,
+        )
+        if self_check:
+            snap = app.run_self_check_snapshot()
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+            return 0
+        return app.run()
+    except Exception as exc:
+        _write_crash_log_and_notify(exc, prefs_file=prefs_file, show_dialog=not self_check)
+        return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
