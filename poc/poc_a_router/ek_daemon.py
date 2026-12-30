@@ -117,7 +117,12 @@ from poc_a_router.core_profiles import (
     get_core_profile_spec,
     resolve_core_profile_model_dir,
 )
-from poc_a_router.hal_core_adapter import DirectHALCoreAdapter
+from poc_a_router.hal_core_adapter import (
+    DirectHALCoreAdapter,
+    _extract_user_supplied_payload_symbols,
+    _infer_delegation_metadata,
+    _is_self_contained_local_text_task,
+)
 from poc_a_router.harness_gateway import (
     GatewayConfig,
     GatewayROIStats,
@@ -129,9 +134,19 @@ from poc_a_router.harness_gateway import (
     compute_messages_char_count,
     encode_openai_sse_chunks,
     extract_last_user_query,
+    extract_message_text,
     forward_passthrough_to_upstream,
+    has_multimodal_image_input,
     is_abstention_answer,
 )
+from poc_a_router.local_tool_triage import (
+    build_local_ask_user_response,
+    build_local_tool_call_response,
+    build_tool_result_synthesis_prompt,
+    evaluate_local_tool_turn,
+    inspect_local_first_eligibility,
+)
+from poc_a_router.roster_aimod import sync_matcher_from_roster_aimod
 from poc_a_router.host_fsm import (
     ActionType,
     DelegationRequestPacket,
@@ -180,7 +195,7 @@ _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _FORBIDDEN_WRITE_ROOTS: frozenset[str] = frozenset(
     {"windows", "program files", "program files (x86)", "programdata", "system32"}
 )
-ALLOWED_PURE_DATA_EXTS: frozenset[str] = frozenset({".safetensors", ".egm", ".db", ".json", ".vec"})
+ALLOWED_PURE_DATA_EXTS: frozenset[str] = frozenset({".safetensors", ".egm", ".db", ".sqlite", ".json", ".vec"})
 _IGNORED_OS_ARCHIVE_BASENAMES: frozenset[str] = frozenset({".ds_store", "thumbs.db"})
 _LOOPBACK_ADDRS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
 _PRIVATE_IP_RE = re.compile(
@@ -1347,6 +1362,13 @@ class ResidentKernelRuntime:
                 return True
         return False
 
+    def mount_roster_aimod(self, mod_dir: str | Path, *, replace: bool = True) -> list[str]:
+        """Load a pure-data `model_roster.aimod` cartridge into the active `AgentCardMatcher`."""
+        with self._lock:
+            if self._fsm is None:
+                raise RuntimeError("Kernel FSM is not initialized")
+            return sync_matcher_from_roster_aimod(self._fsm.matcher, mod_dir, replace=replace)
+
     def _execute_passthrough_and_record(
         self,
         *,
@@ -1369,6 +1391,16 @@ class ResidentKernelRuntime:
             profile_name=active_policy.profile_name,
             persona_id=active_persona,
             allow_upstream=allow_upstream,
+            matcher=self._fsm.matcher if self._fsm is not None else None,
+            delegation_req=(
+                _infer_delegation_metadata(
+                    extract_last_user_query(messages),
+                    has_image_input=has_multimodal_image_input(messages),
+                )[0]
+                if self._fsm is not None and self._fsm.matcher.cards
+                else None
+            ),
+            policy=active_policy,
         )
         ek_meta_pt["direct_delegate_used"] = False
         ek_meta_pt["tools_triage_mode"] = config.tools_triage_mode
@@ -1533,14 +1565,148 @@ class ResidentKernelRuntime:
             )
 
         user_query = extract_last_user_query(messages)
-        if not user_query:
+        if not user_query and guard_dec.local_first_mode != "synthesize_tool_result":
             raise ValueError("No non-empty 'user' message found in 'messages'")
 
+        req_has_image = has_multimodal_image_input(messages)
         qa_intercept_tools = bool(guard_dec.qa_intercept_tools_attached)
         qa_fallback_reason: str | None = None
         qa_fallback_q_vec: Sequence[float] | None = None
 
         with self._scheduler.acquire(priority, label="chat_completions") as lease:
+            # Stage-27 (v0.9.0) `local_first` tool-calling & tool-result synthesis path
+            if guard_dec.local_first_mode == "synthesize_tool_result":
+                t_lf = time.perf_counter()
+                elig = inspect_local_first_eligibility(payload)
+                sys_p, usr_p = build_tool_result_synthesis_prompt(
+                    user_query=user_query,
+                    tool_name=elig.tool_name_executed,
+                    tool_result_text=elig.tool_result_text,
+                )
+                with self._lock:
+                    if hasattr(self._core, "generate_direct_chat"):
+                        gen_out = self._core.generate_direct_chat(
+                            messages=[
+                                {"role": "system", "content": sys_p},
+                                {"role": "user", "content": usr_p},
+                            ],
+                            max_new_tokens=220,
+                            temperature=0.1,
+                            cvec_phase_gate=False,
+                        )
+                        raw_syn = gen_out.get("text", "") if isinstance(gen_out, dict) else str(gen_out or "")
+                        synth_text = str(raw_syn or "").strip()
+                    else:
+                        synth_text = self._core.synthesize_with_persona(
+                            user_query=user_query,
+                            structured_facts=[elig.tool_result_text],
+                            persona_id=active_persona,
+                            mode="SYNTHESIZE",
+                        )
+                    wall_ms = (time.perf_counter() - t_lf) * 1000.0
+                    self._gateway_stats.record(
+                        route=GatewayRoute.LOCAL_DIRECT,
+                        upstream_called=False,
+                        pii_scrubbed=False,
+                        redacted_secret_count=0,
+                        query_chars=compute_messages_char_count(messages),
+                        answer_chars=len(synth_text),
+                        tokens_generated=0,
+                    )
+                    ek_meta_syn = {
+                        "action": ActionType.ANSWER.value,
+                        "gateway_route": GatewayRoute.LOCAL_DIRECT.value,
+                        "upstream_called": False,
+                        "upstream_error": None,
+                        "degraded": False,
+                        "tools_triage_mode": gw_cfg_snapshot.tools_triage_mode,
+                        "local_tool_synthesized": elig.tool_name_executed,
+                        "turn_wall_ms": round(wall_ms, 2),
+                        "profile": active_policy.profile_name,
+                        "persona": active_persona,
+                    }
+                    return {
+                        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": str(payload.get("model") or self._model_id),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": synth_text},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                        "ek_meta": ek_meta_syn,
+                    }
+
+            if guard_dec.local_first_mode == "local_tool_candidate" and isinstance(payload.get("tools"), list):
+                t_lt = time.perf_counter()
+                with self._lock:
+                    def _npu_tool_extract(prompt_txt: str) -> str:
+                        if hasattr(self._core, "generate_direct_chat"):
+                            gen_out = self._core.generate_direct_chat(
+                                messages=[
+                                    {"role": "system", "content": "Strict JSON argument extractor. Output only one JSON object."},
+                                    {"role": "user", "content": prompt_txt},
+                                ],
+                                max_new_tokens=128,
+                                temperature=0.0,
+                                cvec_phase_gate=False,
+                            )
+                            raw_t = gen_out.get("text", "") if isinstance(gen_out, dict) else str(gen_out or "")
+                            return str(raw_t or "")
+                        return ""
+
+                    lt_res = evaluate_local_tool_turn(
+                        user_query=user_query,
+                        tools=payload["tools"],
+                        extract_fn=_npu_tool_extract,
+                    )
+                    if lt_res.outcome in ("call_tool", "ask_user"):
+                        wall_ms = (time.perf_counter() - t_lt) * 1000.0
+                        route_lt = lt_res.route or (
+                            GatewayRoute.LOCAL_TOOL_CALL
+                            if lt_res.outcome == "call_tool"
+                            else GatewayRoute.LOCAL_ASK_USER
+                        )
+                        self._gateway_stats.record(
+                            route=route_lt,
+                            upstream_called=False,
+                            pii_scrubbed=False,
+                            redacted_secret_count=0,
+                            query_chars=compute_messages_char_count(messages),
+                            answer_chars=len(lt_res.ask_user_text or json.dumps(lt_res.arguments, ensure_ascii=False)),
+                            tokens_generated=0,
+                        )
+                        ek_meta_lt = {
+                            "action": (lt_res.action or ActionType.ASK_USER).value,
+                            "gateway_route": route_lt.value,
+                            "upstream_called": False,
+                            "upstream_error": None,
+                            "degraded": False,
+                            "tools_triage_mode": gw_cfg_snapshot.tools_triage_mode,
+                            "local_tool_name": lt_res.tool_name,
+                            "missing_params": list(lt_res.missing_params),
+                            "rejected_reason": lt_res.rejected_reason,
+                            "turn_wall_ms": round(wall_ms, 2),
+                            "profile": active_policy.profile_name,
+                            "persona": active_persona,
+                        }
+                        if lt_res.outcome == "call_tool" and lt_res.tool_name:
+                            return build_local_tool_call_response(
+                                model_id=str(payload.get("model") or self._model_id),
+                                tool_name=lt_res.tool_name,
+                                arguments=lt_res.arguments,
+                                ek_meta=ek_meta_lt,
+                            )
+                        return build_local_ask_user_response(
+                            model_id=str(payload.get("model") or self._model_id),
+                            question_text=lt_res.ask_user_text,
+                            ek_meta=ek_meta_lt,
+                        )
+
             cb_scope = (
                 self._core.active_token_callback_scope(lambda _sub: not lease.should_abort()[0])
                 if (priority == NPUPriority.P2_BACKGROUND and hasattr(self._core, "active_token_callback_scope"))
@@ -1672,9 +1838,11 @@ class ResidentKernelRuntime:
                 has_secret_in_query = pre_pii_sess.redacted_secret_count > 0
 
                 _, q_syms_pre = SlimHybridDB.extract_fts_query_terms(user_query)
+                payload_syms_pre_low = {s.lower() for s in _extract_user_supplied_payload_symbols(user_query)}
                 long_syms_pre = [
                     s for s in q_syms_pre
                     if len(s) >= 6
+                    and s.lower() not in payload_syms_pre_low
                     and not s.lower().startswith(("http", "sk-", "ghp_", "akia", "bearer", "users"))
                     and ("/" not in s)
                     and ("\\" not in s)
@@ -1691,10 +1859,13 @@ class ResidentKernelRuntime:
                 #     delegate 1-hop when upstream is configured, or abstain immediately in 0-Network mode
                 #     so compact 1.7B never fabricates or wastes 2K NPU tokens on unseen identifiers.
                 has_delegate_target = (
-                    self._gateway_config.upstream_configured or self._deep_vault.is_available()
+                    self._gateway_config.upstream_configured
+                    or self._deep_vault.is_available()
+                    or bool(self._fsm.matcher.cards)
                 )
                 if (
                     (not qa_intercept_tools)
+                    and (not _is_self_contained_local_text_task(user_query))
                     and (has_secret_in_query or pre_missing_sym)
                     and (not auto_recalled_mods)
                     and has_delegate_target
@@ -1702,13 +1873,15 @@ class ResidentKernelRuntime:
                     and active_policy.max_delegation_tier > 0
                 ):
                     vault_only = (not self._gateway_config.upstream_configured) and self._deep_vault.is_available()
-                    sec_frame = MicroDecisionFrame(
-                        action=ActionType.DELEGATE,
-                        confidence=0.95,
-                        requires_grounding=True,
-                        delegation_mode="SYNTHESIZE",
-                        delegation_goal=user_query,
-                        delegation_req=DelegationRequirement(
+                    if len(self._fsm.matcher.cards) > 1 and not vault_only:
+                        del_req_fast, del_mode_fast = _infer_delegation_metadata(
+                            user_query,
+                            allow_scrubbed_cloud_fallback=True,
+                            has_image_input=has_multimodal_image_input(messages),
+                        )
+                    else:
+                        del_mode_fast = "SYNTHESIZE"
+                        del_req_fast = DelegationRequirement(
                             domain="security" if has_secret_in_query else "general",
                             min_quality=3,
                             sensitivity=(
@@ -1723,7 +1896,14 @@ class ResidentKernelRuntime:
                             allow_scrubbed_cloud_fallback=(
                                 False if vault_only else self._gateway_config.should_scrub_pii
                             ),
-                        ),
+                        )
+                    sec_frame = MicroDecisionFrame(
+                        action=ActionType.DELEGATE,
+                        confidence=0.95,
+                        requires_grounding=True,
+                        delegation_mode=del_mode_fast,
+                        delegation_goal=user_query,
+                        delegation_req=del_req_fast,
                     )
                     rep = self._fsm._execute_single_hop_delegation(
                         user_query=user_query,
@@ -1755,13 +1935,21 @@ class ResidentKernelRuntime:
                     # During qa_intercept, run local-only policy first so if NPU wants to escalate
                     # or abstains, we seamlessly fall back via PASSTHROUGH_TOOL with full `tools` schema.
                     turn_policy = DAEMON_PRESET_POLICIES["gaming"] if qa_intercept_tools else active_policy
-                    rep = self._fsm.run_turn(
-                        user_query=user_query,
-                        persona_id=active_persona,
-                        policy=turn_policy,
-                        query_vec_256=q_vec,
-                        direct_delegate=gw_cfg_snapshot.direct_delegate,
-                    )
+                    req_has_image = has_multimodal_image_input(messages)
+                    prev_img_flag = getattr(self._core, "turn_has_image_input", False)
+                    if hasattr(self._core, "turn_has_image_input"):
+                        self._core.turn_has_image_input = req_has_image
+                    try:
+                        rep = self._fsm.run_turn(
+                            user_query=user_query,
+                            persona_id=active_persona,
+                            policy=turn_policy,
+                            query_vec_256=q_vec,
+                            direct_delegate=gw_cfg_snapshot.direct_delegate,
+                        )
+                    finally:
+                        if hasattr(self._core, "turn_has_image_input"):
+                            self._core.turn_has_image_input = prev_img_flag
 
                 # Deterministic Epistemic Missing-Symbol & Ungrounded PII Debug Guards:
                 # 1) If the query names a specific >=6-char identifier absent from all referenced
@@ -1772,6 +1960,7 @@ class ResidentKernelRuntime:
                 long_syms_post = [
                     s for s in q_syms_post
                     if len(s) >= 6
+                    and s.lower() not in payload_syms_pre_low
                     and not s.lower().startswith(("http", "sk-", "ghp_", "akia", "bearer", "users"))
                     and ("/" not in s)
                     and ("\\" not in s)
@@ -1952,7 +2141,13 @@ class ResidentKernelRuntime:
                     str(cid).startswith("verified_del_") for cid in rep.l2_chunks_used
                 )
                 upstream_called = False
-                if rep.upstream_failed:
+                if rep.final_action_taken == ActionType.ABSTAIN_CAPABILITY:
+                    gateway_route = GatewayRoute.CAPABILITY_ABSTAIN
+                    upstream_called = False
+                elif rep.final_action_taken == ActionType.ASK_USER:
+                    gateway_route = GatewayRoute.LOCAL_ASK_USER
+                    upstream_called = False
+                elif rep.upstream_failed:
                     gateway_route = GatewayRoute.FAILSAFE_ABSTAIN
                     upstream_called = True
                 elif rep.final_action_taken == ActionType.DELEGATE and rep.delegated_worker_id:

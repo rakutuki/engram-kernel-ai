@@ -256,6 +256,178 @@ def _format_clean_fact_item(hit: SearchHit, snippet: str) -> str:
     return body
 
 
+_PAYLOAD_IDENT_RE = re.compile(r"\b[A-Za-z0-9_][A-Za-z0-9_.\-]{2,}\b")
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_INLINE_DEF_RE = re.compile(
+    r"\b(?:async\s+def|def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_JSON_OBJECT_LITERAL_RE = re.compile(r"\{[^{}]*\"[^\"]+\"\s*:[^{}]*\}", re.DOTALL)
+_LOG_LINE_CUE_RE = re.compile(
+    r"(?:\b(?:ERROR|WARN|WARNING|INFO|DEBUG|CRITICAL|FATAL|TRACE|Exception|Traceback|HTTP\s*[45]\d{2}|status\s*=|code\s*=|retry\s*=|timeout\s*=|err\s*=)\b|"
+    r"\[\s*(?:ERROR|WARN|INFO|DEBUG|CRITICAL)\s*\]|"
+    r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|"
+    r"\b[a-z][a-z0-9_]{2,}=[A-Za-z0-9_.\-/]+)",
+    re.IGNORECASE,
+)
+_TEXT_TRANSFORM_TASK_RE = re.compile(
+    r"(?:翻訳して|和訳して|英訳して|日本語にして|英語にして|日本語に訳|英語に訳|"
+    r"要約して|まとめて|簡潔にまとめ|箇条書きにして|"
+    r"json(?:形式|オブジェクト|データ)?(?:で|に|を)(?:抽出|変換|整形|出力)|"
+    r"以下の(?:メモ|ログ|エラーログ|文章|テキスト|英文|記事|データ|メール|議事録)|"
+    r"次の(?:メモ|ログ|エラーログ|文章|テキスト|英文|データ)|"
+    r"\b(?:translate|summarize|extract\s+json|parse\s+the\s+following)\b)",
+    re.IGNORECASE,
+)
+_QUOTED_PAYLOAD_RE = re.compile(r"(?:「([^「」]{8,})」|『([^『』]{8,})』|\"([^\"]{8,})\")", re.DOTALL)
+_SELF_CONTAINED_LOCAL_TASK_RE = re.compile(
+    r"(?:json(?:形式|オブジェクト|データ)?(?:で|に|を)(?:抽出|変換|整形|出力)|"
+    r"(?:エラー)?ログ.{0,20}(?:要約|まとめ|原因を整理|簡潔に説明)|"
+    r"(?:翻訳して|和訳して|英訳して|日本語に訳|英語に訳|日本語にして|英語にして)|"
+    r"以下の(?:メモ|テキスト|文章|ログ|エラーログ|英文).{0,28}(?:要約|翻訳|和訳|英訳|抽出|整形)|"
+    r"次の(?:メモ|テキスト|文章|ログ|エラーログ|英文).{0,28}(?:要約|翻訳|和訳|英訳|抽出|整形))",
+    re.IGNORECASE,
+)
+_LOCAL_STRICT_POLICY_RE = re.compile(
+    r"(?:local_strict|社内機密|外部送信禁止|クラウド送信禁止|クラウド禁止|社外秘|機密のため外部|外部クラウド禁止)",
+    re.IGNORECASE,
+)
+_VISION_QUERY_RE = re.compile(
+    r"(?:スクリーンショット|添付(?:された)?画像|この画像|画像(?:を|から)(?:確認|解析|読み取|分析|説明)|"
+    r"uiレイアウト|画面レイアウト|画面の(?:レイアウト|崩れ|スクリーンショット)|ocr|screenshot|attached\s+image)",
+    re.IGNORECASE,
+)
+_MATH_REASONING_RE = re.compile(
+    r"(?:ベイズ|有病率|偽陽性|偽陰性|感度.{0,20}特異度|事後確率|条件付き確率|"
+    r"組み合わせ.{0,12}(?:計算|何通り|求め)|何通り(?:ある|か)|厳密に証明|数学的帰納法|"
+    r"\b(?:bayes|posterior\s+probability|conditional\s+probability|combinatorics|formal\s+proof)\b)",
+    re.IGNORECASE,
+)
+_CODE_DEBUG_ACTION_RE = re.compile(
+    r"(?:バグを(?:修正|特定|直|見つけ)|不具合を(?:修正|特定|直)|競合状態|デッドロック|データ競合|"
+    r"オフバイワン|off-by-one|race\s*condition|deadlock|fix\s+(?:the\s+)?bug|debug\s+this|"
+    r"コード.{0,16}(?:修正|バグ|リファクタ))",
+    re.IGNORECASE,
+)
+_ARCH_DESIGN_RE = re.compile(
+    r"(?:(?:分散|マイクロサービス|高可用|マルチリージョン).{0,20}(?:アーキテクチャ|設計|トレードオフ)|"
+    r"アーキテクチャ.{0,12}(?:トレードオフ|設計提案|比較設計)|"
+    r"(?:トレードオフ|設計案).{0,16}(?:アーキテクチャ|分散システム)|"
+    r"distributed\s+architecture\s+trade[- ]?off)",
+    re.IGNORECASE,
+)
+_SECURITY_AUDIT_RE = re.compile(
+    r"(?:owasp|セキュリティ監査|脆弱性監査|外部監査|コンプライアンス監査|機密コード監査|"
+    r"セキュリティレビュー|security\s+audit|compliance\s+audit|public_safe|クラウド監査|tier-?3)",
+    re.IGNORECASE,
+)
+_SUMMARIZE_LONG_RE = re.compile(
+    r"(?:議事録|長文|ドキュメント|レポート|記事).{0,20}(?:要約|ダイジェスト|まとめ|整理)|"
+    r"(?:要約して|ダイジェストを作成|要点をまとめ)",
+    re.IGNORECASE,
+)
+
+
+def _extract_user_supplied_payload_symbols(user_query: str) -> set[str]:
+    """Identify code/log/JSON/source-text symbols supplied BY the user as input data to transform.
+
+    Never marks standalone external API / RFC specification queries (e.g.
+    "NtSetHolographicPageQuotaEx の仕様は？" or "RFC 99999 とは？") as user-supplied payloads,
+    preserving 100% fictional-API abstention.
+    """
+    q = user_query or ""
+    if not q.strip():
+        return set()
+
+    payload_syms: set[str] = set()
+
+    def _collect(segment: str) -> None:
+        for tok in _PAYLOAD_IDENT_RE.findall(segment or ""):
+            payload_syms.add(tok)
+            if "." in tok:
+                for part in tok.split("."):
+                    if len(part) >= 3:
+                        payload_syms.add(part)
+
+    # 1. Fenced code blocks (```...```) and inline def/class/function declarations
+    for m in _FENCED_CODE_BLOCK_RE.finditer(q):
+        _collect(m.group(1))
+    for m in _INLINE_DEF_RE.finditer(q):
+        payload_syms.add(m.group(1))
+        line_end = q.find("\n", m.start())
+        _collect(q[m.start() : (line_end if line_end != -1 else len(q))])
+
+    # 2. JSON object literals ({ "key": "val", ... })
+    for m in _JSON_OBJECT_LITERAL_RE.finditer(q):
+        _collect(m.group(0))
+
+    # 3. Log / telemetry / stack-trace lines
+    for line in q.splitlines():
+        if _LOG_LINE_CUE_RE.search(line):
+            _collect(line)
+
+    # 4. Source text supplied to translation / summarization / JSON extraction tasks
+    if _TEXT_TRANSFORM_TASK_RE.search(q):
+        for m in _QUOTED_PAYLOAD_RE.finditer(q):
+            seg = m.group(1) or m.group(2) or m.group(3) or ""
+            _collect(seg)
+        lines = q.splitlines()
+        if len(lines) >= 2:
+            for ln in lines[1:]:
+                _collect(ln)
+        for sep in ("：", ":"):
+            idx = q.find(sep)
+            if 0 <= idx < len(q) - 4:
+                _collect(q[idx + 1 :])
+
+    return payload_syms
+
+
+def _is_self_contained_local_text_task(user_query: str) -> bool:
+    """Detect short (<=1200 chars) self-contained text/log/JSON/translation tasks tractable on 1.7B NPU."""
+    q = (user_query or "").strip()
+    if not q or len(q) > 1200:
+        return False
+    if _is_17b_ceiling_delegation_task(q, has_image_input=False):
+        return False
+    if _is_explicit_external_delegation_query(q):
+        return False
+    if _SELF_CONTAINED_LOCAL_TASK_RE.search(q):
+        return True
+    if _TEXT_TRANSFORM_TASK_RE.search(q) and (
+        bool(_LOG_LINE_CUE_RE.search(q))
+        or bool(_JSON_OBJECT_LITERAL_RE.search(q))
+        or bool(_QUOTED_PAYLOAD_RE.search(q))
+        or ("\n" in q)
+        or (":" in q)
+        or ("：" in q)
+    ):
+        return True
+    return False
+
+
+def _is_17b_ceiling_delegation_task(user_query: str, *, has_image_input: bool = False) -> bool:
+    """Detect tasks beyond standalone 1.7B precision/modality ceiling requiring specialist delegation."""
+    q = (user_query or "").strip()
+    if has_image_input or _VISION_QUERY_RE.search(q):
+        return True
+    if _MATH_REASONING_RE.search(q):
+        return True
+    if _SECURITY_AUDIT_RE.search(q):
+        return True
+    if _ARCH_DESIGN_RE.search(q):
+        return True
+    has_code_payload = bool(_FENCED_CODE_BLOCK_RE.search(q) or _INLINE_DEF_RE.search(q))
+    if has_code_payload and _CODE_DEBUG_ACTION_RE.search(q):
+        return True
+    if _CODE_DEBUG_ACTION_RE.search(q) and any(
+        k in q.lower() for k in ("async", "await", "race", "deadlock", "競合", "デッドロック", "アルゴリズム", "python", "コード")
+    ):
+        return True
+    if len(q) > 1500 and _SUMMARIZE_LONG_RE.search(q):
+        return True
+    return False
+
+
 def _extract_missing_l2_symbols(
     user_query: str,
     l2_evidence: Sequence[SearchHit],
@@ -266,11 +438,14 @@ def _extract_missing_l2_symbols(
         return []
     _, q_syms = SlimHybridDB.extract_fts_query_terms(user_query)
     l2_full_low = "\n".join(f"{h.title}\n{h.content}" for h in l2_evidence).lower()
+    payload_syms_low = {s.lower() for s in _extract_user_supplied_payload_symbols(user_query)}
     missing_syms: list[str] = []
     seen_low: set[str] = set()
 
     for sym in q_syms:
         if len(sym) < 6:
+            continue
+        if sym.lower() in payload_syms_low:
             continue
         # Only treat genuine code/API identifiers (_, ., digits, or internal CamelCase) as missing symbols;
         # skip plain hyphenated English prose (e.g. "Load-Order", "Read-Only") while keeping
@@ -301,6 +476,8 @@ def _extract_missing_l2_symbols(
         std_num = m.group(2)
         if std_num not in l2_full_low:
             label = f"{std_kind} {std_num}"
+            if label.lower() in payload_syms_low:
+                continue
             if label.lower() not in seen_low:
                 seen_low.add(label.lower())
                 missing_syms.append(label)
@@ -813,42 +990,146 @@ def _infer_delegation_metadata(
     *,
     cloud_friction_score: float = 0.0,
     allow_scrubbed_cloud_fallback: bool = False,
+    has_image_input: bool = False,
 ) -> tuple[DelegationRequirement, str]:
-    low = (user_query or "").lower()
+    q = user_query or ""
+    low = q.lower()
     is_passthrough = (
         "passthrough_artifact" in low
         or ("passthrough" in low and "artifact" in low)
-        or "そのまま返却" in user_query
-        or "コード成果物" in user_query
-        or "json成果物" in user_query
+        or "そのまま返却" in q
+        or "コード成果物" in q
+        or "json成果物" in q
     )
     del_mode = "PASSTHROUGH_ARTIFACT" if is_passthrough else "SYNTHESIZE"
 
+    is_local_strict = bool(_LOCAL_STRICT_POLICY_RE.search(q))
+    base_sensitivity = PrivacyLevel.LOCAL_STRICT if is_local_strict else PrivacyLevel.PRIVATE_LAN
+    base_cloud_fb = False if is_local_strict else bool(allow_scrubbed_cloud_fallback)
+    est_ctx = max(1024, min(32768, len(q) * 2 + 512))
+
+    # 1. Vision / multimodal image inspection -> requires image-capable VLM worker
+    if has_image_input or _VISION_QUERY_RE.search(q):
+        req = DelegationRequirement(
+            domain="vision_ocr",
+            min_quality=4,
+            expected_context_tokens=est_ctx,
+            modality_in="image",
+            sensitivity=base_sensitivity,
+            allow_scrubbed_cloud_fallback=False,
+            cloud_friction_score=float(cloud_friction_score),
+        )
+        return req, del_mode
+
+    # 1b. Long-document summarization directive in leading header (>1500 chars):
+    #     route to fast summarize tier without being hijacked by words inside the attached minutes body.
+    lead_header = q[:240]
+    if len(q) > 1500 and _SUMMARIZE_LONG_RE.search(lead_header) and not is_local_strict:
+        req = DelegationRequirement(
+            domain="summarize",
+            min_quality=3,
+            expected_context_tokens=est_ctx,
+            sensitivity=base_sensitivity,
+            allow_scrubbed_cloud_fallback=base_cloud_fb,
+            cloud_friction_score=float(cloud_friction_score),
+        )
+        return req, del_mode
+
+    # 2. Security / OWASP / compliance / external Tier-3 audit
     cloud_cues = (
         "public_safe",
         "クラウド",
         "cloud",
         "外部監査",
         "セキュリティ監査",
+        "脆弱性監査",
+        "セキュリティレビュー",
+        "owasp",
+        "コンプライアンス監査",
         "tier-3",
         "tier3",
     )
-    if any(c in low for c in cloud_cues):
+    if any(c in low for c in cloud_cues) or _SECURITY_AUDIT_RE.search(q):
+        # Strictly respect LOCAL_STRICT confidentiality policy — never leak to cloud!
+        if is_local_strict:
+            req = DelegationRequirement(
+                domain="code_debug" if ("コード" in q or "code" in low) else "security",
+                min_quality=5,
+                expected_context_tokens=est_ctx,
+                sensitivity=PrivacyLevel.LOCAL_STRICT,
+                allow_scrubbed_cloud_fallback=False,
+                cloud_friction_score=float(cloud_friction_score),
+            )
+        else:
+            req = DelegationRequirement(
+                domain="security",
+                min_quality=5,
+                expected_context_tokens=est_ctx,
+                sensitivity=PrivacyLevel.PUBLIC_SAFE,
+                allow_scrubbed_cloud_fallback=True,
+                cloud_friction_score=float(cloud_friction_score),
+            )
+        return req, del_mode
+
+    # 3. Multi-step math / Bayes probability / combinatorics / formal proof
+    if _MATH_REASONING_RE.search(q):
         req = DelegationRequirement(
-            domain="security",
+            domain="math_reasoning",
             min_quality=5,
-            sensitivity=PrivacyLevel.PUBLIC_SAFE,
-            allow_scrubbed_cloud_fallback=True,
+            expected_context_tokens=est_ctx,
+            sensitivity=base_sensitivity,
+            allow_scrubbed_cloud_fallback=base_cloud_fb,
             cloud_friction_score=float(cloud_friction_score),
         )
-    else:
+        return req, del_mode
+
+    # 4. Distributed system architecture trade-off design
+    if _ARCH_DESIGN_RE.search(q):
         req = DelegationRequirement(
-            domain="general",
-            min_quality=4,
-            sensitivity=PrivacyLevel.PRIVATE_LAN,
-            allow_scrubbed_cloud_fallback=bool(allow_scrubbed_cloud_fallback),
+            domain="architecture",
+            min_quality=5,
+            expected_context_tokens=est_ctx,
+            sensitivity=base_sensitivity,
+            allow_scrubbed_cloud_fallback=base_cloud_fb,
             cloud_friction_score=float(cloud_friction_score),
         )
+        return req, del_mode
+
+    # 5. Complex code debugging / bug fix / race condition / algorithm implementation
+    if _CODE_DEBUG_ACTION_RE.search(q) or (
+        (_FENCED_CODE_BLOCK_RE.search(q) or _INLINE_DEF_RE.search(q))
+        and any(k in low for k in ("修正", "バグ", "fix", "debug", "refactor", "リファクタ", "改善"))
+    ):
+        req = DelegationRequirement(
+            domain="code_debug",
+            min_quality=5,
+            expected_context_tokens=est_ctx,
+            sensitivity=base_sensitivity,
+            allow_scrubbed_cloud_fallback=base_cloud_fb,
+            cloud_friction_score=float(cloud_friction_score),
+        )
+        return req, del_mode
+
+    # 6. Long-text summarization / meeting minutes digest -> fast 7B worker tier
+    if _SUMMARIZE_LONG_RE.search(q) and len(q) > 800:
+        req = DelegationRequirement(
+            domain="summarize",
+            min_quality=3,
+            expected_context_tokens=est_ctx,
+            sensitivity=base_sensitivity,
+            allow_scrubbed_cloud_fallback=base_cloud_fb,
+            cloud_friction_score=float(cloud_friction_score),
+        )
+        return req, del_mode
+
+    req = DelegationRequirement(
+        domain="general",
+        min_quality=4,
+        expected_context_tokens=est_ctx,
+        sensitivity=base_sensitivity,
+        allow_scrubbed_cloud_fallback=base_cloud_fb,
+        cloud_friction_score=float(cloud_friction_score),
+    )
     return req, del_mode
 
 
@@ -888,6 +1169,7 @@ class DirectHALCoreAdapter:
     has_hidden_l1_socket: bool = False
     use_triage_head: bool = False
     allow_scrubbed_cloud_fallback: bool = False
+    turn_has_image_input: bool = False
     prompt_echo_blocks: int = 0
     persona_registry: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA_MODS))
     active_tool_schemas: list[dict] = field(default_factory=list)
@@ -1712,8 +1994,18 @@ class DirectHALCoreAdapter:
         else:
             l2_status = "UNSEARCHED"
 
+        has_img = bool(self.turn_has_image_input) or bool(_VISION_QUERY_RE.search(user_query or ""))
+
+        # Guard NPU 2K prompt bucket: clip oversized user_query (>1400 chars) only for the 1-token
+        # triage prompt so long documents (e.g. 4,500-char meeting minutes) never overflow OpenVINO NPU
+        # MAX_PROMPT_LEN while full `user_query` is still preserved for delegation & metadata routing.
+        triage_q = (
+            (user_query[:900] + "\n...[TRUNCATED_FOR_2K_TRIAGE]...\n" + user_query[-300:])
+            if len(user_query) > 1400
+            else user_query
+        )
         raw_prompt = self._build_triage_head_prompt(
-            user_query=user_query,
+            user_query=triage_q,
             l1_status=l1_status,
             l2_status=l2_status,
             l2_snippet=l2_snippet,
@@ -1755,6 +2047,31 @@ class DirectHALCoreAdapter:
                 cloud_friction_score=friction_score if pred_tok in _TRIAGE_DELEGATE_FRICTION_MAP else 0.0,
             )
         )
+
+        # v0.9.0 Post-Triage Ceiling Gate (preserves In-Graph 4KiB friction_score telemetry!):
+        # Never let 1.7B guess on vision/math/code-debug/security-audit/long-digest tasks beyond
+        # standalone 1.7B precision or modality boundaries.
+        if _is_17b_ceiling_delegation_task(user_query, has_image_input=has_img):
+            del_req, del_mode = _infer_delegation_metadata(
+                user_query,
+                cloud_friction_score=friction_score,
+                allow_scrubbed_cloud_fallback=self.allow_scrubbed_cloud_fallback,
+                has_image_input=has_img,
+            )
+            return MicroDecisionFrame(
+                action=ActionType.DELEGATE,
+                confidence=0.96,
+                requires_grounding=True,
+                delegation_req=del_req,
+                delegation_mode=del_mode,
+                delegation_goal=user_query,
+            )
+
+        # v0.9.0 Self-Contained Short Text Task Gate: short (<=1200 chars) user-payload tasks
+        # (JSON extraction, error log summary, EN<->JA translation) with zero external missing symbols
+        # execute directly on the 1.7B NPU instead of suffering Axis-E over-abstention.
+        if _is_self_contained_local_text_task(user_query) and not missing_syms:
+            pred_tok = "<|ek_ans_direct|>"
 
         # Safety guard 1: prevent infinite SEARCH_L2 loop when L2 has already been searched
         if pred_tok == "<|ek_search_l2|>" and l2_searched:
@@ -1866,6 +2183,7 @@ class DirectHALCoreAdapter:
                 user_query,
                 cloud_friction_score=friction_score,
                 allow_scrubbed_cloud_fallback=self.allow_scrubbed_cloud_fallback,
+                has_image_input=has_img,
             )
             return MicroDecisionFrame(
                 action=ActionType.DELEGATE,
@@ -2152,6 +2470,9 @@ class DirectHALCoreAdapter:
             self._pending_focused_facts = None
             if pending_q == user_query and pending_list:
                 effective_facts = pending_list
+
+        if len(user_query) > 1000:
+            user_query = user_query[:600] + "\n...[TRUNCATED_FOR_2K_SYNTH]...\n" + user_query[-200:]
 
         persona_rule = self._effective_voice_rule(persona_id, cvec_phase_gate=True)
         if mode == "PASSTHROUGH_ARTIFACT":

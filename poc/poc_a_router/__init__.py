@@ -24,8 +24,26 @@ from .harness_gateway import (
     PassthroughDecision,
     build_gateway_headers,
     encode_openai_sse_chunks,
+    has_multimodal_image_input,
+    resolve_upstream_target_from_matcher,
     restore_openai_response,
     scrub_openai_payload,
+)
+from .local_tool_triage import (
+    LocalToolTriageOutcome,
+    ToolEligibilityResult,
+    build_local_ask_user_response,
+    build_local_tool_call_response,
+    build_tool_result_synthesis_prompt,
+    evaluate_local_tool_turn,
+    inspect_local_first_eligibility,
+    validate_tool_arguments,
+)
+from .roster_aimod import (
+    build_model_roster_aimod,
+    card_to_roster_dict,
+    load_model_roster_aimod,
+    sync_matcher_from_roster_aimod,
 )
 from .host_fsm import (
     ActionType,
@@ -84,6 +102,20 @@ __all__ = [
     "PassthroughDecision",
     "build_gateway_headers",
     "encode_openai_sse_chunks",
+    "has_multimodal_image_input",
+    "resolve_upstream_target_from_matcher",
     "scrub_openai_payload",
     "restore_openai_response",
+    "LocalToolTriageOutcome",
+    "ToolEligibilityResult",
+    "build_local_ask_user_response",
+    "build_local_tool_call_response",
+    "build_tool_result_synthesis_prompt",
+    "evaluate_local_tool_turn",
+    "inspect_local_first_eligibility",
+    "validate_tool_arguments",
+    "build_model_roster_aimod",
+    "card_to_roster_dict",
+    "load_model_roster_aimod",
+    "sync_matcher_from_roster_aimod",
 ]

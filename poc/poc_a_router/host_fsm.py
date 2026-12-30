@@ -47,6 +47,8 @@ class ActionType(str, Enum):
     SEARCH_L2 = "SEARCH_L2"
     DELEGATE = "DELEGATE"
     ASK_USER = "ASK_USER"
+    CALL_TOOL = "CALL_TOOL"
+    ABSTAIN_CAPABILITY = "ABSTAIN_CAPABILITY"
 
 
 @dataclass(frozen=True)
@@ -218,6 +220,64 @@ def _is_incomplete_stub_answer(text: str) -> bool:
     if len(s) <= 45 and "\n" not in s and s.endswith(_STUB_ENDINGS):
         return True
     return False
+
+
+_DOMAIN_FALLBACK_CHAINS: dict[str, tuple[str, ...]] = {
+    "security": ("code_debug", "architecture"),
+    "summarize": ("general", "architecture", "code_debug"),
+    "translation": ("general",),
+}
+
+_DOMAIN_JA_CAPABILITY_NAMES: dict[str, str] = {
+    "vision_ocr": "画像・画面レイアウトの視覚解析",
+    "ui_inspect": "UIスクリーンショットの視覚解析",
+    "math_reasoning": "多段階の確率計算・数理推論",
+    "code_debug": "複雑なコードのバグ特定・修正",
+    "architecture": "高度なシステムアーキテクチャ設計",
+    "security": "専門的なセキュリティ・コンプライアンス監査",
+    "summarize": "長文ドキュメントの要約処理",
+}
+
+
+def _build_capability_abstain_message(
+    req: DelegationRequirement,
+    policy: RoutingPolicyProfile,
+    matcher: AgentCardMatcher,
+) -> str:
+    """Build an honest, zero-guessing Japanese capability-boundary refusal message."""
+    dom = (req.domain or "general").strip().lower()
+    mod_in = (req.modality_in or "text").strip().lower()
+    if mod_in == "image":
+        cap_label = "画像・スクリーンショットの視覚解析（imageモダリティ）"
+    else:
+        cap_label = _DOMAIN_JA_CAPABILITY_NAMES.get(dom, f"高度な専門推論（domain={dom}）")
+
+    if policy.max_delegation_tier <= 0:
+        reason = (
+            "現在オフラインポリシー（max_delegation_tier=0）が有効で外部ワーカーへの委任が無効化されているため、"
+            "利用可能な外部ワーカーが存在しません。"
+        )
+    elif mod_in == "image":
+        reason = (
+            "画像（imageモダリティ）対応の VLM ワーカーが現在オフラインまたは未登録であり、"
+            "テキスト専用モデルへの誤配を防ぐため委任を中断しました（利用可能な外部ワーカーが存在しません）。"
+        )
+    elif req.sensitivity == PrivacyLevel.LOCAL_STRICT:
+        reason = (
+            "LOCAL_STRICT（社内機密・外部クラウド送信禁止）制約により外部クラウドワーカーへの送信を遮断しており、"
+            f"機密制約および要件（domain={dom}, min_quality={req.min_quality}）を満たす利用可能な外部ワーカー（ローカル/LAN）が現在オフラインです。"
+        )
+    else:
+        reason = (
+            f"要件（domain={dom}, modality_in={mod_in}, min_quality={req.min_quality}）を満たす"
+            "利用可能な外部ワーカーが現在オフラインまたは未登録のため委任できませんでした。"
+        )
+
+    return (
+        f"ご依頼の「{cap_label}」は、常駐 1.7B NPU コア単体の精度保証範囲を超えるため、"
+        f"推測による誤答を防ぐ目的でローカル回答を控えます（能力外辞退）。\n"
+        f"【委任できなかった理由】{reason}"
+    )
 
 
 class HostRouterFSM:
@@ -730,7 +790,9 @@ class HostRouterFSM:
             goal_key = raw_goal
 
         # 1. Check Stage-1 Verified Local Return cache first (0 external latency / 0 cost!)
-        if self.overlay_db is not None:
+        # Never reuse text-keyed delegation cache for multimodal `image` requests (each image differs).
+        req_pre = frame.delegation_req or DelegationRequirement(domain="general")
+        if self.overlay_db is not None and (req_pre.modality_in or "text").strip().lower() != "image":
             scrubbed_uq_check, uq_pii_sess = self.scrubber.scrub_text(user_query)
             has_user_pii = bool(uq_pii_sess.forward_map)
             if has_user_pii:
@@ -793,24 +855,56 @@ class HostRouterFSM:
                 cloud_friction_score=friction_score,
             )
             matched = self.matcher.select_best(scrubbed_fallback_req, policy=policy)
+
+        # Related-domain fallback (never relaxes modality_in, min_quality, or LOCAL_STRICT privacy!)
+        if matched is None and policy.max_delegation_tier > 0:
+            fallback_domains = _DOMAIN_FALLBACK_CHAINS.get((req.domain or "").strip().lower(), ())
+            for alt_dom in fallback_domains:
+                alt_req = DelegationRequirement(
+                    domain=alt_dom,
+                    min_quality=req.min_quality,
+                    expected_context_tokens=req.expected_context_tokens,
+                    expected_output_tokens=req.expected_output_tokens,
+                    modality_in=req.modality_in,
+                    modality_out=req.modality_out,
+                    sensitivity=req.sensitivity,
+                    allow_scrubbed_cloud_fallback=req.allow_scrubbed_cloud_fallback,
+                    cloud_friction_score=friction_score,
+                )
+                matched = self.matcher.select_best(alt_req, policy=policy)
+                if matched is not None:
+                    break
+
         if matched is None:
-            fallback_facts = (
-                [h.content for h in l2_evidence]
-                if l2_evidence
-                else ["現在利用可能な外部ワーカー（機密・オフライン制約内）が存在しないためローカル範囲で応答します。"]
-            )
-            honest_fallback = self.core.synthesize_with_persona(
-                user_query=user_query,
-                structured_facts=fallback_facts,
-                persona_id=persona_id,
-                mode="SYNTHESIZE",
-            )
+            if l2_evidence:
+                # Preserve grounded L2 evidence when available (Stage-25 invariant)
+                honest_fallback = self.core.synthesize_with_persona(
+                    user_query=user_query,
+                    structured_facts=[h.content for h in l2_evidence],
+                    persona_id=persona_id,
+                    mode="SYNTHESIZE",
+                )
+                return TurnExecutionReport(
+                    final_user_text=honest_fallback,
+                    final_action_taken=ActionType.ANSWER,
+                    epistemic_guardrail_triggered=guardrail_fired,
+                    l1_engram_hits=engram_res.total_hits,
+                    l2_chunks_used=[h.chunk_id for h in l2_evidence],
+                    cloud_friction_score=friction_score,
+                    fsm_steps=steps,
+                )
+            # v0.9.0 Honest Capability Boundary Refusal: NEVER let 1.7B guess on ungrounded
+            # out-of-capability / offline / modality-mismatched / LOCAL_STRICT-blocked tasks.
+            abstain_msg = _build_capability_abstain_message(req, policy, self.matcher)
             return TurnExecutionReport(
-                final_user_text=honest_fallback,
-                final_action_taken=ActionType.ANSWER,
-                epistemic_guardrail_triggered=guardrail_fired,
+                final_user_text=abstain_msg,
+                final_action_taken=ActionType.ABSTAIN_CAPABILITY,
+                epistemic_guardrail_triggered=True,
                 l1_engram_hits=engram_res.total_hits,
-                l2_chunks_used=[h.chunk_id for h in l2_evidence],
+                l2_chunks_used=[],
+                delegated_worker_id=None,
+                upstream_failed=True,
+                upstream_error="no_capable_worker_available",
                 cloud_friction_score=friction_score,
                 fsm_steps=steps,
             )

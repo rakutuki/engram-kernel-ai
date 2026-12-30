@@ -26,9 +26,16 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
 
+from .agent_matcher import (
+    AgentCapabilityCard,
+    AgentCardMatcher,
+    DelegationRequirement,
+    PrivacyLevel,
+    RoutingPolicyProfile,
+)
 from .pii_scrubber import ScrubSession, Tier3PIIScrubber
 
-VALID_TOOLS_TRIAGE_MODES: frozenset[str] = frozenset({"strict_passthrough", "qa_intercept"})
+VALID_TOOLS_TRIAGE_MODES: frozenset[str] = frozenset({"strict_passthrough", "qa_intercept", "local_first"})
 
 _JA_ACTION_VERB_RE = re.compile(
     r"(?:"
@@ -87,10 +94,13 @@ class GatewayRoute(str, Enum):
     LOCAL_DIRECT = "LOCAL_DIRECT"
     SHELF_RECALLED = "SHELF_RECALLED"
     CRYSTALLIZED_HIT = "CRYSTALLIZED_HIT"
+    LOCAL_TOOL_CALL = "LOCAL_TOOL_CALL"
+    LOCAL_ASK_USER = "LOCAL_ASK_USER"
     DELEGATED_UPSTREAM = "DELEGATED_UPSTREAM"
     PASSTHROUGH_TOOL = "PASSTHROUGH_TOOL"
     PASSTHROUGH_COMPLEX = "PASSTHROUGH_COMPLEX"
     FAILSAFE_ABSTAIN = "FAILSAFE_ABSTAIN"
+    CAPABILITY_ABSTAIN = "CAPABILITY_ABSTAIN"
 
 
 LOCAL_OFFLOAD_ROUTES: frozenset[GatewayRoute] = frozenset(
@@ -98,6 +108,8 @@ LOCAL_OFFLOAD_ROUTES: frozenset[GatewayRoute] = frozenset(
         GatewayRoute.LOCAL_DIRECT,
         GatewayRoute.SHELF_RECALLED,
         GatewayRoute.CRYSTALLIZED_HIT,
+        GatewayRoute.LOCAL_TOOL_CALL,
+        GatewayRoute.LOCAL_ASK_USER,
     }
 )
 
@@ -124,6 +136,9 @@ _ABSTENTION_CUES: tuple[str, ...] = (
     "仕様が見つかりません",
     "利用可能な外部ワーカー",
     "一時的に利用不能",
+    "能力外辞退",
+    "精度保証範囲を超える",
+    "推測による誤答を防ぐ",
     "not found in local",
     "no local evidence",
     "not defined in mounted",
@@ -183,6 +198,25 @@ def compute_messages_char_count(messages: Any) -> int:
     return total
 
 
+def has_multimodal_image_input(messages: Any) -> bool:
+    """Detect whether OpenAI `messages` contains any `image_url` / `input_image` content part."""
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and str(item.get("type", "")).lower() in (
+                    "image_url",
+                    "input_image",
+                    "image",
+                ):
+                    return True
+    return False
+
+
 def extract_last_user_query(messages: Any) -> str:
     """Extract the most recent non-empty user message text (returns '' if only tool/system messages)."""
     if not isinstance(messages, list):
@@ -240,6 +274,7 @@ class PassthroughDecision:
     total_message_chars: int
     inspect_ms: float
     qa_intercept_tools_attached: bool = False
+    local_first_mode: str = ""  # "" | "local_tool_candidate" | "synthesize_tool_result"
 
 
 class HarnessPassthroughGuard:
@@ -331,6 +366,59 @@ class HarnessPassthroughGuard:
                 if msg.get("function_call"):
                     has_tool_history = True
                     break
+
+        if mode == "local_first" and (has_tools_schema or has_active_tool_choice or has_tool_history):
+            tools_count = len(tools) if isinstance(tools, list) else (len(functions) if isinstance(functions, list) else 0)
+            # Check if tail is a completed role="tool" output eligible for local 1.7B synthesis
+            tail_tool_chars = 0
+            has_tail_tool_output = False
+            if isinstance(messages, list) and messages:
+                idx_t = len(messages) - 1
+                while idx_t >= 0 and isinstance(messages[idx_t], dict) and str(messages[idx_t].get("role", "")).lower() in ("tool", "function"):
+                    has_tail_tool_output = True
+                    tail_tool_chars += len(extract_message_text(messages[idx_t].get("content")))
+                    idx_t -= 1
+            if has_tail_tool_output:
+                if tail_tool_chars <= 2400 and (char_threshold <= 0 or total_chars <= max(char_threshold, 4096)):
+                    return PassthroughDecision(
+                        should_passthrough=False,
+                        route=None,
+                        reason="local_first_tail_tool_synthesis",
+                        total_message_chars=total_chars,
+                        inspect_ms=(time.perf_counter() - t0) * 1000.0,
+                        local_first_mode="synthesize_tool_result",
+                    )
+                return PassthroughDecision(
+                    should_passthrough=True,
+                    route=GatewayRoute.PASSTHROUGH_TOOL,
+                    reason=f"local_first_tail_tool_chars({tail_tool_chars})>2400",
+                    total_message_chars=total_chars,
+                    inspect_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            if tools_count > 8:
+                return PassthroughDecision(
+                    should_passthrough=True,
+                    route=GatewayRoute.PASSTHROUGH_TOOL,
+                    reason=f"local_first_tools_count({tools_count})>8",
+                    total_message_chars=total_chars,
+                    inspect_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            if char_threshold > 0 and total_chars > char_threshold:
+                return PassthroughDecision(
+                    should_passthrough=True,
+                    route=GatewayRoute.PASSTHROUGH_TOOL,
+                    reason=f"local_first_chars({total_chars})>threshold({char_threshold})",
+                    total_message_chars=total_chars,
+                    inspect_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            return PassthroughDecision(
+                should_passthrough=False,
+                route=None,
+                reason="local_first_candidate",
+                total_message_chars=total_chars,
+                inspect_ms=(time.perf_counter() - t0) * 1000.0,
+                local_first_mode="local_tool_candidate",
+            )
 
         if mode == "qa_intercept" and (has_tools_schema or has_active_tool_choice or has_tool_history):
             # Strict protection conditions -> immediate 0-token PASSTHROUGH_TOOL
@@ -574,6 +662,41 @@ def build_failsafe_abstain_response(
     }
 
 
+def resolve_upstream_target_from_matcher(
+    *,
+    matcher: AgentCardMatcher | None,
+    delegation_req: DelegationRequirement | None,
+    policy: RoutingPolicyProfile | None,
+    fallback_config: GatewayConfig,
+) -> tuple[GatewayConfig, AgentCapabilityCard | None]:
+    """Dynamically resolve a matched worker's endpoint/tier/privacy via `AgentCardMatcher`.
+
+    Preserves 100% backward compatibility when `matcher` is None or holds no matching cards
+    and only legacy single `GatewayConfig.upstream_url` is configured.
+    """
+    if matcher is None or not matcher.cards:
+        return fallback_config, None
+    req = delegation_req or DelegationRequirement(domain="general")
+    pol = policy or RoutingPolicyProfile()
+    matched = matcher.select_best(req, policy=pol)
+    if matched is None:
+        return fallback_config, None
+    card = matched.card
+    resolved_endpoint = (card.endpoint or "").strip() or (fallback_config.upstream_url or "")
+    resolved_cfg = GatewayConfig(
+        upstream_url=resolved_endpoint or None,
+        upstream_model=card.agent_id,
+        upstream_tier=int(card.tier),
+        upstream_api_key=fallback_config.upstream_api_key,
+        force_pii_scrub=bool(fallback_config.force_pii_scrub or matched.requires_pii_scrub),
+        passthrough_char_threshold=fallback_config.passthrough_char_threshold,
+        upstream_timeout_sec=fallback_config.upstream_timeout_sec,
+        direct_delegate=fallback_config.direct_delegate,
+        tools_triage_mode=fallback_config.tools_triage_mode,
+    )
+    return resolved_cfg, card
+
+
 def forward_passthrough_to_upstream(
     *,
     payload: dict[str, Any],
@@ -583,10 +706,20 @@ def forward_passthrough_to_upstream(
     profile_name: str,
     persona_id: str,
     allow_upstream: bool = True,
+    matcher: AgentCardMatcher | None = None,
+    delegation_req: DelegationRequirement | None = None,
+    policy: RoutingPolicyProfile | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute 1-hop scrubbed passthrough to upstream worker (or instant fail-safe degradation)."""
     t0 = time.perf_counter()
     target_route = guard_decision.route or GatewayRoute.PASSTHROUGH_TOOL
+    effective_cfg, resolved_card = resolve_upstream_target_from_matcher(
+        matcher=matcher,
+        delegation_req=delegation_req,
+        policy=policy,
+        fallback_config=config,
+    )
+    config = effective_cfg
 
     if (not allow_upstream) or (not config.upstream_configured):
         wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -886,6 +1019,9 @@ class GatewayROIStats:
     crystallized_hits: int = 0
     shelf_recalled_hits: int = 0
     failsafe_abstains: int = 0
+    capability_abstains: int = 0
+    local_tool_calls: int = 0
+    local_ask_users: int = 0
     passthrough_tool_turns: int = 0
     passthrough_complex_turns: int = 0
 
@@ -901,6 +1037,9 @@ class GatewayROIStats:
         self.crystallized_hits = 0
         self.shelf_recalled_hits = 0
         self.failsafe_abstains = 0
+        self.capability_abstains = 0
+        self.local_tool_calls = 0
+        self.local_ask_users = 0
         self.passthrough_tool_turns = 0
         self.passthrough_complex_turns = 0
 
@@ -938,6 +1077,12 @@ class GatewayROIStats:
             self.shelf_recalled_hits += 1
         elif route == GatewayRoute.FAILSAFE_ABSTAIN:
             self.failsafe_abstains += 1
+        elif route == GatewayRoute.CAPABILITY_ABSTAIN:
+            self.capability_abstains += 1
+        elif route == GatewayRoute.LOCAL_TOOL_CALL:
+            self.local_tool_calls += 1
+        elif route == GatewayRoute.LOCAL_ASK_USER:
+            self.local_ask_users += 1
         elif route == GatewayRoute.PASSTHROUGH_TOOL:
             self.passthrough_tool_turns += 1
         elif route == GatewayRoute.PASSTHROUGH_COMPLEX:
@@ -960,6 +1105,9 @@ class GatewayROIStats:
             "crystallized_hits": self.crystallized_hits,
             "shelf_recalled_hits": self.shelf_recalled_hits,
             "failsafe_abstains": self.failsafe_abstains,
+            "capability_abstains": self.capability_abstains,
+            "local_tool_calls": self.local_tool_calls,
+            "local_ask_users": self.local_ask_users,
             "passthrough_tool_turns": self.passthrough_tool_turns,
             "passthrough_complex_turns": self.passthrough_complex_turns,
         }
