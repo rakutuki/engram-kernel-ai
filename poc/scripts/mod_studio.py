@@ -43,8 +43,8 @@ if str(POC_ROOT) not in sys.path:
 from ek_core.aimod_loader import AimodLoader, ModSecurityViolationError
 from ek_core.ek_compile_fast import HashedCharNgramEncoder256, compile_aimod_fast
 from ek_core.slim_db import pack_vec256_int8
+from poc_a_router.cjk_purity_gate import PURE_SIMPLIFIED_CN_CHARS, find_qwenese_chars
 from poc_a_router.core_profiles import OFFICIAL_CORE_PROFILES
-from poc_b_socket.run_stage3_sidecar_and_cvec import PURE_SIMPLIFIED_CN_CHARS, find_qwenese_chars
 from scripts.b70_xpu_offload import (
     B70SshTarget,
     check_b70_port8080_health,

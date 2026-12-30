@@ -134,6 +134,12 @@ def _is_in_cp932(ch: str) -> bool:
 SIMPLIFIED_CN_EXCLUSIVE_CHARS: frozenset[str] = frozenset(
     ch for ch in _RAW_SIMPLIFIED_CN_CODEPOINTS if not _is_in_cp932(ch)
 )
+PURE_SIMPLIFIED_CN_CHARS: frozenset[str] = SIMPLIFIED_CN_EXCLUSIVE_CHARS
+
+
+def find_qwenese_chars(text: str) -> list[str]:
+    """Return sorted Simplified-CN-exclusive characters found in `text` (pure stdlib, zero torch)."""
+    return sorted({ch for ch in str(text or "") if ch in SIMPLIFIED_CN_EXCLUSIVE_CHARS})
 
 # Common Chinese-only function-word / technical calque sequences (all \uXXXX escaped).
 # Includes sequences whose individual Kanji may exist in Japanese (e.g. \u5185\u5b58, \u5e76\u4e14)

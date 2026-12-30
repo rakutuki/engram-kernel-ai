@@ -28,8 +28,8 @@ from typing import Any, Callable, Mapping
 import numpy as np
 from safetensors.numpy import load_file as np_load_safetensors
 
+from poc_a_router.cjk_purity_gate import find_qwenese_chars
 from poc_a_router.setup_doctor import scrub_pii_obj, scrub_pii_text
-from poc_b_socket.run_stage3_sidecar_and_cvec import find_qwenese_chars
 from scripts.b70_xpu_offload import redact_b70_text
 
 POC_ROOT = Path(__file__).resolve().parents[1]

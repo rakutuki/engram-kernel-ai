@@ -204,6 +204,90 @@ def test_setup_engram_bat_cmd_smoke_and_invariants() -> None:
                 assert tok.lower() not in txt.lower(), f"Forbidden token in {rel}"
 
 
+def test_clean_runtime_imports_without_torch_or_studio_deps() -> None:
+    """Verify runtime CLI, daemon, GUI, and pure-data tools run with zero torch/studio deps."""
+    probe_code = """
+import importlib, sys
+from pathlib import Path
+
+poc_root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(poc_root))
+
+BLOCKED = {
+    "torch", "nncf", "huggingface_hub", "peft",
+    "datasets", "scipy", "optimum", "accelerate", "bitsandbytes",
+}
+
+class _BlockOptionalFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split(".")[0]
+        if top in BLOCKED:
+            raise ModuleNotFoundError(f"Simulated clean runtime: No module named '{top}'", name=top)
+        return None
+
+sys.meta_path.insert(0, _BlockOptionalFinder())
+
+# 1. Lazy isolation: importing a lightweight submodule must NOT eagerly load ek_daemon
+import poc_a_router.cjk_purity_gate as cjk
+assert "poc_a_router.ek_daemon" not in sys.modules, "poc_a_router eagerly imported ek_daemon"
+assert cjk.find_qwenese_chars("テスト") == []
+
+# 2. Pure runtime modules must import cleanly without torch/nncf/etc.
+for mod in (
+    "ek_core",
+    "ek_core.aimod_loader",
+    "ek_core.engine_hal",
+    "poc_b_socket",
+    "poc_b_socket.backbone_profiles",
+    "poc_b_socket.npu_speculative_turbo",
+    "poc_b_socket.ov_lora_runtime",
+    "poc_a_router",
+    "poc_a_router.studio_service",
+    "poc_a_router.ek_daemon",
+    "poc_a_router.game_launcher_gui",
+    "poc_a_router.ek_mcp_server",
+    "poc_a_router.ui_i18n",
+    "scripts.bootstrap_models",
+    "scripts.mod_studio",
+    "ek_cli",
+):
+    importlib.import_module(mod)
+
+# 3. Package-level lazy re-exports stay intact
+import poc_a_router, poc_b_socket
+for sym in poc_a_router.__all__:
+    assert getattr(poc_a_router, sym) is not None
+assert len(poc_b_socket.BACKBONE_PROFILES) > 0
+
+# 4. PyTorch-only symbols raise ModuleNotFoundError('torch') only when explicitly accessed
+try:
+    _ = poc_b_socket.EngramKernelGraft
+    raise AssertionError("Expected ModuleNotFoundError for torch-only EngramKernelGraft")
+except ModuleNotFoundError as exc:
+    assert exc.name == "torch"
+
+# 5. CLI --help and game-gui --self-check succeed cleanly without torch
+import ek_cli
+assert ek_cli.main(["game-gui", "--self-check"]) == 0
+try:
+    ek_cli.main(["--help"])
+except SystemExit as exc:
+    assert exc.code == 0
+print("CLEAN_RUNTIME_TORCH_FREE_OK")
+"""
+    cp = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", probe_code, str(POC_ROOT)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert cp.returncode == 0, f"Torch-free runtime probe failed ({cp.returncode}):\nSTDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}"
+    assert "CLEAN_RUNTIME_TORCH_FREE_OK" in cp.stdout
+
+
 def run_all() -> dict[str, Any]:
     tests = [
         test_engram_bat_and_ps1_byte_level_crlf_ascii_audit,
@@ -211,6 +295,7 @@ def run_all() -> dict[str, Any]:
         test_explicit_python_and_uv_fallback_discovery,
         test_export_public_repo_normalizes_bat_crlf_and_audits,
         test_setup_engram_bat_cmd_smoke_and_invariants,
+        test_clean_runtime_imports_without_torch_or_studio_deps,
     ]
     for fn in tests:
         fn()
