@@ -5769,6 +5769,11 @@ class ResidentMicroDaemonServer:
                         },
                     )
                 except Exception as exc:
+                    print(
+                        f"[ek_daemon HTTP 500] {self.command} {self.path}: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     self._send_json(
                         500,
                         {

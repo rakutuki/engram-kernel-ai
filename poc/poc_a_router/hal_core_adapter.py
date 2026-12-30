@@ -1476,6 +1476,38 @@ class DirectHALCoreAdapter:
                 return vc_hdr
         return self.persona_registry.get(persona_id, DEFAULT_PERSONA_MODS["ja_natural_default"])
 
+    @staticmethod
+    def _render_qwen3_chatml_fallback(
+        messages: Sequence[Mapping[str, str]],
+        *,
+        enable_thinking: bool = False,
+    ) -> str:
+        """Pure-Python ChatML renderer matching Qwen3 `apply_chat_template` when `jinja2` is absent."""
+        parts: list[str] = []
+        for m in messages:
+            role = str(m.get("role", "user") or "user").strip()
+            content = str(m.get("content", "") or "")
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if enable_thinking:
+            parts.append("<|im_start|>assistant\n")
+        else:
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(parts)
+
+    def _format_chat_prompt_safe(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        enable_thinking: bool = False,
+    ) -> str:
+        """Format chat prompt via backend tokenizer, falling back to pure-Python ChatML if `jinja2` is missing."""
+        if isinstance(self.backend, OpenVINOEngineBackend):
+            try:
+                return self.backend.format_chat_prompt(messages, enable_thinking=enable_thinking)
+            except ImportError:
+                return self._render_qwen3_chatml_fallback(messages, enable_thinking=enable_thinking)
+        return "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
+
     def _run_chat(
         self,
         messages: list[dict[str, str]],
@@ -1494,7 +1526,7 @@ class DirectHALCoreAdapter:
                 or self.lora_bridge is not None
                 or (self.turbo_controller is not None and getattr(self.turbo_controller, "turbo_enabled", False))
             ):
-                prompt = self.backend.format_chat_prompt(messages, enable_thinking=not self.disable_thinking_in_decide)
+                prompt = self._format_chat_prompt_safe(messages, enable_thinking=not self.disable_thinking_in_decide)
                 status, out = self._step_backend(
                     TokenSpan(
                         prompt_text=prompt,
@@ -1509,15 +1541,31 @@ class DirectHALCoreAdapter:
                 )
             else:
                 self._tls.last_step_aborted = False
-                status, out = self.backend.generate_chat(
-                    messages=messages,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    repetition_penalty=self.repetition_penalty,
-                    enable_thinking=not self.disable_thinking_in_decide,
-                    cvec_phase_gate=cvec_phase_gate,
-                    engram=engram,
-                )
+                try:
+                    status, out = self.backend.generate_chat(
+                        messages=messages,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature,
+                        repetition_penalty=self.repetition_penalty,
+                        enable_thinking=not self.disable_thinking_in_decide,
+                        cvec_phase_gate=cvec_phase_gate,
+                        engram=engram,
+                    )
+                except ImportError:
+                    prompt = self._render_qwen3_chatml_fallback(
+                        messages,
+                        enable_thinking=not self.disable_thinking_in_decide,
+                    )
+                    status, out = self.backend.step(
+                        TokenSpan(
+                            prompt_text=prompt,
+                            max_new_tokens=max_new_tokens,
+                            temperature=temperature,
+                            repetition_penalty=self.repetition_penalty,
+                            cvec_phase_gate=cvec_phase_gate,
+                        ),
+                        engram=engram,
+                    )
         else:
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
             status, out = self._step_backend(
@@ -1628,7 +1676,7 @@ class DirectHALCoreAdapter:
             {"role": "user", "content": "\n".join(parts)},
         ]
         if isinstance(self.backend, OpenVINOEngineBackend):
-            return self.backend.format_chat_prompt(msgs, enable_thinking=False) + _TRIAGE_TRIGGER_TOKEN
+            return self._format_chat_prompt_safe(msgs, enable_thinking=False) + _TRIAGE_TRIGGER_TOKEN
         return "\n".join(f"{m['role']}: {m['content']}" for m in msgs) + "\nassistant:" + _TRIAGE_TRIGGER_TOKEN
 
     def warmup_triage_prefill(self) -> float:

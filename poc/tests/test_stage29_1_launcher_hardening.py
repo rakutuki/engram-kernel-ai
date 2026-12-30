@@ -288,6 +288,46 @@ print("CLEAN_RUNTIME_TORCH_FREE_OK")
     assert "CLEAN_RUNTIME_TORCH_FREE_OK" in cp.stdout
 
 
+def test_jinja2_in_requirements_and_zero_jinja2_chat_fallback() -> None:
+    """Verify requirements-runtime.txt includes jinja2 AND DirectHALCoreAdapter works even without jinja2."""
+    req_txt = (REPO_ROOT / "requirements-runtime.txt").read_text(encoding="utf-8")
+    assert re.search(r"(?im)^jinja2\b", req_txt), "requirements-runtime.txt must declare jinja2"
+
+    from poc_a_router.hal_core_adapter import DirectHALCoreAdapter
+
+    msgs = [
+        {"role": "system", "content": "テスト指示"},
+        {"role": "user", "content": "調子はどう？"},
+    ]
+    no_think = DirectHALCoreAdapter._render_qwen3_chatml_fallback(msgs, enable_thinking=False)
+    think = DirectHALCoreAdapter._render_qwen3_chatml_fallback(msgs, enable_thinking=True)
+    assert no_think == (
+        "<|im_start|>system\nテスト指示<|im_end|>\n"
+        "<|im_start|>user\n調子はどう？<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+    assert think == (
+        "<|im_start|>system\nテスト指示<|im_end|>\n"
+        "<|im_start|>user\n調子はどう？<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+    # Verify fallback activates transparently when backend.format_chat_prompt raises ImportError('... jinja2 ...')
+    from ek_core.engine_hal import OpenVINOEngineBackend
+
+    class _NoJinjaOVBackend(OpenVINOEngineBackend):
+        def __init__(self) -> None:
+            pass
+
+        def format_chat_prompt(self, messages: Any, enable_thinking: bool = False) -> str:
+            raise ImportError("apply_chat_template requires jinja2 to be installed.")
+
+    adapter = object.__new__(DirectHALCoreAdapter)
+    adapter.backend = _NoJinjaOVBackend()
+    assert adapter._format_chat_prompt_safe(msgs, enable_thinking=False) == no_think
+    assert adapter._format_chat_prompt_safe(msgs, enable_thinking=True) == think
+
+
 def run_all() -> dict[str, Any]:
     tests = [
         test_engram_bat_and_ps1_byte_level_crlf_ascii_audit,
@@ -296,6 +336,7 @@ def run_all() -> dict[str, Any]:
         test_export_public_repo_normalizes_bat_crlf_and_audits,
         test_setup_engram_bat_cmd_smoke_and_invariants,
         test_clean_runtime_imports_without_torch_or_studio_deps,
+        test_jinja2_in_requirements_and_zero_jinja2_chat_fallback,
     ]
     for fn in tests:
         fn()

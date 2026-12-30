@@ -1024,7 +1024,19 @@ class GameLauncherController:
             return res
         except Exception as exc:
             elapsed = time.perf_counter() - t0
-            err_msg = scrub_launcher_text(f"速度テスト失敗 ({type(exc).__name__}: {exc})")
+            detail_suffix = ""
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    raw_err = exc.read().decode("utf-8", errors="replace").strip()
+                    if raw_err:
+                        parsed_err = json.loads(raw_err)
+                        if isinstance(parsed_err, dict) and parsed_err.get("message"):
+                            detail_suffix = f" — {parsed_err['message']}"
+                        else:
+                            detail_suffix = f" — {raw_err[:200]}"
+                except Exception:
+                    pass
+            err_msg = scrub_launcher_text(f"速度テスト失敗 ({type(exc).__name__}: {exc}{detail_suffix})")
             self.append_log(f"[speed-test ERROR] {err_msg}")
             return SpeedTestResult(
                 ok=False,
