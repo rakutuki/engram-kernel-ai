@@ -1,0 +1,221 @@
+"""Stage-29.1 Automated Regression Suite (#42): `.bat` CRLF/ASCII Hygiene & `py -0p` Vendor Python Discovery.
+
+Verifies:
+1. Byte-level `.bat`/`.cmd`/`.ps1` hygiene across `engram-kernel-ai` (`0` bare LF bytes,
+   `crlf_count > 0`, and `0` non-ASCII bytes in every `.bat`/`.cmd`).
+2. `find_compatible_python.py` `py -0p` vendor PEP-514 tag discovery:
+   skips bleeding-edge `3.15` and selects `-V:Astral\\CPython3.12.10`.
+3. Explicit `--python`, `uv python find`, and `%APPDATA%\\uv\\python\\` discovery fallbacks.
+4. `export_public_repo.py` CRLF auto-normalization on export and `bat_crlf_clean` audit gate.
+5. Real `cmd.exe /c SETUP-ENGRAM.bat --verify-only --skip-warmup` and `--python` smoke check,
+   plus Layer-0 freeze (`0 bytes` diff) and Zero Game-IP invariant.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+POC_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = POC_ROOT.parent
+if str(POC_ROOT) not in sys.path:
+    sys.path.insert(0, str(POC_ROOT))
+
+from scripts.export_public_repo import audit_public_git_repo, export_public_repo
+from scripts.find_compatible_python import find_compatible_python, parse_py_0p_output
+
+
+def test_engram_bat_and_ps1_byte_level_crlf_ascii_audit() -> None:
+    tracked = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "ls-files", "*.bat", "*.cmd", "*.ps1"],
+        text=True,
+        encoding="utf-8",
+    ).splitlines()
+    extra = ["poc/scripts/find_compatible_python.ps1"]
+    checked = sorted(set(tracked) | {e for e in extra if (REPO_ROOT / e).is_file()})
+    assert "SETUP-ENGRAM.bat" in checked
+    assert "START-ENGRAM-GAME.bat" in checked
+
+    for rel in checked:
+        raw = (REPO_ROOT / rel).read_bytes()
+        assert raw.count(b"\r\n") > 0, f"{rel} has 0 CRLF line endings"
+        assert b"\n" not in raw.replace(b"\r\n", b""), f"{rel} contains bare LF (0x0A) bytes"
+        if rel.lower().endswith((".bat", ".cmd")):
+            assert all(b < 128 for b in raw), f"{rel} contains non-ASCII bytes"
+
+    gitattrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.bat text eol=crlf" in gitattrs
+    assert "*.cmd text eol=crlf" in gitattrs
+    assert "*.ps1 text eol=crlf" in gitattrs
+
+
+def test_py_0p_vendor_astral_cpython312_discovery_skips_315() -> None:
+    exe_315 = r"C:\Tools\pythoncore-3.15-64\python.exe"
+    exe_312 = r"C:\Tools\uv\cpython-3.12.10-windows-x86_64-none\python.exe"
+    fixture = (
+        f"-V:3.15[-64] *  {exe_315}\n"
+        f" -V:Astral\\CPython3.12.10  {exe_312}\n"
+    )
+
+    parsed = parse_py_0p_output(fixture)
+    assert len(parsed) == 2
+    assert parsed[0].tag == "3.15[-64]" and parsed[0].is_default is True and parsed[0].executable == exe_315
+    assert parsed[1].tag == r"Astral\CPython3.12.10" and parsed[1].executable == exe_312
+
+    def _fake_run(cmd: Any) -> str | None:
+        if list(cmd) == ["py", "-0p"]:
+            return fixture
+        return None
+
+    def _fake_probe(exe: str) -> tuple[tuple[int, int, int], int] | None:
+        if exe == exe_315:
+            return (3, 15, 0), 64
+        if exe == exe_312:
+            return (3, 12, 10), 64
+        return None
+
+    cand = find_compatible_python(
+        run_cmd=_fake_run,
+        probe_fn=_fake_probe,
+        exists_fn=lambda p: p in (exe_315, exe_312),
+        glob_fn=lambda _pat: [],
+        which_fn=lambda name: exe_315 if name == "python" else None,
+        env={},
+    )
+    assert cand is not None, "Expected vendor Astral\\CPython3.12.10 to be discovered"
+    assert cand.executable == exe_312
+    assert cand.version == (3, 12, 10)
+    assert "Astral\\CPython3.12.10" in cand.source
+
+
+def test_explicit_python_and_uv_fallback_discovery() -> None:
+    exe_uv = r"C:\Apps\uv\python\cpython-3.12.8-windows-x86_64-none\python.exe"
+    exe_311 = r"C:\Apps\Python311\python.exe"
+
+    # 1. Explicit --python wins over everything
+    cand_exp = find_compatible_python(
+        explicit_python=exe_311,
+        run_cmd=lambda _c: None,
+        probe_fn=lambda p: ((3, 11, 9), 64) if p == exe_311 else None,
+        exists_fn=lambda p: p == exe_311,
+        glob_fn=lambda _pat: [],
+        which_fn=lambda _n: None,
+        env={},
+    )
+    assert cand_exp is not None and cand_exp.executable == exe_311 and cand_exp.source == "explicit"
+
+    # 2. uv python find / APPDATA uv directory fallback when py launcher is absent
+    cand_uv = find_compatible_python(
+        run_cmd=lambda cmd: exe_uv if list(cmd)[:3] == ["uv", "python", "find"] else None,
+        probe_fn=lambda p: ((3, 12, 8), 64) if p == exe_uv else None,
+        exists_fn=lambda p: p == exe_uv,
+        glob_fn=lambda _pat: [],
+        which_fn=lambda n: r"C:\Apps\uv.exe" if n == "uv" else None,
+        env={},
+    )
+    assert cand_uv is not None and cand_uv.executable == exe_uv and cand_uv.version == (3, 12, 8)
+
+
+def test_export_public_repo_normalizes_bat_crlf_and_audits() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "src_repo"
+        out = Path(td) / "pub_repo"
+        src.mkdir()
+        (src / "runtime").mkdir()
+
+        # Populate minimal required public files + an LF-only .bat file
+        for req in (
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "README.ja.md",
+            "requirements-runtime.txt",
+            "runtime/gateway_config.example.json",
+            "runtime/models_manifest.json",
+        ):
+            (src / req).write_text("ok\n", encoding="utf-8")
+        # Deliberately write LF-only SETUP-ENGRAM.bat in source
+        (src / "SETUP-ENGRAM.bat").write_bytes(b"@echo off\necho hello\nexit /b 0\n")
+
+        subprocess.check_call(["git", "-C", str(src), "init", "-b", "main"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "-C", str(src), "config", "user.name", "test"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "-C", str(src), "config", "user.email", "t@example.com"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "-C", str(src), "add", "-A"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "-C", str(src), "commit", "-m", "init"], stdout=subprocess.DEVNULL)
+
+        res = export_public_repo(src, out, overwrite=True)
+        assert res["audit"]["passed"] is True
+        assert res["audit"]["checks"]["bat_crlf_clean"] is True
+        exported_raw = (out / "SETUP-ENGRAM.bat").read_bytes()
+        assert exported_raw.count(b"\r\n") == 3
+        assert b"\n" not in exported_raw.replace(b"\r\n", b"")
+
+        # Now corrupt the exported .bat with bare LF and confirm audit catches it
+        (out / "SETUP-ENGRAM.bat").write_bytes(b"@echo off\necho bad\n")
+        bad_audit = audit_public_git_repo(out)
+        assert bad_audit["passed"] is False
+        assert bad_audit["checks"]["bat_crlf_clean"] is False
+
+
+def test_setup_engram_bat_cmd_smoke_and_invariants() -> None:
+    if sys.platform == "win32":
+        cp = subprocess.run(
+            ["cmd.exe", "/c", str(REPO_ROOT / "SETUP-ENGRAM.bat"), "--python", sys.executable, "--verify-only", "--skip-warmup"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        assert cp.returncode == 0, f"SETUP-ENGRAM.bat failed ({cp.returncode}): {cp.stdout}\n{cp.stderr}"
+        assert "The system cannot find the batch label" not in cp.stderr
+
+    # Layer-0 freeze check
+    diff = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "diff", "v0.2.0", "--", "poc/ek_core/"],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert len(diff.encode("utf-8")) == 0
+
+    # Zero Game-IP in new Stage-29.1 files
+    forbidden = ["\x4duv-\x4cuv", "\u30de\u30d6\u30e9\u30f4", "\x4eDIV", "\x4eever Die in Vain", "B\x45TA", "\u6226\u8853\u6a5f"]
+    for rel in (
+        "SETUP-ENGRAM.bat",
+        "poc/scripts/find_compatible_python.py",
+        "poc/scripts/find_compatible_python.ps1",
+        "poc/scripts/export_public_repo.py",
+        "poc/tests/test_stage29_1_launcher_hardening.py",
+    ):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        for tok in forbidden:
+            if tok == "B\x45TA":
+                assert not re.search(r"\b" + tok + r"\b", txt), f"Forbidden token in {rel}"
+            elif tok == "\x4eDIV":
+                assert not re.search(r"\b" + tok + r"\b", txt, re.IGNORECASE), f"Forbidden token in {rel}"
+            else:
+                assert tok.lower() not in txt.lower(), f"Forbidden token in {rel}"
+
+
+def run_all() -> dict[str, Any]:
+    tests = [
+        test_engram_bat_and_ps1_byte_level_crlf_ascii_audit,
+        test_py_0p_vendor_astral_cpython312_discovery_skips_315,
+        test_explicit_python_and_uv_fallback_discovery,
+        test_export_public_repo_normalizes_bat_crlf_and_audits,
+        test_setup_engram_bat_cmd_smoke_and_invariants,
+    ]
+    for fn in tests:
+        fn()
+    return {"suite": "stage29_1_launcher_hardening", "passed": len(tests), "total": len(tests), "status": "PASS"}
+
+
+if __name__ == "__main__":
+    print(json.dumps(run_all(), ensure_ascii=False))

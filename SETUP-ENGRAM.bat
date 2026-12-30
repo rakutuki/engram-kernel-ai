@@ -10,6 +10,7 @@ set "WITH_STUDIO=0"
 set "UPGRADE_DEPS=0"
 set "RECREATE_VENV=0"
 set "NON_INTERACTIVE=0"
+set "EXPLICIT_PY="
 set "EXIT_CODE=0"
 set "MODELS_STATUS=unknown"
 set "DEVICE_STATUS=skipped"
@@ -30,6 +31,14 @@ if /I "%~1"=="--verify-only" (
     set "RECREATE_VENV=1"
 ) else if /I "%~1"=="--non-interactive" (
     set "NON_INTERACTIVE=1"
+) else if /I "%~1"=="--python" (
+    if "%~2"=="" (
+        echo [ERROR] --python requires an executable path argument.
+        set "EXIT_CODE=1"
+        goto finish
+    )
+    set "EXPLICIT_PY=%~2"
+    shift
 ) else (
     echo [ERROR] Unknown option: %~1
     set "EXIT_CODE=1"
@@ -43,20 +52,46 @@ echo ========================================================================
 echo engram-kernel-ai Setup (idempotent, non-destructive)
 echo ========================================================================
 
-rem --- Step 1: Locate Python 3.11-3.13 ---
+rem --- Step 1: Locate Python 3.11-3.13 (supports --python, py -0p vendor tags, uv) ---
 echo.
 echo [Step 1/4] Locating Python 3.11 - 3.13...
-set "SYS_PY="
-call :try_python py -3.13
-if not defined SYS_PY call :try_python py -3.12
-if not defined SYS_PY call :try_python py -3.11
-if not defined SYS_PY call :try_python python
+set "SYS_PY_EXE="
 
-if defined SYS_PY (
-    echo [OK] Found compatible Python: %SYS_PY%
+if defined EXPLICIT_PY (
+    call :verify_python_exe "%EXPLICIT_PY%"
+    if not defined SYS_PY_EXE (
+        echo [ERROR] --python target is not a valid Python 3.11 - 3.13 executable.
+        set "EXIT_CODE=1"
+        goto finish
+    )
+)
+
+if not defined SYS_PY_EXE call :try_py_tag -3.12
+if not defined SYS_PY_EXE call :try_py_tag -3.11
+if not defined SYS_PY_EXE call :try_py_tag -3.13
+
+if not defined SYS_PY_EXE if exist "poc\scripts\find_compatible_python.py" (
+    for /f "usebackq delims=" %%P in (`py "poc\scripts\find_compatible_python.py" 2^>nul`) do (
+        if not defined SYS_PY_EXE call :verify_python_exe "%%P"
+    )
+)
+if not defined SYS_PY_EXE if exist "poc\scripts\find_compatible_python.py" (
+    for /f "usebackq delims=" %%P in (`python "poc\scripts\find_compatible_python.py" 2^>nul`) do (
+        if not defined SYS_PY_EXE call :verify_python_exe "%%P"
+    )
+)
+if not defined SYS_PY_EXE call :scan_vendor_and_uv_python
+if not defined SYS_PY_EXE (
+    for /f "usebackq delims=" %%P in (`python -c "import sys; print(sys.executable)" 2^>nul`) do (
+        if not defined SYS_PY_EXE call :verify_python_exe "%%P"
+    )
+)
+
+if defined SYS_PY_EXE (
+    call :print_found_python
 ) else (
     if "%VERIFY_ONLY%"=="1" (
-        echo [WARN] System Python 3.11-3.13 not found on PATH ^(will check poc\.venv^).
+        echo [WARN] System Python 3.11-3.13 not found ^(will check poc\.venv^).
     ) else if exist "poc\.venv\Scripts\python.exe" (
         echo [WARN] System Python 3.11-3.13 not found; keeping existing poc\.venv.
     ) else (
@@ -85,7 +120,7 @@ if "%VERIFY_ONLY%"=="1" (
 
 if exist "%VENV_PY%" (
     if "%RECREATE_VENV%"=="1" (
-        if not defined SYS_PY (
+        if not defined SYS_PY_EXE (
             echo [ERROR] Cannot recreate poc\.venv without system Python 3.11-3.13.
             set "EXIT_CODE=1"
             goto finish
@@ -113,7 +148,7 @@ if exist "%VENV_PY%" (
         echo [OK] Existing virtual environment preserved ^(pass --upgrade-deps or --recreate-venv to modify^).
     )
 ) else (
-    if not defined SYS_PY (
+    if not defined SYS_PY_EXE (
         echo [ERROR] Cannot create poc\.venv without system Python 3.11-3.13.
         set "EXIT_CODE=1"
         goto finish
@@ -188,13 +223,35 @@ echo   Next command : START-ENGRAM-TRAY.bat
 echo ========================================================================
 goto finish
 
-:try_python
-%* -c "import sys; sys.exit(0 if (3,11)<=sys.version_info[:2]<=(3,13) else 1)" >nul 2>&1
-if not errorlevel 1 set "SYS_PY=%*"
+:print_found_python
+set "SYS_PY_VER=3.x"
+for /f "usebackq delims=" %%V in (`"%SYS_PY_EXE%" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2^>nul`) do set "SYS_PY_VER=%%V"
+echo [OK] Found compatible Python %SYS_PY_VER%
+exit /b 0
+
+:verify_python_exe
+if "%~1"=="" exit /b 0
+if not exist "%~1" exit /b 0
+"%~1" -c "import sys; sys.exit(0 if (3,11)<=sys.version_info[:2]<=(3,13) else 1)" >nul 2>&1
+if not errorlevel 1 set "SYS_PY_EXE=%~1"
+exit /b 0
+
+:try_py_tag
+for /f "usebackq delims=" %%P in (`py %~1 -c "import sys; print(sys.executable)" 2^>nul`) do (
+    if not defined SYS_PY_EXE call :verify_python_exe "%%P"
+)
+exit /b 0
+
+:scan_vendor_and_uv_python
+if exist "poc\scripts\find_compatible_python.ps1" (
+    for /f "usebackq delims=" %%P in (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "poc\scripts\find_compatible_python.ps1" 2^>nul`) do (
+        if not defined SYS_PY_EXE call :verify_python_exe "%%P"
+    )
+)
 exit /b 0
 
 :create_and_install_venv
-%SYS_PY% -m venv "%VENV_DIR%"
+"%SYS_PY_EXE%" -m venv "%VENV_DIR%"
 if errorlevel 1 (
     echo [ERROR] Failed to create virtual environment at %VENV_DIR%.
     exit /b 1

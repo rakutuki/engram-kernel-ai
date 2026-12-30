@@ -343,8 +343,9 @@ def resolve_game_safe_profile(
     resolved = res.resolved_device
     full_name = res.device_full_name
 
-    # If user explicitly asked for --prefer-cpu-slim and we landed on GPU (non-NPU), shift to CPU-Slim
-    if prefer_cpu_slim and resolved.upper().startswith("GPU"):
+    # If user explicitly asked for --prefer-cpu-slim in auto mode and we landed on GPU (non-NPU), shift to CPU-Slim.
+    # Explicit GPU requests (e.g. --ov-device GPU / GPU.0) are always honored.
+    if prefer_cpu_slim and res.requested_device == "auto" and resolved.upper().startswith("GPU"):
         cpu_res = resolve_openvino_device(
             "CPU",
             strict_device=False,

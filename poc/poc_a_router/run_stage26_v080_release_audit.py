@@ -123,7 +123,7 @@ def check_2_readme_v080_parity_and_hygiene() -> dict[str, Any]:
     svg_text = (REPO_ROOT / "06_reports" / "assets" / "engram_kernel_architecture_overview.svg").read_text(
         encoding="utf-8"
     )
-    assert any(v in svg_text for v in ("v0.8.0", "v0.9.0", "v0.10.0")), "Architecture overview SVG badge must show v0.8.0+"
+    assert any(v in svg_text for v in ("v0.8.0", "v0.9.0", "v0.10.0", "v0.10.1")), "Architecture overview SVG badge must show v0.8.0+"
 
     return {
         "en_v080_ok": True,

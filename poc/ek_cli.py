@@ -829,6 +829,8 @@ def apply_serve_config_file(
     for json_key, attr_name, flags in scalar_map:
         if json_key in cfg_data and cfg_data[json_key] is not None and not _is_explicit(*flags):
             setattr(args, attr_name, cfg_data[json_key])
+            if json_key == "ov_device":
+                setattr(args, "_ov_device_from_config", True)
 
     if "mod_shelf_dirs" in cfg_data and not _is_explicit("--mod-shelf"):
         shelf_val = cfg_data["mod_shelf_dirs"]
@@ -848,6 +850,69 @@ def apply_serve_config_file(
     return args
 
 
+def resolve_serve_game_safe_args(
+    args: argparse.Namespace,
+    raw_argv: Sequence[str] | None = None,
+    *,
+    available_devices: Sequence[str] | None = None,
+    device_names: dict[str, str] | None = None,
+    cpu_count: int | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Apply `--game-safe` hardware resolution to `serve` args while honoring explicit `--ov-device`.
+
+    - Explicit `--ov-device CPU|GPU|GPU.0|NPU` is always respected (never overwritten to `auto`).
+    - Whenever the resolved device is `CPU` (explicit or fallback), `INFERENCE_NUM_THREADS` (4-6T)
+      and `BelowNormal` priority remain enabled to protect game FPS.
+    - If `ultra-slim` model weights are absent on disk and `--ov-model` was not explicitly provided,
+      falls back gracefully to `balanced` instead of crashing.
+    """
+    from poc_a_router.device_resolver import resolve_game_safe_profile
+
+    raw_argv_tokens = list(raw_argv if raw_argv is not None else (getattr(args, "_raw_argv", None) or ()))
+    explicit_dev = (
+        any(t.split("=", 1)[0] == "--ov-device" for t in raw_argv_tokens)
+        or bool(getattr(args, "_ov_device_from_config", False))
+        or (not raw_argv_tokens and str(getattr(args, "ov_device", "NPU")).strip().upper() != "NPU")
+    )
+    req_dev_for_gs = str(getattr(args, "ov_device", "auto")) if explicit_dev else "auto"
+    gs_plan = resolve_game_safe_profile(
+        requested_device=req_dev_for_gs,
+        prefer_cpu_slim=bool(getattr(args, "prefer_cpu_slim", False)),
+        strict_device=bool(getattr(args, "strict_device", False)),
+        available_devices=available_devices,
+        device_names=device_names,
+        cpu_count=cpu_count,
+    )
+    args.ov_device = gs_plan.resolved_device
+    game_safe_extra_props = dict(gs_plan.extra_ov_properties)
+
+    explicit_ov_model = any(t.split("=", 1)[0] == "--ov-model" for t in raw_argv_tokens) or bool(
+        getattr(args, "ov_model", None)
+    )
+    explicit_core_prof = any(t.split("=", 1)[0] == "--core-profile" for t in raw_argv_tokens) or bool(
+        getattr(args, "core_profile", None)
+    )
+    if not explicit_ov_model:
+        target_prof = str(getattr(args, "core_profile", None) or gs_plan.core_profile)
+        cand_dir = resolve_core_profile_model_dir(target_prof)
+        if (cand_dir / "openvino_model.xml").is_file():
+            args.core_profile = target_prof
+            args.ov_model = str(cand_dir)
+        else:
+            fb_dir = resolve_core_profile_model_dir("balanced")
+            if (fb_dir / "openvino_model.xml").is_file():
+                if explicit_core_prof and target_prof != "balanced":
+                    print(
+                        f"[ek_cli game-safe] Model for core_profile='{target_prof}' not downloaded; "
+                        "falling back to 'balanced' (28L).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                args.core_profile = "balanced"
+                args.ov_model = str(fb_dir)
+    return gs_plan, game_safe_extra_props
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     """Launch the zero-dependency resident NPU/GPU OpenAI-compatible & Mod hot-swap micro-daemon.
 
@@ -858,32 +923,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
     apply_serve_config_file(args, getattr(args, "_raw_argv", None))
     game_safe_extra_props: dict[str, Any] = {}
     if getattr(args, "game_safe", False):
-        from poc_a_router.device_resolver import (
-            apply_below_normal_process_priority,
-            resolve_game_safe_profile,
-        )
+        from poc_a_router.device_resolver import apply_below_normal_process_priority
 
-        raw_argv_tokens = list(getattr(args, "_raw_argv", None) or ())
-        explicit_dev = any(t.split("=", 1)[0] == "--ov-device" for t in raw_argv_tokens)
-        req_dev_for_gs = args.ov_device if explicit_dev else "auto"
-        gs_plan = resolve_game_safe_profile(
-            requested_device=req_dev_for_gs,
-            prefer_cpu_slim=bool(getattr(args, "prefer_cpu_slim", False)),
-            strict_device=bool(getattr(args, "strict_device", False)),
+        gs_plan, game_safe_extra_props = resolve_serve_game_safe_args(
+            args,
+            getattr(args, "_raw_argv", None),
         )
-        args.ov_device = gs_plan.resolved_device
-        game_safe_extra_props = dict(gs_plan.extra_ov_properties)
-        explicit_prof = any(t.split("=", 1)[0] in ("--core-profile", "--ov-model") for t in raw_argv_tokens)
-        if not explicit_prof:
-            cand_dir = resolve_core_profile_model_dir(gs_plan.core_profile)
-            if (cand_dir / "openvino_model.xml").is_file():
-                args.core_profile = gs_plan.core_profile
-                args.ov_model = str(cand_dir)
-            else:
-                fb_dir = resolve_core_profile_model_dir("balanced")
-                if (fb_dir / "openvino_model.xml").is_file():
-                    args.core_profile = "balanced"
-                    args.ov_model = str(fb_dir)
         prio_applied = False
         if gs_plan.apply_below_normal_priority:
             prio_applied = apply_below_normal_process_priority()
@@ -1137,6 +1182,13 @@ def cmd_studio(args: argparse.Namespace) -> int:
     from scripts.mod_studio import run_studio_build_cli
 
     return int(run_studio_build_cli(args))
+
+
+def cmd_game_gui(args: argparse.Namespace) -> int:
+    """Launch the beginner-friendly native `tkinter` Game Launcher GUI."""
+    from poc_a_router.game_launcher_gui import run_game_gui_cli
+
+    return int(run_game_gui_cli(args))
 
 
 def _add_ov_hal_args(parser: argparse.ArgumentParser) -> None:
@@ -1427,6 +1479,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sbuild.add_argument("--force", action="store_true", help="Force re-synthesis and retraining even if cached")
     p_sbuild.set_defaults(func=cmd_studio)
+
+    p_gui = sub.add_parser(
+        "game-gui",
+        help="Launch the beginner-friendly native tkinter Game Launcher GUI (manual NPU/GPU/CPU switcher & speed test)",
+    )
+    p_gui.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
+    p_gui.add_argument("--port", type=int, default=18080, help="Bind TCP port (default: 18080)")
+    p_gui.add_argument("--mod", action="append", default=[], help="Initial .aimod directory to mount (repeatable)")
+    p_gui.add_argument(
+        "--mod-shelf",
+        action="append",
+        default=[],
+        help="Optional ModShelf directory for on-demand .aimod discovery (repeatable)",
+    )
+    p_gui.add_argument(
+        "--prefs-file",
+        default=None,
+        help="Optional JSON preferences file path (default: runtime/game_launcher_prefs.json)",
+    )
+    p_gui.add_argument(
+        "--no-autostart",
+        action="store_true",
+        default=False,
+        help="Do not automatically start the child server when opening the GUI",
+    )
+    p_gui.add_argument(
+        "--self-check",
+        action="store_true",
+        default=False,
+        help="Initialize high-DPI tkinter widgets headless, validate layout/zero-PII, and exit cleanly",
+    )
+    p_gui.set_defaults(func=cmd_game_gui)
 
     return p
 

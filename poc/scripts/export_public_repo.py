@@ -268,6 +268,17 @@ def _unlink_with_readonly_retry(target: Path) -> None:
         target.unlink()
 
 
+def _copy_file_export(src_file: Path, dst_file: Path) -> None:
+    """Copy a file to the public export tree, normalizing Windows batch/cmd files to strict CRLF."""
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    if src_file.suffix.lower() in (".bat", ".cmd"):
+        raw = src_file.read_bytes()
+        norm = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+        dst_file.write_bytes(norm)
+    else:
+        shutil.copy2(src_file, dst_file)
+
+
 def _sync_incremental_tree(src_root: Path, dst_root: Path, files: Sequence[str]) -> dict[str, int]:
     """Synchronize non-.git working tree inside `dst_root` to match `files` exactly."""
     files_set = set(files)
@@ -303,8 +314,7 @@ def _sync_incremental_tree(src_root: Path, dst_root: Path, files: Sequence[str])
     for rel_posix in files:
         src_file = src_root / rel_posix
         dst_file = dst_root / rel_posix
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_file, dst_file)
+        _copy_file_export(src_file, dst_file)
 
     return {"removed_files": removed_files, "removed_dirs": removed_dirs}
 
@@ -379,8 +389,7 @@ def export_public_repo(
         for rel_posix in files:
             src_file = src_root / rel_posix
             dst_file = dst_root / rel_posix
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dst_file)
+            _copy_file_export(src_file, dst_file)
 
         # Initialize a fresh Git repo with release-only local identity
         _run_git(["init", "-b", "main"], cwd=dst_root, check=True)
@@ -561,6 +570,31 @@ def audit_public_git_repo(
             }
         )
 
+    # Check 6: Windows .bat/.cmd CRLF & pure-ASCII hygiene (prevents cmd.exe byte-seek corruption)
+    for rel_posix in tracked_files:
+        if not rel_posix.lower().endswith((".bat", ".cmd")):
+            continue
+        fp = target / rel_posix
+        if not fp.is_file():
+            continue
+        raw = fp.read_bytes()
+        if b"\n" in raw.replace(b"\r\n", b""):
+            violations.append(
+                {
+                    "check": "bat_crlf_clean",
+                    "file": rel_posix,
+                    "detail": "Contains bare LF (0x0A) bytes; Windows .bat/.cmd must use strict CRLF (\\r\\n)",
+                }
+            )
+        if any(b >= 128 for b in raw):
+            violations.append(
+                {
+                    "check": "bat_crlf_clean",
+                    "file": rel_posix,
+                    "detail": "Contains non-ASCII bytes; .bat/.cmd files must remain pure ASCII",
+                }
+            )
+
     violation_checks = {v["check"] for v in violations}
     checks = {
         "zero_username": "zero_username" not in violation_checks,
@@ -568,6 +602,7 @@ def audit_public_git_repo(
         "max_file_size": "max_file_size" not in violation_checks,
         "no_forbidden_artifacts": "no_forbidden_artifacts" not in violation_checks,
         "required_files_present": "required_files_present" not in violation_checks,
+        "bat_crlf_clean": "bat_crlf_clean" not in violation_checks,
     }
 
     return {
