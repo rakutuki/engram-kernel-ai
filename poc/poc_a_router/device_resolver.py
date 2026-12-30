@@ -313,6 +313,18 @@ def compute_game_safe_cpu_threads(cpu_count: int | None = None) -> int:
     return max(2, cores // 2)
 
 
+def probe_npu_architecture(device: str = "NPU") -> int | None:
+    """Return numeric OpenVINO NPU `DEVICE_ARCHITECTURE` (e.g. `3720` or `4000`) when available."""
+    try:
+        import openvino as ov  # type: ignore[import-not-found]
+
+        arch_str = str(ov.Core().get_property(device, "DEVICE_ARCHITECTURE") or "").strip()
+        digits = "".join(ch for ch in arch_str if ch.isdigit())
+        return int(digits) if digits else None
+    except Exception:
+        return None
+
+
 def resolve_game_safe_profile(
     requested_device: str = "auto",
     *,
@@ -322,6 +334,7 @@ def resolve_game_safe_profile(
     device_names: Mapping[str, str] | None = None,
     cpu_count: int | None = None,
     force_refresh: bool = False,
+    npu_arch_override: int | None = None,
 ) -> GameSafePlan:
     """Resolve optimal `--game-safe` device, core profile (`balanced`/`ultra-slim`), and CPU cap.
 
@@ -358,6 +371,41 @@ def resolve_game_safe_profile(
 
     dev_up = resolved.upper()
     if dev_up.startswith("NPU"):
+        # In `auto` mode, avoid small legacy NPUs (arch < 4000, e.g. 3720 11-13 TOPS) which frequently
+        # hit Level Zero ZE_RESULT_ERROR_DEVICE_LOST on 28L LLM graphs; explicit `--ov-device NPU` is still honored.
+        npu_arch = (
+            npu_arch_override
+            if npu_arch_override is not None
+            else (probe_npu_architecture(resolved) if available_devices is None else None)
+        )
+        if res.requested_device == "auto" and npu_arch is not None and npu_arch < 4000:
+            cpu_res = resolve_openvino_device(
+                "CPU",
+                strict_device=False,
+                available_devices=available_devices if available_devices is not None else res.available_devices,
+                device_names=device_names,
+                force_refresh=False,
+            )
+            threads = compute_game_safe_cpu_threads(cpu_count)
+            cpu_profile = "ultra-slim" if prefer_cpu_slim else "balanced"
+            profile_desc = "24L ultra-slim INT4" if prefer_cpu_slim else "28L balanced INT4"
+            return GameSafePlan(
+                requested_device=res.requested_device,
+                resolved_device=cpu_res.resolved_device,
+                device_full_name=cpu_res.device_full_name,
+                core_profile=cpu_profile,
+                inference_num_threads=threads,
+                extra_ov_properties={
+                    "INFERENCE_NUM_THREADS": threads,
+                    "PERFORMANCE_HINT": "LATENCY",
+                },
+                apply_below_normal_priority=True,
+                prefer_cpu_slim=bool(prefer_cpu_slim),
+                reason=(
+                    f"Small NPU (arch {npu_arch}) detected; auto-selected CPU game-safe mode "
+                    f"({profile_desc}, INFERENCE_NUM_THREADS={threads}, BelowNormal priority)"
+                ),
+            )
         return GameSafePlan(
             requested_device=res.requested_device,
             resolved_device=resolved,

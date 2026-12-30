@@ -1037,6 +1037,11 @@ class GameLauncherController:
                 except Exception:
                     pass
             err_msg = scrub_launcher_text(f"速度テスト失敗 ({type(exc).__name__}: {exc}{detail_suffix})")
+            if "ZE_RESULT_ERROR_DEVICE_LOST" in detail_suffix or "intel_npu" in detail_suffix:
+                err_msg = (
+                    "NPU ドライバがリセットされました（ZE_RESULT_ERROR_DEVICE_LOST）。"
+                    "下の『CPU 省負荷モード』を選んで再起動してください（NPU 利用時は Intel NPU ドライバ更新もお試しください）。"
+                )
             self.append_log(f"[speed-test ERROR] {err_msg}")
             return SpeedTestResult(
                 ok=False,

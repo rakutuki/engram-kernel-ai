@@ -112,11 +112,11 @@ _GENERIC_INTIMACY_SIGNALS: dict[int, tuple[str, ...]] = {
         "胸に", "離さない", "部屋に来て", "結婚", "約束の品",
     ),
     2: (
-        "dating", "romance", "romantic", "affection", "flirt", "crush",
-        "stage: close", "close to you", "fond of you", "warmed",
+        "stage: dating", "stage: close", "dating", "affection", "flirt", "crush",
+        "close to you", "fond of you", "romantic partner", "romantically",
         "好きだ", "好きです", "好きなんだ", "大好き", "デート", "可愛い",
         "かっこいい", "綺麗だ", "ドキドキ", "特別な存在", "意識して",
-        "口説", "手をつな", "手を繋", "隣に座", "照れ", "もっと近づ",
+        "口説", "手をつな", "手を繋", "隣に座", "もっと近づ",
     ),
     1: (
         "wingmate", "comrade", "trusted", "partner", "ally", "protective",
@@ -523,8 +523,46 @@ class PersonaBridge:
         return ""
 
     @staticmethod
+    def _strip_mood_tag_boilerplate(text: str) -> str:
+        """Remove mood-tag instruction clauses (e.g. `[shy]`, `[serious]`) so they never bias personality/intimacy."""
+        if not text:
+            return ""
+        out = re.sub(
+            r"\[(?:neutral|happy|shy|sad|annoyed|surprised|serious)\]",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
+        # Strip only the mood-tag instruction sentence/clause without discarding adjacent bio sentences on the same line
+        out = re.sub(
+            r"(?:Start your reply with|Each beat on its own line|The \[?word\]? at the start picks the face|表情タグ)[^.\n。]*[.\n。]?",
+            " ",
+            out,
+            flags=re.IGNORECASE,
+        )
+        return out
+
+    @staticmethod
+    def _keyword_matches(kw: str, text_low: str) -> bool:
+        k = str(kw or "").strip().lower()
+        if not k:
+            return False
+        # Use word-boundary matching for pure ASCII tokens so "early" never hits "earlier" or "shy" hits "flashy"
+        if k.isascii() and re.match(r"^[a-z0-9]", k) and re.search(r"[a-z0-9]$", k):
+            return re.search(rf"(?<![a-z0-9_]){re.escape(k)}(?![a-z0-9_])", text_low) is not None
+        return k in text_low
+
+    @staticmethod
     def _match_personality(window: str, rules: Mapping[str, Any] | None) -> tuple[str, str]:
-        win_low = window.lower()
+        clean = PersonaBridge._strip_mood_tag_boilerplate(window)
+        # Prefer character-specific bio/voice sections when present in long game prompts
+        focus_parts: list[str] = []
+        for marker in ("WHO YOU ARE", "HOW YOU TALK", "CHARACTER", "PERSONALITY"):
+            idx = clean.upper().find(marker)
+            if idx != -1:
+                focus_parts.append(clean[idx : idx + 1200])
+        win_low = ("\n".join(focus_parts) if focus_parts else clean).lower()
+
         custom_p = (rules or {}).get("personality_lexicon") if isinstance(rules, Mapping) else None
         if isinstance(custom_p, Mapping):
             best_k, best_lbl, best_hits = "", "", 0
@@ -532,7 +570,7 @@ class PersonaBridge:
                 if not isinstance(spec, Mapping):
                     continue
                 kws = spec.get("keywords") or ()
-                hits = sum(1 for kw in kws if str(kw).lower() in win_low)
+                hits = sum(1 for kw in kws if PersonaBridge._keyword_matches(str(kw), win_low))
                 if hits > best_hits:
                     best_hits = hits
                     best_k = str(key)
@@ -542,7 +580,7 @@ class PersonaBridge:
 
         best_k, best_lbl, best_hits = "default", "自然体で誠実", 0
         for key, (lbl, kws) in _GENERIC_PERSONALITY_KEYWORDS.items():
-            hits = sum(1 for kw in kws if kw in win_low)
+            hits = sum(1 for kw in kws if PersonaBridge._keyword_matches(kw, win_low))
             if hits > best_hits:
                 best_hits = hits
                 best_k = key
@@ -573,7 +611,15 @@ class PersonaBridge:
         recent_user: str,
         rules: Mapping[str, Any] | None,
     ) -> tuple[int, str]:
-        hay = f"{window}\n{recent_user}".lower()
+        clean_win = PersonaBridge._strip_mood_tag_boilerplate(window)
+        # Strip explicit negations like "no pending romance events" / "not dating"
+        clean_win = re.sub(
+            r"\b(?:no|not|without|never)\s+(?:[a-z]+\s+){0,2}(?:romance|romantic|dating|lover|affection|flirt)\b",
+            " ",
+            clean_win,
+            flags=re.IGNORECASE,
+        )
+        hay = f"{clean_win}\n{recent_user}".lower()
         # Merge custom intimacy_signals if provided in persona_rules.json
         stage_signals: dict[int, list[str]] = {k: list(v) for k, v in _GENERIC_INTIMACY_SIGNALS.items()}
         custom_int = (rules or {}).get("intimacy_signals") if isinstance(rules, Mapping) else None
@@ -588,7 +634,7 @@ class PersonaBridge:
 
         stage = 0
         for level in (3, 2, 1):
-            if any(sig in hay for sig in stage_signals[level]):
+            if any(PersonaBridge._keyword_matches(sig, hay) for sig in stage_signals[level]):
                 stage = level
                 break
 
@@ -792,7 +838,9 @@ class PersonaBridge:
             lines.append(rom_dir)
 
         style_rules = (
-            f"出力規則: 相手の言葉をオウム返しせず、一人称「{fp}」・呼称「{sp}」で直接かつ自然に1〜2文（30〜110字）の話し言葉だけで返答する。"
+            f"出力規則: 相手の言葉をオウム返しせず、相手の最新の質問・話題に逃げず具体的に1〜2文（30〜100字）で答えること。"
+            f"言い淀み（『えっと…』『あ、その…』）だけで終わらせたり、直前の自分のセリフを繰り返したりせず、"
+            f"一人称「{fp}」・呼称「{sp}」の自然な話し言葉だけで返答する。"
             "【前提常識】の事実（危険性・戦術）に矛盾させないこと。"
             "地の文・三人称ト書き・英語・簡体字・箇条書き・AIメタ発言・棄権は禁止。"
         )

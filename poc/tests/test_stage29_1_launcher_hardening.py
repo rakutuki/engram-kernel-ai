@@ -328,6 +328,76 @@ def test_jinja2_in_requirements_and_zero_jinja2_chat_fallback() -> None:
     assert adapter._format_chat_prompt_safe(msgs, enable_thinking=True) == think
 
 
+def test_roleplay_anti_loop_persona_hygiene_and_small_npu_auto_avoid() -> None:
+    """Verify v0.10.5 anti-self-repetition guard, mood-tag boilerplate isolation, and small NPU 3720 auto-avoid."""
+    from poc_a_router.device_resolver import resolve_game_safe_profile
+    from poc_a_router.persona_bridge import PersonaBridge
+    from poc_a_router.roleplay_engine import RoleplayWorldEngine, _needs_quality_retry
+
+    # 1. Mood-tag list `[shy]` & negated `"No pending romance events."` must NOT trigger nervous or intimacy=2
+    bridge = PersonaBridge()
+    sys_prompt = (
+        "Start your reply with one mood tag ([neutral] [happy] [shy] [sad] [annoyed] [surprised] [serious]).\n"
+        "WHO YOU ARE:\n"
+        "1st Lt. Clara, calm steady veteran officer.\n"
+        "EARLIER CONVERSATIONS:\n"
+        "No pending romance events.\n"
+    )
+    p = bridge.distill(sys_prompt, [{"role": "user", "content": "調子はどうだ？"}])
+    assert p.personality_key == "steady", f"Expected steady, got {p.personality_key}"
+    assert p.intimacy_stage <= 1, f"Expected intimacy<=1, got {p.intimacy_stage}"
+
+    # 2. Self-repetition guard must detect verbatim & prefix echo of prior assistant turns
+    prev = ["[shy] え、その、どうしたの？あ、そっちにこだわって…"]
+    bad_exact, reason_exact = _needs_quality_retry(
+        "[shy] え、その、どうしたの？あ、そっちにこだわって…",
+        "機体の調子はどうだ？",
+        p,
+        prev_assistant_replies=prev,
+    )
+    assert bad_exact and reason_exact.startswith("self_repetition")
+
+    bad_short, reason_short = _needs_quality_retry("[shy] どうした？", "さっきの出撃のことだけど……", p)
+    assert bad_short and reason_short == "degenerate_stub:ultra_short"
+
+    # 3. Conversation window must deduplicate repeated assistant echoes
+    dup_msgs = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "え、その、どうしたの？あ、そっちにこだわって…"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "え、その、どうしたの？あ、そっちにこだわって…"},
+        {"role": "user", "content": "q3"},
+    ]
+    win = RoleplayWorldEngine._build_conversation_window(dup_msgs)
+    asst_items = [m for m in win if m["role"] == "assistant"]
+    assert len(asst_items) <= 1, f"Expected deduplicated assistant window, got {asst_items}"
+
+    # 4. Small NPU (arch 3720) auto-avoids to CPU in `auto` mode, while explicit `NPU` is still honored
+    plan_auto = resolve_game_safe_profile(
+        "auto",
+        available_devices=["NPU", "CPU"],
+        device_names={"NPU": "Intel(R) AI Boost", "CPU": "Intel Core Ultra"},
+        npu_arch_override=3720,
+    )
+    assert plan_auto.resolved_device == "CPU", f"Expected CPU fallback for arch 3720, got {plan_auto}"
+
+    plan_lunar = resolve_game_safe_profile(
+        "auto",
+        available_devices=["NPU", "CPU"],
+        device_names={"NPU": "Intel(R) AI Boost", "CPU": "Intel Core Ultra"},
+        npu_arch_override=4000,
+    )
+    assert plan_lunar.resolved_device == "NPU", f"Expected NPU for arch 4000, got {plan_lunar}"
+
+    plan_explicit = resolve_game_safe_profile(
+        "NPU",
+        available_devices=["NPU", "CPU"],
+        device_names={"NPU": "Intel(R) AI Boost", "CPU": "Intel Core Ultra"},
+        npu_arch_override=3720,
+    )
+    assert plan_explicit.resolved_device == "NPU", f"Expected explicit NPU to be honored, got {plan_explicit}"
+
+
 def run_all() -> dict[str, Any]:
     tests = [
         test_engram_bat_and_ps1_byte_level_crlf_ascii_audit,
@@ -337,6 +407,7 @@ def run_all() -> dict[str, Any]:
         test_setup_engram_bat_cmd_smoke_and_invariants,
         test_clean_runtime_imports_without_torch_or_studio_deps,
         test_jinja2_in_requirements_and_zero_jinja2_chat_fallback,
+        test_roleplay_anti_loop_persona_hygiene_and_small_npu_auto_avoid,
     ]
     for fn in tests:
         fn()

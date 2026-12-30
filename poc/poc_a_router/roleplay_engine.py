@@ -340,13 +340,36 @@ def _normalize_for_overlap(text: str) -> str:
     return _NORMALIZE_PUNCT_RE.sub("", str(text or "")).lower()
 
 
-def _needs_quality_retry(body: str, user_query: str, persona: DistilledPersona) -> tuple[bool, str]:
-    """Detect parroting, pronoun contamination, hostile hallucinations, or degenerate stubs."""
+def _needs_quality_retry(
+    body: str,
+    user_query: str,
+    persona: DistilledPersona,
+    prev_assistant_replies: Sequence[str] = (),
+) -> tuple[bool, str]:
+    """Detect self-repetition loops, parroting, pronoun contamination, hostile hallucinations, or degenerate stubs."""
     text = _LEADING_TAG_RE.sub("", str(body or "")).strip()
     query = str(user_query or "").strip()
 
-    # 1. Prompt-tail / substring parroting
+    # 0. Self-repetition loop guard against prior assistant turns in history
     norm_body = _normalize_for_overlap(text)
+    if len(norm_body) >= 6 and prev_assistant_replies:
+        g_b_self = {norm_body[i : i + 3] for i in range(len(norm_body) - 2)} if len(norm_body) >= 3 else set()
+        for prev_raw in prev_assistant_replies[-4:]:
+            prev_clean = _LEADING_TAG_RE.sub("", str(prev_raw or "")).strip()
+            norm_prev = _normalize_for_overlap(prev_clean)
+            if len(norm_prev) < 6:
+                continue
+            if norm_body == norm_prev:
+                return True, "self_repetition:exact"
+            if len(norm_body) >= 10 and len(norm_prev) >= 10 and norm_body[:10] == norm_prev[:10]:
+                return True, "self_repetition:prefix"
+            if g_b_self and len(norm_prev) >= 3:
+                g_p = {norm_prev[i : i + 3] for i in range(len(norm_prev) - 2)}
+                denom = min(len(g_b_self), len(g_p))
+                if denom > 0 and (len(g_b_self & g_p) / denom) >= 0.45:
+                    return True, "self_repetition:trigram_overlap"
+
+    # 1. Prompt-tail / substring parroting
     norm_query = _normalize_for_overlap(query)
     if len(norm_body) >= 3 and len(norm_query) >= 4:
         if norm_body in norm_query:
@@ -373,20 +396,27 @@ def _needs_quality_retry(body: str, user_query: str, persona: DistilledPersona) 
     if persona.intimacy_stage >= 1 and _HOSTILE_ENEMY_RE.search(text):
         return True, "hostile_hallucination"
 
-    # 4. Degenerate ultra-short brush-off / past-tense report stub
+    # 4. Degenerate ultra-short brush-off, evasive trailing-ellipsis stall, or past-tense report stub
     if text == "そう言った。" or text.endswith("そう言った。") or _PAST_REPORT_STUB_RE.search(text):
         return True, "degenerate_stub:past_report"
-    if len(query) >= 18:
-        min_len = 8 if persona.personality_key == "grim" else 11
-        if len(text) < min_len:
-            return True, "degenerate_stub:ultra_short"
+    if len(text) < 14:
+        return True, "degenerate_stub:ultra_short"
+    if text.endswith(("…", "...", "……")) and len(text) < 30:
+        return True, "degenerate_stub:evasive_ellipsis"
 
     return False, ""
 
 
-def _build_quality_retry_hint(reason: str, persona: DistilledPersona) -> str:
+def _build_quality_retry_hint(reason: str, persona: DistilledPersona, user_query: str = "") -> str:
     fp = persona.first_person or "私"
     sp = persona.second_person or "あなた"
+    q_snip = str(user_query or "").strip()[:50]
+    if reason.startswith("self_repetition"):
+        return (
+            f"\n【再生成指示】直前と同じセリフ・同じ言い回しを絶対に繰り返すな。"
+            f"相手は今「{q_snip}」と尋ねている。この話題に直接かつ具体的に答える新しいセリフを、"
+            f"一人称「{fp}」・呼称「{sp}」で1〜2文（30〜110字）だけ返せ。"
+        )
     if reason.startswith("parroting"):
         return (
             f"\n【再生成指示】相手の言葉をオウム返し・復唱せず、あなた自身（一人称「{fp}」）の視点から"
@@ -404,8 +434,8 @@ def _build_quality_retry_hint(reason: str, persona: DistilledPersona) -> str:
         )
     if reason.startswith("degenerate_stub"):
         return (
-            f"\n【再生成指示】「そう言った」等の地の文や極端に短い相槌だけで終わらせず、相手の言葉に具体的に応える"
-            f"1〜2文（30〜110字）の自然なセリフを一人称「{fp}」で返せ。"
+            f"\n【再生成指示】短い相槌や『…』で濁して終わらせず、相手の質問「{q_snip}」に対する"
+            f"具体的な答え・考えを一人称「{fp}」で1〜2文（35〜100字、句点「。」で完結）の話し言葉で返せ。"
         )
     return (
         f"\n【再生成指示】英語・AIメタ発言・同じ語の繰り返しを一切使わず、必ず一人称「{fp}」の自然な日本語の話し言葉"
@@ -676,11 +706,12 @@ class RoleplayWorldEngine:
     def _build_conversation_window(
         messages: Sequence[Mapping[str, Any]],
         *,
-        max_turns: int = 6,
-        max_total_chars: int = 600,
+        max_turns: int = 4,
+        max_total_chars: int = 420,
     ) -> list[dict[str, str]]:
-        """Keep the most recent `user`/`assistant` turns within a compact NPU budget."""
+        """Keep the most recent non-repetitive `user`/`assistant` turns within a compact budget."""
         dialog: list[dict[str, str]] = []
+        seen_asst_norms: set[str] = set()
         for m in messages:
             role = str(m.get("role", "")).lower()
             if role not in ("user", "assistant"):
@@ -688,7 +719,15 @@ class RoleplayWorldEngine:
             txt = extract_message_text(m.get("content")).strip()
             if not txt:
                 continue
-            dialog.append({"role": role, "content": txt[:260]})
+            if role == "assistant":
+                # Drop exact/near-duplicate assistant replies from history so stale echoes cannot poison new turns
+                clean_a = _LEADING_TAG_RE.sub("", txt).strip()
+                norm_a = _normalize_for_overlap(clean_a)
+                if norm_a and norm_a in seen_asst_norms:
+                    continue
+                if norm_a:
+                    seen_asst_norms.add(norm_a)
+            dialog.append({"role": role, "content": txt[:200]})
         recent = dialog[-max_turns:]
         # Enforce total char cap from newest backwards
         kept_rev: list[dict[str, str]] = []
@@ -767,8 +806,9 @@ class RoleplayWorldEngine:
                 sanitize_meta={"cjk_clean": True, "test_probe": True},
             )
 
-        # 1. Extract system prompt & last user query
+        # 1. Extract system prompt, prior assistant replies, & last user query
         sys_parts: list[str] = []
+        prev_assistant_replies: list[str] = []
         last_user = ""
         for m in messages:
             role = str(m.get("role", "")).lower()
@@ -777,6 +817,8 @@ class RoleplayWorldEngine:
                 continue
             if role == "system":
                 sys_parts.append(txt)
+            elif role == "assistant":
+                prev_assistant_replies.append(txt)
             elif role == "user":
                 last_user = txt
         system_text = "\n\n".join(sys_parts)
@@ -785,32 +827,32 @@ class RoleplayWorldEngine:
         rules = self._get_rules_cached(mod_dir, manifest)
         persona = self._bridge.distill(system_text, messages, rules=rules)
 
-        # 3. Silent background lore retrieval (< 2 ms, top 2-3 chunks, <= 380 chars)
+        # 3. Silent background lore retrieval (< 2 ms, top 2 concise chunks, <= 240 chars)
         lore_snippets, lore_ids, lore_ms = self.retrieve_background_lore(
             user_query=last_user,
             persona=persona,
             dbs=dbs,
             target_mod_id=active_mod_id,
-            max_chunks=3,
-            max_chars=380,
+            max_chunks=2,
+            max_chars=240,
         )
 
         sys_prompt = persona.distilled_system_ja
         if lore_snippets:
             lore_block = "\n".join(f"- {s}" for s in lore_snippets)
             sys_prompt += (
-                "\n【前提常識（キャラクターが当然知っている知識。説明調にせず会話に自然に活かすこと）】\n"
+                "\n【前提常識（会話に関係ある場合のみ自然に活かすこと）】\n"
                 + lore_block
             )
 
         # 4. Assemble compact message list
-        dialog_window = self._build_conversation_window(messages, max_turns=6, max_total_chars=600)
+        dialog_window = self._build_conversation_window(messages, max_turns=4, max_total_chars=420)
         if not dialog_window:
             dialog_window = [{"role": "user", "content": last_user or "こんにちは"}]
         gen_messages = [{"role": "system", "content": sys_prompt}, *dialog_window]
 
-        # Temperature & token budget (UI-safe crisp 1-2 sentence natural dialogue)
-        eff_temp = 0.42 if requested_temperature is None else max(0.0, min(0.55, float(requested_temperature)))
+        # Temperature & token budget (crisp coherent 1.7B Japanese + per-turn rng_seed diversity)
+        eff_temp = 0.35 if requested_temperature is None else max(0.0, min(0.75, float(requested_temperature)))
         eff_max_tok = 104 if requested_max_tokens is None else max(48, min(112, int(requested_max_tokens)))
 
         gen = self._invoke_core(
@@ -826,9 +868,14 @@ class RoleplayWorldEngine:
         raw_reply = str(gen.get("text", "") or "")
         reply_text, s_meta = sanitize_roleplay_reply(raw_reply, persona=persona, user_query=last_user)
 
-        # 5. Single automatic retry on purity/quality failure (drift, fourth-wall, loop, parroting, pronoun, hostile, stub)
+        # 5. Single automatic retry on purity/quality/self-repetition failure
         retried = False
-        needs_q_retry, q_reason = _needs_quality_retry(reply_text, last_user, persona)
+        needs_q_retry, q_reason = _needs_quality_retry(
+            reply_text,
+            last_user,
+            persona,
+            prev_assistant_replies=prev_assistant_replies,
+        )
         purity_reason = ""
         if s_meta.get("english_drift_detected"):
             purity_reason = "english_drift"
@@ -839,7 +886,7 @@ class RoleplayWorldEngine:
         retry_reason = q_reason or purity_reason
 
         if retry_reason:
-            retry_sys = sys_prompt + _build_quality_retry_hint(retry_reason, persona)
+            retry_sys = sys_prompt + _build_quality_retry_hint(retry_reason, persona, user_query=last_user)
             retry_msgs = [
                 {"role": "system", "content": retry_sys},
                 {"role": "user", "content": last_user or "こんにちは"},
@@ -860,7 +907,12 @@ class RoleplayWorldEngine:
                 persona=persona,
                 user_query=last_user,
             )
-            still_q_bad, _still_q_reason = _needs_quality_retry(reply2, last_user, persona)
+            still_q_bad, _still_q_reason = _needs_quality_retry(
+                reply2,
+                last_user,
+                persona,
+                prev_assistant_replies=prev_assistant_replies,
+            )
             still_bad = bool(
                 s_meta2.get("english_drift_detected")
                 or s_meta2.get("fourth_wall_stripped")

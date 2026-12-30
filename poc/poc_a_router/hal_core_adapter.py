@@ -1250,10 +1250,19 @@ class DirectHALCoreAdapter:
         if span.temperature <= 0.0:
             gen_cfg.do_sample = False
         else:
+            import random as _random
+
             gen_cfg.do_sample = True
             gen_cfg.temperature = float(span.temperature)
-        if span.repetition_penalty > 1.0:
-            gen_cfg.repetition_penalty = float(span.repetition_penalty)
+            if hasattr(gen_cfg, "top_p"):
+                gen_cfg.top_p = 0.85
+            if hasattr(gen_cfg, "top_k"):
+                gen_cfg.top_k = 30
+            if hasattr(gen_cfg, "rng_seed"):
+                gen_cfg.rng_seed = _random.SystemRandom().randint(1, 2**31 - 1)
+        eff_rep = max(float(span.repetition_penalty), 1.15) if span.temperature > 0.0 else float(span.repetition_penalty)
+        if eff_rep > 1.0:
+            gen_cfg.repetition_penalty = eff_rep
         if span.stop_strings:
             gen_cfg.stop_strings = set(span.stop_strings)
 
@@ -1370,6 +1379,7 @@ class DirectHALCoreAdapter:
                         raise
             elif (
                 eff_cb is not None
+                or span.temperature > 0.0
                 or (self.turbo_controller is not None and getattr(self.turbo_controller, "turbo_enabled", False))
             ):
                 try:
@@ -1523,6 +1533,7 @@ class DirectHALCoreAdapter:
         if isinstance(self.backend, OpenVINOEngineBackend):
             if (
                 eff_cb is not None
+                or temperature > 0.0
                 or self.lora_bridge is not None
                 or (self.turbo_controller is not None and getattr(self.turbo_controller, "turbo_enabled", False))
             ):
