@@ -1377,6 +1377,74 @@ class ResidentKernelRuntime:
                 return mid, reg.root_dir, reg.manifest
         return None, None, None
 
+    def _resolve_roleplay_mod_lora_spec_locked(
+        self,
+        rp_mod_id: str,
+        rp_mod_dir: Path | None,
+        rp_manifest: Mapping[str, Any] | None,
+    ) -> tuple[tuple[str, Path, float], str, bool] | None:
+        """Resolve `((mod_id, peft_path, alpha), slot_role, isolate_slots)` for a `roleplay_world` `.aimod`."""
+        if rp_mod_dir is None or not isinstance(rp_manifest, Mapping):
+            return None
+        comps = rp_manifest.get("components")
+        if not isinstance(comps, Mapping):
+            return None
+        lora_cfg = comps.get("sidecar_lora")
+        if not isinstance(lora_cfg, Mapping):
+            return None
+
+        try:
+            default_alpha = float(lora_cfg.get("default_alpha", 0.75))
+        except (TypeError, ValueError):
+            default_alpha = 0.75
+        slot_role = str(lora_cfg.get("slot_role") or "base_lang").strip().lower()
+        if slot_role not in ("base_lang", "domain"):
+            slot_role = "base_lang"
+        isolate_slots = bool(lora_cfg.get("isolate_slots", True))
+
+        mod_root = Path(rp_mod_dir).resolve()
+        fam_dir = mod_root / "adapters" / self._active_core_family
+        candidates: list[Path] = []
+
+        peft_fname = str(lora_cfg.get("peft_filename") or "").strip()
+        if peft_fname:
+            candidates.append(fam_dir / peft_fname)
+        rel_path = str(lora_cfg.get("path") or "").strip()
+        if rel_path:
+            p_rel = mod_root / rel_path
+            if p_rel.is_dir():
+                candidates.append(p_rel / self._active_core_family / (peft_fname or "peft_lora.safetensors"))
+                candidates.append(p_rel / "peft_lora.safetensors")
+            else:
+                candidates.append(p_rel)
+        for fname in ("peft_lora.safetensors", "adapter_model.safetensors", "sidecar_lora.safetensors"):
+            candidates.append(fam_dir / fname)
+
+        from poc_b_socket.ov_lora_runtime import resolve_peft_lora_companion
+
+        seen: set[str] = set()
+        for cand in candidates:
+            try:
+                resolved = cand.resolve()
+                resolved.relative_to(mod_root)
+            except Exception:
+                continue
+            key = str(resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            if not resolved.is_file():
+                continue
+            peft_p = resolve_peft_lora_companion(resolved)
+            if peft_p is not None and peft_p.is_file():
+                try:
+                    peft_res = peft_p.resolve()
+                    peft_res.relative_to(mod_root)
+                except Exception:
+                    continue
+                return ((str(rp_mod_id), peft_res, default_alpha), slot_role, isolate_slots)
+        return None
+
     def _any_mounted_db_contains_long_symbol_locked(self, long_syms: Sequence[str]) -> bool:
         """Fast SQLite FTS/LIKE check across all mounted L2 & overlay DBs for >=6-char symbols."""
         assert self._fsm is not None
@@ -1650,6 +1718,31 @@ class ResidentKernelRuntime:
         # Bypasses PASSTHROUGH_COMPLEX and technical QA `<|ek_abstain|>` so long game system
         # prompts stay 100% local via PersonaBridge + <2ms background lore injection.
         with self._lock:
+            lora_bridge_pre = getattr(self._core, "lora_bridge", None)
+            pre_mount = self._loader.active_mount
+            def _is_rp_slot(slot_tuple: Any) -> bool:
+                if not slot_tuple or not isinstance(slot_tuple, tuple):
+                    return False
+                reg_m = self._loader._registered.get(str(slot_tuple[0]))
+                return bool(reg_m is not None and is_roleplay_world_manifest(reg_m.manifest))
+
+            pre_slot_a: Any = pre_mount.selected_lora_slots.get("base_lang") if pre_mount is not None else None
+            pre_slot_b: Any = pre_mount.selected_lora_slots.get("domain") if pre_mount is not None else None
+            if _is_rp_slot(pre_slot_a):
+                pre_slot_a = None
+            if _is_rp_slot(pre_slot_b):
+                pre_slot_b = None
+            if lora_bridge_pre is not None:
+                sa_pre = getattr(lora_bridge_pre, "_slot_a", None)
+                sb_pre = getattr(lora_bridge_pre, "_slot_b", None)
+                if pre_slot_a is None and sa_pre is not None and getattr(sa_pre, "mod_id", None) and getattr(sa_pre, "peft_path", None):
+                    cand_a = (sa_pre.mod_id, sa_pre.peft_path, sa_pre.alpha)
+                    if not _is_rp_slot(cand_a):
+                        pre_slot_a = cand_a
+                if pre_slot_b is None and sb_pre is not None and getattr(sb_pre, "mod_id", None) and getattr(sb_pre, "peft_path", None):
+                    cand_b = (sb_pre.mod_id, sb_pre.peft_path, sb_pre.alpha)
+                    if not _is_rp_slot(cand_b):
+                        pre_slot_b = cand_b
             rp_mod_id, rp_mod_dir, rp_manifest = self._resolve_roleplay_target_locked(payload.get("model"))
         if rp_mod_id is not None:
             with self._scheduler.acquire(priority, label="roleplay_world") as lease:
@@ -1665,16 +1758,65 @@ class ResidentKernelRuntime:
                         assert self._fsm is not None
                         req_temp = payload.get("temperature")
                         req_max_tok = payload.get("max_tokens")
-                        rp_res = self._roleplay_engine.run_turn(
-                            core_adapter=self._core,
-                            messages=messages,
-                            active_mod_id=rp_mod_id,
-                            mod_dir=rp_mod_dir,
-                            manifest=rp_manifest,
-                            dbs=self._fsm.readonly_l2_dbs,
-                            requested_temperature=float(req_temp) if req_temp is not None else None,
-                            requested_max_tokens=int(req_max_tok) if req_max_tok is not None else None,
+                        lora_bridge = getattr(self._core, "lora_bridge", None)
+                        rp_lora_bound = False
+                        rp_lora_active = False
+                        rp_lora_mod_id: str | None = None
+                        rp_lora_alpha: float = 0.0
+                        rp_lora_backend_mode: str | None = (
+                            str(getattr(lora_bridge, "backend_mode_label", "") or "") or None
+                            if lora_bridge is not None
+                            else None
                         )
+                        saved_slot_a: Any = pre_slot_a
+                        saved_slot_b: Any = pre_slot_b
+                        try:
+                            if lora_bridge is not None and hasattr(lora_bridge, "bind_slots"):
+                                rp_lora_spec = self._resolve_roleplay_mod_lora_spec_locked(
+                                    rp_mod_id, rp_mod_dir, rp_manifest
+                                )
+                                if rp_lora_spec is not None:
+                                    rp_slot, rp_slot_role, rp_isolate = rp_lora_spec
+                                    if rp_isolate:
+                                        tmp_a, tmp_b = (rp_slot, None) if rp_slot_role != "domain" else (None, rp_slot)
+                                    else:
+                                        tmp_a, tmp_b = (
+                                            (rp_slot, saved_slot_b)
+                                            if rp_slot_role != "domain"
+                                            else (saved_slot_a, rp_slot)
+                                        )
+                                    lora_bridge.bind_slots(slot_a=tmp_a, slot_b=tmp_b)
+                                    rp_lora_bound = True
+                                    rp_lora_active = bool(
+                                        hasattr(lora_bridge, "has_active_neural_lora")
+                                        and lora_bridge.has_active_neural_lora()
+                                    )
+                                    if rp_lora_active:
+                                        rp_lora_mod_id = str(rp_slot[0])
+                                        rp_lora_alpha = round(float(rp_slot[2]), 4)
+                                    else:
+                                        rp_lora_backend_mode = (
+                                            str(getattr(lora_bridge, "backend_mode_label", "") or "") or rp_lora_backend_mode
+                                        )
+                                elif saved_slot_a is not None or saved_slot_b is not None:
+                                    # Isolate non-LoRA roleplay mods from unrelated resident assistant LoRAs
+                                    lora_bridge.bind_slots(slot_a=None, slot_b=None)
+                                    rp_lora_bound = True
+
+                            rp_res = self._roleplay_engine.run_turn(
+                                core_adapter=self._core,
+                                messages=messages,
+                                active_mod_id=rp_mod_id,
+                                mod_dir=rp_mod_dir,
+                                manifest=rp_manifest,
+                                dbs=self._fsm.readonly_l2_dbs,
+                                requested_temperature=float(req_temp) if req_temp is not None else None,
+                                requested_max_tokens=int(req_max_tok) if req_max_tok is not None else None,
+                            )
+                        finally:
+                            if rp_lora_bound and lora_bridge is not None and hasattr(lora_bridge, "bind_slots"):
+                                lora_bridge.bind_slots(slot_a=saved_slot_a, slot_b=saved_slot_b)
+
                         self._stats.total_turns += 1
                         if rp_res.lore_chunk_ids:
                             self._stats.l2_chunk_hit_turns += 1
@@ -1697,6 +1839,7 @@ class ResidentKernelRuntime:
                             tokens_generated=rp_res.tokens_generated,
                         )
                         persona_meta = rp_res.persona.to_meta_dict() if rp_res.persona is not None else {}
+                        eff_lora_active = bool(rp_lora_active and (not rp_res.is_test_probe))
                         ek_meta_rp = {
                             "action": ActionType.ANSWER.value,
                             "gateway_route": GatewayRoute.ROLEPLAY_WORLD.value,
@@ -1705,6 +1848,10 @@ class ResidentKernelRuntime:
                             "degraded": False,
                             "mod_kind": "roleplay_world",
                             "roleplay_mod_id": rp_res.mod_id,
+                            "lora_active": eff_lora_active,
+                            "lora_mod_id": rp_lora_mod_id if eff_lora_active else None,
+                            "lora_alpha": rp_lora_alpha if eff_lora_active else 0.0,
+                            "lora_backend_mode": rp_lora_backend_mode,
                             "l2_chunks_used": list(rp_res.lore_chunk_ids),
                             "lore_lookup_ms": rp_res.lore_lookup_ms,
                             "turn_wall_ms": rp_res.turn_wall_ms,

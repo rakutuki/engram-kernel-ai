@@ -503,6 +503,10 @@ def build_b70_dual_core_lora_trainer_script(
     train_steps: int = 140,
     lr: float = 3.2e-4,
     batch_size: int = 4,
+    grad_accum_steps: int = 1,
+    lora_dropout: float = 0.0,
+    max_seq_len: int = 512,
+    val_eval_every: int = 0,
 ) -> str:
     """Generate the self-contained remote Desktop Arc Pro B70 XPU dual-core LoRA + CVec trainer."""
     return f'''# Auto-generated Stage-15 Desktop Arc Pro B70 Dual-Core (28L + 24L) Sidecar LoRA & CVec Forge
@@ -547,6 +551,10 @@ LORA_RANK = {int(lora_rank)}
 TRAIN_STEPS = {int(train_steps)}
 LR = {float(lr)}
 BATCH_SIZE = {int(batch_size)}
+GRAD_ACCUM_STEPS = {max(1, int(grad_accum_steps))}
+LORA_DROPOUT = {float(lora_dropout)}
+MAX_SEQ_LEN = {max(256, int(max_seq_len))}
+VAL_EVAL_EVERY = {max(0, int(val_eval_every))}
 SEED = 20261227
 
 TARGET_PROJS = ("self_attn.q_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.down_proj")
@@ -576,7 +584,7 @@ def model_frozen_fingerprint(model: nn.Module) -> str:
     return h.hexdigest()
 
 class DualLoRALinearWrapper(nn.Module):
-    def __init__(self, base_linear: nn.Linear, rank: int = 16, dtype=torch.bfloat16):
+    def __init__(self, base_linear: nn.Linear, rank: int = 16, dropout: float = 0.0, dtype=torch.bfloat16):
         super().__init__()
         self.base_linear = base_linear
         for p in self.base_linear.parameters():
@@ -584,17 +592,18 @@ class DualLoRALinearWrapper(nn.Module):
         in_f = base_linear.in_features
         out_f = base_linear.out_features
         self.rank = int(rank)
+        self.drop = nn.Dropout(p=float(dropout)) if float(dropout) > 0.0 else nn.Identity()
         self.lora_A = nn.Parameter(torch.empty((rank, in_f), dtype=torch.float32, device=base_linear.weight.device))
         self.lora_B = nn.Parameter(torch.zeros((out_f, rank), dtype=torch.float32, device=base_linear.weight.device))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base_linear(x)
-        xf = x.float()
+        xf = self.drop(x.float())
         delta = F.linear(F.linear(xf, self.lora_A), self.lora_B)
         return base_out + delta.to(base_out.dtype)
 
-def attach_top4_lora(model: nn.Module, top4_layers: list[int], rank: int) -> dict[tuple[int, str], DualLoRALinearWrapper]:
+def attach_top4_lora(model: nn.Module, top4_layers: list[int], rank: int, dropout: float = 0.0) -> dict[tuple[int, str], DualLoRALinearWrapper]:
     wrapped = {{}}
     for l_idx in top4_layers:
         layer = model.model.layers[l_idx]
@@ -602,7 +611,7 @@ def attach_top4_lora(model: nn.Module, top4_layers: list[int], rank: int) -> dic
             sub_attr, leaf_attr = proj.split(".")
             parent = getattr(layer, sub_attr)
             orig = getattr(parent, leaf_attr)
-            w = DualLoRALinearWrapper(orig, rank=rank)
+            w = DualLoRALinearWrapper(orig, rank=rank, dropout=dropout)
             setattr(parent, leaf_attr, w)
             wrapped[(l_idx, proj)] = w
     return wrapped
@@ -613,35 +622,52 @@ def detach_top4_lora(model: nn.Module, wrapped: dict[tuple[int, str], DualLoRALi
         parent = getattr(model.model.layers[l_idx], sub_attr)
         setattr(parent, leaf_attr, w.base_linear)
 
-def format_training_pair(tokenizer, row: dict, use_facts_wrapper: bool) -> tuple[list[int], list[int]]:
-    facts = [str(x).strip() for x in (row.get("verified_facts") or []) if str(x).strip()]
-    user_q = str(row["user"]).strip()
+def format_training_pair(
+    tokenizer,
+    row: dict,
+    use_facts_wrapper: bool,
+    *,
+    prompt_style: str = "qa_grounded",
+    max_seq_len: int = MAX_SEQ_LEN,
+) -> tuple[list[int], list[int]] | None:
     target = str(row["assistant_target"]).strip()
-    if facts or use_facts_wrapper:
-        sys_msg = (
-            "You are the local Persona Voice layer of engram-kernel-ai. "
-            "Answer the user accurately using ONLY the verified facts provided below. "
-            "Do NOT echo [USER_QUERY] or [VERIFIED_FACTS] headers. "
-            "CRITICAL: Never guess or fill in missing constants, magic headers, error codes, or numbers "
-            "from outside [VERIFIED_FACTS]; if a requested value is absent from [VERIFIED_FACTS], "
-            "explicitly state that it is not included in the retrieved local facts. "
-            "Preserve exact file paths, IP addresses, and <REDACTED_SECRET_n> placeholders from [VERIFIED_FACTS] verbatim. "
-            "Follow this voice rule strictly: Respond concisely and naturally in Japanese while preserving all facts, "
-            "numbers, error codes, and technical identifiers verbatim."
-        )
-        facts_block = "\\n".join(f"- {{f}}" for f in facts) if facts else "- (No external facts required)"
-        usr_msg = f"[USER_QUERY]: {{user_q}}\\n[VERIFIED_FACTS]:\\n{{facts_block}}"
+    if prompt_style == "roleplay_ja":
+        sys_msg = str(row.get("system_prompt") or "").strip()
+        msgs_prompt = [{{"role": "system", "content": sys_msg}}] if sys_msg else []
+        for h in (row.get("history") or []):
+            r_role = str(h.get("role") or "").strip().lower()
+            r_content = str(h.get("content") or "").strip()
+            if r_role in ("user", "assistant") and r_content:
+                msgs_prompt.append({{"role": r_role, "content": r_content}})
+        msgs_prompt.append({{"role": "user", "content": str(row["user"]).strip()}})
     else:
-        sys_msg = (
-            "Answer the user's universal math, logic, or general technical question concisely and accurately. "
-            "For software/CS mechanism questions, explicitly state the concrete memory, copy/allocation, immutability, or runtime mechanism. "
-            "Do NOT emit <think> blocks. "
-            "Follow this voice rule strictly: Respond concisely and naturally in Japanese while preserving all facts, "
-            "numbers, error codes, and technical identifiers verbatim."
-        )
-        usr_msg = user_q
+        facts = [str(x).strip() for x in (row.get("verified_facts") or []) if str(x).strip()]
+        user_q = str(row["user"]).strip()
+        if facts or use_facts_wrapper:
+            sys_msg = (
+                "You are the local Persona Voice layer of engram-kernel-ai. "
+                "Answer the user accurately using ONLY the verified facts provided below. "
+                "Do NOT echo [USER_QUERY] or [VERIFIED_FACTS] headers. "
+                "CRITICAL: Never guess or fill in missing constants, magic headers, error codes, or numbers "
+                "from outside [VERIFIED_FACTS]; if a requested value is absent from [VERIFIED_FACTS], "
+                "explicitly state that it is not included in the retrieved local facts. "
+                "Preserve exact file paths, IP addresses, and <REDACTED_SECRET_n> placeholders from [VERIFIED_FACTS] verbatim. "
+                "Follow this voice rule strictly: Respond concisely and naturally in Japanese while preserving all facts, "
+                "numbers, error codes, and technical identifiers verbatim."
+            )
+            facts_block = "\\n".join(f"- {{f}}" for f in facts) if facts else "- (No external facts required)"
+            usr_msg = f"[USER_QUERY]: {{user_q}}\\n[VERIFIED_FACTS]:\\n{{facts_block}}"
+        else:
+            sys_msg = (
+                "Answer the user's universal math, logic, or general technical question concisely and accurately. "
+                "For software/CS mechanism questions, explicitly state the concrete memory, copy/allocation, immutability, or runtime mechanism. "
+                "Do NOT emit <think> blocks. "
+                "Follow this voice rule strictly: Respond concisely and naturally in Japanese while preserving all facts, "
+                "numbers, error codes, and technical identifiers verbatim."
+            )
+            usr_msg = user_q
+        msgs_prompt = [{{"role": "system", "content": sys_msg}}, {{"role": "user", "content": usr_msg}}]
 
-    msgs_prompt = [{{"role": "system", "content": sys_msg}}, {{"role": "user", "content": usr_msg}}]
     try:
         p_txt = tokenizer.apply_chat_template(msgs_prompt, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     except TypeError:
@@ -653,9 +679,12 @@ def format_training_pair(tokenizer, row: dict, use_facts_wrapper: bool) -> tuple
         a_ids = a_ids + [int(eos_id)]
     ids = p_ids + a_ids
     labels = [-100] * len(p_ids) + a_ids
-    if len(ids) > 512:
-        ids = ids[-512:]
-        labels = labels[-512:]
+    if len(ids) > max_seq_len:
+        if prompt_style == "roleplay_ja":
+            # Never left-truncate roleplay system directives (persona/pronouns live at the start)
+            return None
+        ids = ids[-max_seq_len:]
+        labels = labels[-max_seq_len:]
     return ids, labels
 
 @torch.no_grad()
@@ -751,61 +780,177 @@ def load_24l_52k_base(device: str):
 def train_one_job_on_core(model, tok, job: dict, core_family: str, top4_layers: list[int], cvec_layers: list[int], device: str) -> dict:
     mod_slug = job["mod_slug"]
     rows = job["dataset"]
+    val_rows = job.get("val_dataset") or []
+    prompt_style = str(job.get("prompt_style") or "qa_grounded").strip().lower()
+    skip_cvec = bool(job.get("skip_cvec", prompt_style == "roleplay_ja"))
     t0 = time.perf_counter()
     fp_before = model_frozen_fingerprint(model)
 
-    # 1. Contrastive Control Vector (4 KiB/layer FP16) on frozen backbone
-    cvec_tensors = extract_contrastive_cvec(model, tok, rows, cvec_layers, device)
+    # 1. Optional Contrastive Control Vector (4 KiB/layer FP16) on frozen backbone
+    cvec_tensors = {{}} if skip_cvec else extract_contrastive_cvec(model, tok, rows, cvec_layers, device)
 
-    # 2. Tokenize dataset (both fact-grounded & general templates)
+    # 2. Tokenize dataset
     samples = []
+    skipped_overlong = 0
     for idx, r in enumerate(rows):
-        ids, labs = format_training_pair(tok, r, use_facts_wrapper=bool(r.get("verified_facts")))
-        samples.append((ids, labs))
-        if not r.get("verified_facts") and idx < 24:
-            ids2, labs2 = format_training_pair(tok, r, use_facts_wrapper=True)
-            samples.append((ids2, labs2))
+        pair = format_training_pair(
+            tok,
+            r,
+            use_facts_wrapper=bool(r.get("verified_facts")),
+            prompt_style=prompt_style,
+            max_seq_len=MAX_SEQ_LEN,
+        )
+        if pair is None:
+            skipped_overlong += 1
+            continue
+        samples.append(pair)
+        if prompt_style != "roleplay_ja" and not r.get("verified_facts") and idx < 24:
+            pair2 = format_training_pair(tok, r, use_facts_wrapper=True, prompt_style=prompt_style, max_seq_len=MAX_SEQ_LEN)
+            if pair2 is not None:
+                samples.append(pair2)
+    assert len(samples) >= BATCH_SIZE, f"Too few tokenized samples ({{len(samples)}}) for {{mod_slug}}"
+
+    val_samples = []
+    for vr in val_rows:
+        vp = format_training_pair(
+            tok,
+            vr,
+            use_facts_wrapper=bool(vr.get("verified_facts")),
+            prompt_style=prompt_style,
+            max_seq_len=MAX_SEQ_LEN,
+        )
+        if vp is not None:
+            val_samples.append(vp)
 
     # 3. Attach Top-4 r=16 LoRA adapters (backbone remains 100% frozen!)
-    wrapped = attach_top4_lora(model, top4_layers, LORA_RANK)
+    wrapped = attach_top4_lora(model, top4_layers, LORA_RANK, dropout=LORA_DROPOUT)
     lora_params = [p for w in wrapped.values() for p in (w.lora_A, w.lora_B)]
     for p in lora_params:
         p.requires_grad_(True)
     opt = torch.optim.AdamW(lora_params, lr=LR, weight_decay=0.01)
 
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
+
+    def _collate(batch_items):
+        max_len = max(len(x[0]) for x in batch_items)
+        inp_t = torch.full((len(batch_items), max_len), pad_id, dtype=torch.long, device=device)
+        att_t = torch.zeros((len(batch_items), max_len), dtype=torch.long, device=device)
+        lbl_t = torch.full((len(batch_items), max_len), -100, dtype=torch.long, device=device)
+        for bi, (ids_i, labs_i) in enumerate(batch_items):
+            L = len(ids_i)
+            inp_t[bi, :L] = torch.tensor(ids_i, dtype=torch.long, device=device)
+            att_t[bi, :L] = 1
+            lbl_t[bi, :L] = torch.tensor(labs_i, dtype=torch.long, device=device)
+        return inp_t, att_t, lbl_t
+
+    @torch.no_grad()
+    def _eval_val_loss() -> float:
+        if not val_samples:
+            return float("nan")
+        model.eval()
+        tot_loss = 0.0
+        tot_tok = 0
+        for vs in range(0, len(val_samples), BATCH_SIZE):
+            vb = val_samples[vs : vs + BATCH_SIZE]
+            inp_v, att_v, lbl_v = _collate(vb)
+            out_v = model(input_ids=inp_v, attention_mask=att_v, use_cache=False)
+            sl_v = out_v.logits[:, :-1, :].float()
+            sb_v = lbl_v[:, 1:]
+            valid_n = int((sb_v != -100).sum().item())
+            if valid_n > 0:
+                l_sum = F.cross_entropy(
+                    sl_v.reshape(-1, sl_v.shape[-1]),
+                    sb_v.reshape(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+                tot_loss += float(l_sum.item())
+                tot_tok += valid_n
+        model.train()
+        return (tot_loss / max(1, tot_tok)) if tot_tok > 0 else float("nan")
+
+    def _snapshot_lora() -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
+        return {{
+            k: (w.lora_A.detach().cpu().clone(), w.lora_B.detach().cpu().clone())
+            for k, w in wrapped.items()
+        }}
+
+    def _restore_lora(snap: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]) -> None:
+        with torch.no_grad():
+            for k, (a_cpu, b_cpu) in snap.items():
+                wrapped[k].lora_A.copy_(a_cpu.to(wrapped[k].lora_A.device))
+                wrapped[k].lora_B.copy_(b_cpu.to(wrapped[k].lora_B.device))
+
+    rng = random.Random(SEED + (0 if core_family == "qwen3-1.7b-52k" else 17))
+    order = list(range(len(samples)))
+    rng.shuffle(order)
+    cursor = 0
+
+    def _next_microbatch():
+        nonlocal cursor, order
+        batch_out = []
+        for _ in range(BATCH_SIZE):
+            if cursor >= len(order):
+                rng.shuffle(order)
+                cursor = 0
+            batch_out.append(samples[order[cursor]])
+            cursor += 1
+        return batch_out
+
+    warmup_steps = max(12, TRAIN_STEPS // 10)
     losses = []
+    val_history = []
+    best_val_loss = float("inf")
+    best_step = 0
+    best_snap = None
+
+    if val_samples and VAL_EVAL_EVERY > 0:
+        vl0 = _eval_val_loss()
+        val_history.append({{"step": 0, "val_loss": round(vl0, 4)}})
+        log(f"  [{{core_family}}] step=0 init val_loss={{vl0:.4f}} (train={{len(samples)}}, val={{len(val_samples)}}, skipped={{skipped_overlong}})")
+
     model.train()
     for step in range(TRAIN_STEPS):
-        # Cosine LR schedule with 12-step warmup
-        if step < 12:
-            cur_lr = LR * (step + 1) / 12.0
+        if step < warmup_steps:
+            cur_lr = LR * (step + 1) / float(warmup_steps)
         else:
-            prog = (step - 12) / max(1, TRAIN_STEPS - 12)
+            prog = (step - warmup_steps) / max(1, TRAIN_STEPS - warmup_steps)
             cur_lr = LR * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
 
-        batch = [samples[(step * BATCH_SIZE + b) % len(samples)] for b in range(BATCH_SIZE)]
-        max_len = max(len(x[0]) for x in batch)
-        inp = torch.full((len(batch), max_len), pad_id, dtype=torch.long, device=device)
-        att = torch.zeros((len(batch), max_len), dtype=torch.long, device=device)
-        lbl = torch.full((len(batch), max_len), -100, dtype=torch.long, device=device)
-        for bi, (ids, labs) in enumerate(batch):
-            L = len(ids)
-            inp[bi, :L] = torch.tensor(ids, dtype=torch.long, device=device)
-            att[bi, :L] = 1
-            lbl[bi, :L] = torch.tensor(labs, dtype=torch.long, device=device)
-
         opt.zero_grad(set_to_none=True)
-        out = model(input_ids=inp, attention_mask=att, use_cache=False)
-        shift_logits = out.logits[:, :-1, :].float()
-        shift_labels = lbl[:, 1:]
-        loss = F.cross_entropy(shift_logits.reshape(-1, shift_logits.shape[-1]), shift_labels.reshape(-1), ignore_index=-100)
-        loss.backward()
+        step_loss = 0.0
+        for _ga in range(GRAD_ACCUM_STEPS):
+            batch = _next_microbatch()
+            inp, att, lbl = _collate(batch)
+            out = model(input_ids=inp, attention_mask=att, use_cache=False)
+            shift_logits = out.logits[:, :-1, :].float()
+            shift_labels = lbl[:, 1:]
+            loss = F.cross_entropy(
+                shift_logits.reshape(-1, shift_logits.shape[-1]),
+                shift_labels.reshape(-1),
+                ignore_index=-100,
+            )
+            (loss / float(GRAD_ACCUM_STEPS)).backward()
+            step_loss += float(loss.item()) / float(GRAD_ACCUM_STEPS)
         torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
         opt.step()
-        losses.append(float(loss.item()))
+        losses.append(step_loss)
+
+        cur_step = step + 1
+        if val_samples and VAL_EVAL_EVERY > 0 and (cur_step % VAL_EVAL_EVERY == 0 or cur_step == TRAIN_STEPS):
+            vl = _eval_val_loss()
+            val_history.append({{"step": cur_step, "val_loss": round(vl, 4), "train_loss": round(step_loss, 4)}})
+            if vl < best_val_loss:
+                best_val_loss = vl
+                best_step = cur_step
+                best_snap = _snapshot_lora()
+            log(f"  [{{core_family}}] step={{cur_step}}/{{TRAIN_STEPS}} train={{step_loss:.4f}} val={{vl:.4f}} best={{best_val_loss:.4f}}@{{best_step}} lr={{cur_lr:.2e}}")
+
+    if best_snap is not None:
+        _restore_lora(best_snap)
+        log(f"  [{{core_family}}] Restored best validation checkpoint from step {{best_step}} (val_loss={{best_val_loss:.4f}})")
 
     model.eval()
     init_loss = float(np.mean(losses[:4]))
@@ -818,6 +963,7 @@ def train_one_job_on_core(model, tok, job: dict, core_family: str, top4_layers: 
     for (l_idx, proj), w in wrapped.items():
         A_np = w.lora_A.detach().cpu().numpy().astype(np.float16)  # [r, in]
         B_np = w.lora_B.detach().cpu().numpy().astype(np.float16)  # [out, r]
+        assert np.isfinite(A_np).all() and np.isfinite(B_np).all(), f"Non-finite LoRA tensor at {{l_idx}}.{{proj}}"
         prefix = f"base_model.model.model.layers.{{l_idx}}.{{proj}}"
         peft_tensors[f"{{prefix}}.lora_A.weight"] = A_np
         peft_tensors[f"{{prefix}}.lora_B.weight"] = B_np
@@ -833,8 +979,9 @@ def train_one_job_on_core(model, tok, job: dict, core_family: str, top4_layers: 
     fam_out = OUT_DIR / mod_slug / core_family
     fam_out.mkdir(parents=True, exist_ok=True)
     np_save_file(peft_tensors, str(fam_out / "peft_lora.safetensors"))
-    np_save_file(sidecar_tensors, str(fam_out / "sidecar_lora.safetensors"))
-    np_save_file(cvec_tensors, str(fam_out / "persona_cvec.safetensors"))
+    if not skip_cvec:
+        np_save_file(sidecar_tensors, str(fam_out / "sidecar_lora.safetensors"))
+        np_save_file(cvec_tensors, str(fam_out / "persona_cvec.safetensors"))
     (fam_out / "adapter_config.json").write_text(
         json.dumps(
             {{
@@ -846,6 +993,7 @@ def train_one_job_on_core(model, tok, job: dict, core_family: str, top4_layers: 
                 "bias": "none",
                 "task_type": "CAUSAL_LM",
                 "core_family": core_family,
+                "prompt_style": prompt_style,
             }},
             indent=2,
             ensure_ascii=False,
@@ -854,16 +1002,24 @@ def train_one_job_on_core(model, tok, job: dict, core_family: str, top4_layers: 
     )
 
     el_s = round(time.perf_counter() - t0, 2)
-    log(f"DONE {{mod_slug}} @ {{core_family}}: loss {{init_loss:.4f}} -> {{final_loss:.4f}} ({{el_s}}s, frozen_0ulp=OK)")
+    log(f"DONE {{mod_slug}} @ {{core_family}}: loss {{init_loss:.4f}} -> {{final_loss:.4f}} (best_val={{round(best_val_loss, 4) if best_snap else 'n/a'}}@{{best_step}}, {{el_s}}s, frozen_0ulp=OK)")
     return {{
         "mod_slug": mod_slug,
         "core_family": core_family,
+        "prompt_style": prompt_style,
         "top4_layers": top4_layers,
-        "cvec_layers": cvec_layers,
+        "cvec_layers": [] if skip_cvec else cvec_layers,
         "train_samples": len(samples),
+        "val_samples": len(val_samples),
+        "skipped_overlong": skipped_overlong,
         "train_steps": TRAIN_STEPS,
+        "grad_accum_steps": GRAD_ACCUM_STEPS,
+        "lora_dropout": LORA_DROPOUT,
         "loss_init": round(init_loss, 4),
         "loss_final": round(final_loss, 4),
+        "best_val_loss": round(best_val_loss, 4) if best_snap is not None else None,
+        "best_val_step": best_step if best_snap is not None else None,
+        "val_history": val_history,
         "frozen_backbone_0ulp_ok": True,
         "elapsed_s": el_s,
     }}
@@ -1000,6 +1156,10 @@ def run_b70_dual_core_forge_batch(
     train_steps: int = 320,
     lr: float = 4.5e-4,
     batch_size: int = 4,
+    grad_accum_steps: int = 1,
+    lora_dropout: float = 0.0,
+    max_seq_len: int = 512,
+    val_eval_every: int = 0,
     timeout_sec: float = 900.0,
 ) -> dict[str, Any]:
     """Execute dual-core (28L + 24L) LoRA + CVec forge on Desktop Arc Pro B70 with mandatory `:8080` restore."""
@@ -1054,6 +1214,10 @@ def run_b70_dual_core_forge_batch(
             train_steps=train_steps,
             lr=lr,
             batch_size=batch_size,
+            grad_accum_steps=grad_accum_steps,
+            lora_dropout=lora_dropout,
+            max_seq_len=max_seq_len,
+            val_eval_every=val_eval_every,
         )
         local_script_p = tmp_up / "_run_b70_stage15_studio.py"
         local_script_p.write_text(script_src, encoding="utf-8")

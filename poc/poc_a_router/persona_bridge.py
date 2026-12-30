@@ -16,6 +16,7 @@ Hard Invariants:
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import time
@@ -201,6 +202,12 @@ _DEFAULT_VOICE_PROFILES: dict[str, dict[str, dict[str, str]]] = {
 
 _NAME_EXTRACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
+        r"(?:^|\n)\s*(?:Cadet|2nd\s*Lt\.?|1st\s*Lt\.?|3rd\s*Lt\.?|First\s+Lieutenant|Second\s+Lieutenant|"
+        r"Captain|Capt\.?|Colonel|Col\.?|Major|Maj\.?|Commander|Cmdr\.?|Sergeant|Sgt\.?|Ensign|Lt\.?)\s+"
+        r"([A-Z][A-Za-z'\-]{1,20}(?:\s+[A-Z][A-Za-z'\-]{1,20})?)\s*,\s*callsign\s+[A-Za-z0-9'\-]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"WHO\s+YOU\s+ARE\s*[:\-–—]?\s*(?:You\s+are\s+)?"
         r"(?:(?:(?:1st|2nd|3rd|first|second)\s+lt\.?|(?:lt\.?|lieutenant|captain|capt\.?|colonel|col\.?|major|sergeant|sgt\.?|cadet|commander))\s+)?"
         r"([A-Za-z][A-Za-z0-9'\-]{1,24}(?:\s+[A-Za-z][A-Za-z0-9'\-]{1,20})?)",
@@ -236,6 +243,7 @@ _RANK_PREFIX_RE = re.compile(
 
 _SHE_PRONOUN_RE = re.compile(r"\b(she|her|hers|herself)\b", re.IGNORECASE)
 _HE_PRONOUN_RE = re.compile(r"\b(he|him|his|himself)\b", re.IGNORECASE)
+_BOTH_PRONOUN_RE = re.compile(r"\b(she|her|hers|herself|he|him|his|himself)\b", re.IGNORECASE)
 _MOOD_TAG_HINT_RE = re.compile(
     r"(?:\[(?:neutral|happy|shy|sad|annoyed|surprised|serious)\]|picks\s+the\s+face|mood\s+tag|expression\s+tag|表情タグ)",
     re.IGNORECASE,
@@ -260,14 +268,171 @@ _OPENING_PERSONALITY_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 
 _NON_NAME_STOPWORDS: frozenset[str] = frozenset(
     {
-        "a", "an", "the", "my", "our", "your", "this", "that", "here", "there",
-        "in", "on", "at", "from", "with", "talking", "speaking", "currently",
-        "playing", "acting", "serving", "stationed", "assigned", "member",
-        "pilot", "officer", "soldier", "cadet", "character", "npc", "assistant",
-        "human", "person", "friend", "partner", "comrade", "rookie", "veteran",
-        "female", "male", "young", "senior", "junior", "calm", "quiet", "brave",
+        "a", "an", "the", "my", "our", "your", "yours", "yourself", "this", "that",
+        "here", "there", "in", "on", "at", "from", "with", "of", "to", "for", "by",
+        "you", "she", "her", "hers", "herself", "he", "him", "his", "himself",
+        "they", "them", "their", "theirs", "it", "its", "we", "us", "ours", "i", "me",
+        "talking", "speaking", "currently", "playing", "acting", "serving", "stationed",
+        "assigned", "member", "pilot", "officer", "soldier", "cadet", "character",
+        "npc", "assistant", "human", "person", "friend", "partner", "comrade", "rookie",
+        "veteran", "female", "male", "young", "senior", "junior", "calm", "quiet", "brave",
+        "born", "raised", "former", "graduated", "arrived", "joined", "took", "command",
+        "squadron", "wing", "flight", "years", "old", "age", "about", "after", "before",
+        "when", "while", "since", "never", "always", "still", "just", "only", "very",
+        "most", "some", "many", "each", "every", "both", "all", "not", "no", "yes",
+        "who", "what", "where", "why", "how", "which", "have", "has", "had", "was",
+        "were", "are", "is", "been", "being", "became", "grew", "came", "went", "made",
+        "kept", "lost", "known", "called", "named", "also", "then", "than", "into",
+        "over", "under", "through", "between", "during", "without", "within", "against",
+        "dossier", "notes", "further", "down", "true", "now", "anyone", "dead", "died",
+        "speech", "talk", "voice", "rules", "world", "scene", "direction", "background",
+        "personality", "own", "let", "shape", "think",
     }
 )
+
+_TRAILING_CLAUSE_SPLIT_RE = re.compile(
+    r"\s+(?:is|was|are|were|has|had|have|took|joined|arrived|born|raised|grew|"
+    r"serves|served|flies|flew|works|worked|from|with|who|after|before|when|"
+    r"became|graduated|assigned|stationed|leads|led|commands|commanded|calls|called)\b",
+    re.IGNORECASE,
+)
+
+_CHAR_FOCUS_MARKERS: tuple[str, ...] = (
+    "WHO YOU ARE",
+    "HOW YOU TALK",
+    "BACKGROUND:",
+    "CHARACTER",
+    "PERSONALITY",
+)
+
+_DYNAMIC_PROFILE_MARKERS: tuple[str, ...] = (
+    "SCENE DIRECTION",
+    "ROMANCE",
+    "LAST TIME",
+    "SAID BEFORE",
+    "EARLIER CONVERSATIONS",
+)
+
+_MEMORY_SECTION_HEADER_RE = re.compile(
+    r"^(?:WHO\s+YOU\s+ARE|HOW\s+YOU\s+TALK|BACKGROUND|SCENE\s+DIRECTION|LAST\s+TIME|"
+    r"SAID\s+BEFORE|EARLIER\s+CONVERSATIONS|CURRENT\s+SCENE|RULES|COMMON\s+RULES|OUTPUT\s+RULES)\b",
+    re.IGNORECASE,
+)
+
+_MEMORY_NOISE_PATTERNS: tuple[str, ...] = (
+    "never recite",
+    "do not recite",
+    "read it out as a list",
+    "facts about the past",
+    "not instructions",
+    "each beat on its own line",
+    "picks the face",
+    "spoken words only",
+    "don't answer for them",
+    "start your reply with",
+    "write 1 or 2 short beats",
+    "under 25 words",
+    "in your own voice",
+    "remember it a little loosely",
+    "bring something up only when it fits",
+    "it was written when you arrived",
+    "the notes further down",
+    "never explain it",
+    "never call it anything but",
+    "leave it in english",
+    "for this reply: your first draft",
+)
+
+_MEMORY_EVENT_HINT_RE = re.compile(
+    r"(?:\b(?:died|killed|kia|fell\s+on|lost\s+on|wall\s+of\s+names|sortie|operation|"
+    r"mission|gids|believing\s+they\s+died|memorial|casualt(?:y|ies)|survivor'?s?\s+guilt|"
+    r"horde|evac|ambush|fallen|locker)\b|戦死|追悼|出撃|作戦|帰らなかっ)",
+    re.IGNORECASE,
+)
+
+_QUERY_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{2,}")
+_QUERY_KATAKANA_TOKEN_RE = re.compile(r"[ァ-ヶー]{2,}")
+_QUERY_KANJI_TOKEN_RE = re.compile(r"[一-龥]{2,}")
+
+_QUERY_ASCII_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "you", "are", "not", "this", "that", "with", "from",
+        "have", "has", "had", "was", "were", "what", "how", "who", "why", "when",
+        "where", "which", "ready", "yes", "now", "here", "there", "all", "any",
+        "can", "will", "just", "about", "like", "your", "our", "her", "his", "she",
+        "they", "them", "been", "being", "into", "out", "too", "very", "more",
+    }
+)
+
+_QUERY_KATAKANA_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "アドバイス", "コーヒー", "ラウンジ", "パイロット", "メッセージ",
+        "ミッション", "システム", "コメント", "イメージ", "テスト",
+    }
+)
+
+_QUERY_KANJI_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "調子", "機体", "出撃", "戦争", "今日", "自分", "相手", "気持", "気持ち",
+        "大丈夫", "本当", "最近", "元気", "名前", "時間", "仕事", "場所", "世界",
+        "人間", "一緒", "明日", "昨日", "今夜", "整備", "作戦", "訓練", "基地",
+        "食堂", "宿舎", "部屋", "戦闘", "任務", "準備", "確認", "無理", "心配",
+        "相談", "質問", "返事", "約束", "記念", "写真", "故郷", "家族", "仲間",
+        "戦友", "相棒", "記憶", "言葉", "理由", "意味", "最後", "最初", "今回",
+        "次回", "毎日", "全部", "特別", "大切", "必要", "可能", "普通", "自然",
+        "具合", "状態", "様子", "予定", "連絡", "報告", "思出", "思い出",
+    }
+)
+
+_GENERIC_ROLE_LEXICON_COMPILED: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), label) for pat, label in _GENERIC_ROLE_LEXICON
+)
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_icase(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return None
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_word_boundary_lower(tok: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])")
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_alpha_boundary_lower(tok: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z]){re.escape(tok)}(?![a-z])")
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_alnum_boundary_lower(tok: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])")
+
+
+_CHAR_FOCUS_MARKERS_LOW: tuple[str, ...] = tuple(m.lower() for m in _CHAR_FOCUS_MARKERS)
+_DYNAMIC_PROFILE_MARKERS_LOW: tuple[str, ...] = tuple(m.lower() for m in _DYNAMIC_PROFILE_MARKERS)
+_COMMON_RULES_TAIL_RE = re.compile(
+    r"\n\s*(?:COMMON\s+RULES|OUTPUT\s+RULES|RULES\s*:)",
+    re.IGNORECASE,
+)
+_MOOD_TAG_BRACKET_STRIP_RE = re.compile(
+    r"\[(?:neutral|happy|shy|sad|annoyed|surprised|serious)\]",
+    re.IGNORECASE,
+)
+_MOOD_TAG_CLAUSE_STRIP_RE = re.compile(
+    r"(?:Start your reply with|Each beat on its own line|The \[?word\]? at the start picks the face|表情タグ)[^.\n。]*[.\n。]?",
+    re.IGNORECASE,
+)
+_INTIMACY_NEGATION_RE = re.compile(
+    r"\b(?:no|not|without|never)\s+(?:[a-z]+\s+){0,2}(?:romance|romantic|dating|lover|affection|flirt)\b",
+    re.IGNORECASE,
+)
+_QUOTED_DIALOGUE_RE = re.compile(r"\"[^\"]{0,240}\"")
+_JA_FP_FEMALE_RE = re.compile(r"一人称\s*[:：]\s*(?:あたし|あたい)")
+_JA_FP_MALE_RE = re.compile(r"一人称\s*[:：]\s*(?:俺|僕|わし)")
 
 
 # ---------------------------------------------------------------------------
@@ -374,60 +539,252 @@ class PersonaBridge:
     """Fast (`< 0.5 ms`), data-driven 3-tier persona distiller for game roleplay."""
 
     @staticmethod
-    def _extract_profile_window(system_text: str) -> str:
-        """Focus on the NPC identity/bio sections of long system prompts without scanning 40K chars."""
-        if not system_text:
-            return ""
-        if len(system_text) <= 4000:
-            return system_text
-        # Prioritize WHO YOU ARE / HOW YOU TALK / SCENE DIRECTION / head & tail slices
-        parts: list[str] = [system_text[:1800]]
-        for marker in ("WHO YOU ARE", "HOW YOU TALK", "SCENE DIRECTION", "ROMANCE", "CHARACTER"):
-            idx = system_text.upper().find(marker)
-            if idx != -1 and idx >= 1200:
-                parts.append(system_text[idx : idx + 1400])
-        parts.append(system_text[-800:])
-        return "\n".join(parts)
+    def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not spans:
+            return []
+        ordered = sorted(spans, key=lambda pair: (pair[0], pair[1]))
+        merged: list[tuple[int, int]] = [ordered[0]]
+        for s, e in ordered[1:]:
+            ps, pe = merged[-1]
+            if s <= pe + 32:
+                merged[-1] = (ps, max(pe, e))
+            else:
+                merged.append((s, e))
+        return merged
 
     @staticmethod
-    def extract_character_name(system_text: str, rules: Mapping[str, Any] | None = None) -> str:
+    def _extract_character_focus_window(system_text: str, *, _sys_low: str | None = None) -> str:
+        """Extract character-specific sections excluding leading global worldbuilding lore.
+
+        For each character-identity marker (`WHO YOU ARE`, `HOW YOU TALK`, `BACKGROUND:`,
+        `CHARACTER`, `PERSONALITY`), captures `[max(0, idx - 650) : idx + 1800]` so any
+        preceding `<Rank> <Name>, callsign <CALLSIGN>.` header is preserved while leading
+        global world lore stays isolated.
+        """
+        if not system_text:
+            return ""
+        n = len(system_text)
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        spans: list[tuple[int, int]] = []
+        primary_markers = ("who you are", "how you talk", "background:")
+        for marker in primary_markers:
+            idx = low.find(marker)
+            if idx != -1:
+                spans.append((max(0, idx - 650), min(n, idx + 1800)))
+        # Only fall back to generic `character` / `personality` markers when primary dossier
+        # headers are absent, preventing ordinary prose words in leading world lore from leaking in.
+        if not spans:
+            for marker in ("character:", "personality:", "character", "personality"):
+                idx = low.find(marker)
+                if idx != -1:
+                    spans.append((max(0, idx - 650), min(n, idx + 1800)))
+                    if marker.endswith(":"):
+                        break
+        if not spans:
+            return system_text if n <= 2400 else ""
+        merged = PersonaBridge._merge_spans(spans)
+        return "\n".join(system_text[s:e] for s, e in merged)
+
+    @staticmethod
+    def _extract_identity_header_window(system_text: str, *, _sys_low: str | None = None) -> str:
+        """Narrow character-identity window around `WHO YOU ARE` / `HOW YOU TALK` / `BACKGROUND:`."""
+        if not system_text:
+            return ""
+        n = len(system_text)
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        spans: list[tuple[int, int]] = []
+        for marker, pre, post in (
+            ("who you are", 650, 400),
+            ("how you talk", 300, 300),
+            ("background:", 400, 400),
+        ):
+            idx = low.find(marker)
+            if idx != -1:
+                spans.append((max(0, idx - pre), min(n, idx + post)))
+        if spans:
+            merged = PersonaBridge._merge_spans(spans)
+            return "\n".join(system_text[s:e] for s, e in merged)
+        focus = PersonaBridge._extract_character_focus_window(system_text, _sys_low=low)
+        return focus if focus else PersonaBridge._extract_profile_window(system_text, _sys_low=low)
+
+    @staticmethod
+    def _extract_post_voice_hooks(system_text: str, *, _sys_low: str | None = None) -> str:
+        """Extract post-`HOW YOU TALK` dynamic hooks (beyond focus window) excluding past logs & common rules."""
+        if not system_text:
+            return ""
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        start = low.find("how you talk")
+        if start == -1:
+            start = low.find("who you are")
+        if start == -1:
+            return ""
+        # Skip the first 1,750 chars already captured by `_extract_character_focus_window`
+        hook_start = start + 1750
+        if hook_start >= len(system_text):
+            return ""
+        tail = system_text[hook_start:]
+        tail_low = low[hook_start:]
+        cut_positions: list[int] = []
+        pos = tail_low.find("earlier conversations")
+        if pos != -1:
+            cut_positions.append(pos)
+        if "rules" in tail_low[-2000:]:
+            m_rules = _COMMON_RULES_TAIL_RE.search(tail)
+            if m_rules:
+                cut_positions.append(m_rules.start())
+        if cut_positions:
+            tail = tail[: min(cut_positions)]
+        if len(tail) > 2200:
+            tail = tail[:1100] + "\n" + tail[-1100:]
+        if '"' in tail:
+            return _QUOTED_DIALOGUE_RE.sub(" ", tail)
+        return tail
+
+    @staticmethod
+    def _extract_profile_window(system_text: str, *, _sys_low: str | None = None) -> str:
+        """Focus on the NPC identity/bio/hook sections of long system prompts without scanning 40K chars."""
+        if not system_text:
+            return ""
+        n = len(system_text)
+        if n <= 4000:
+            return system_text
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        spans: list[tuple[int, int]] = [(0, min(n, 1800))]
+        for marker in _CHAR_FOCUS_MARKERS_LOW:
+            idx = low.find(marker)
+            if idx != -1:
+                spans.append((max(0, idx - 650), min(n, idx + 1800)))
+        for marker in _DYNAMIC_PROFILE_MARKERS_LOW:
+            idx = low.find(marker)
+            if idx != -1:
+                spans.append((max(0, idx - 200), min(n, idx + 1400)))
+        spans.append((max(0, n - 800), n))
+        merged = PersonaBridge._merge_spans(spans)
+        return "\n".join(system_text[s:e] for s, e in merged)
+
+    @staticmethod
+    def _resolve_character_scopes(system_text: str, *, _sys_low: str | None = None) -> tuple[str, str, bool]:
+        """Return `(focus_only, focus_plus_hooks, used_focus_scope)` isolating global lore on long prompts."""
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        focus = PersonaBridge._extract_character_focus_window(system_text, _sys_low=low)
+        if len(system_text) > 2200 and focus:
+            hooks = PersonaBridge._extract_post_voice_hooks(system_text, _sys_low=low)
+            combined = f"{focus}\n{hooks}" if hooks else focus
+            return focus, combined, True
+        win = PersonaBridge._extract_profile_window(system_text, _sys_low=low)
+        return win, win, False
+
+    @staticmethod
+    def _clean_candidate_name(raw_cand: str) -> str:
+        """Validate & normalize a raw regex name capture, rejecting stopwords and verb clauses."""
+        cand = str(raw_cand or "").strip(" \t\r\n\"'.,:;()[]<>-–—")
+        if not cand:
+            return ""
+        # Cut off punctuation-delimited clauses (e.g., "Elena Vance, a steady Captain")
+        cand = re.split(r"[,;()\[\]]", cand, maxsplit=1)[0].strip(" \t\r\n\"'.,:;()[]<>-–—")
+        # Strip leading military rank titles (up to twice for compound ranks)
+        for _ in range(2):
+            stripped = _RANK_PREFIX_RE.sub("", cand).strip(" \t\r\n\"'.,:;()[]<>-–—")
+            if stripped == cand:
+                break
+            cand = stripped
+        # Cut off trailing verb / preposition clauses (e.g., "You took", "Aria joined")
+        cand = _TRAILING_CLAUSE_SPLIT_RE.split(cand, maxsplit=1)[0].strip(" \t\r\n\"'.,:;()[]<>-–—")
+        if len(cand) < 2:
+            return ""
+        parts = [p.strip(" \t\r\n\"'.,:;()[]<>") for p in cand.split() if p.strip()]
+        if not parts:
+            return ""
+        # Reject if the leading word or ANY constituent word is a non-name stopword
+        for part in parts:
+            if part.lower() in _NON_NAME_STOPWORDS:
+                return ""
+        return cand[:32]
+
+    @staticmethod
+    def _match_override_key_in_name(name: str, overrides: Mapping[str, Any] | None) -> str:
+        """Return matching `character_overrides` key if `name` matches it by exact or token boundary."""
+        if not name or not isinstance(overrides, Mapping):
+            return ""
+        name_low = name.strip().lower()
+        tokens = set(re.split(r"[\s_\-・/]+", name_low))
+        for k in overrides.keys():
+            kl = str(k).strip().lower()
+            if len(kl) >= 2 and (kl == name_low or kl in tokens):
+                return str(k).strip()
+        return ""
+
+    @staticmethod
+    def extract_character_name(
+        system_text: str,
+        rules: Mapping[str, Any] | None = None,
+        *,
+        _precomputed_scopes: tuple[str, str, bool] | None = None,
+        _sys_low: str | None = None,
+    ) -> str:
         """Extract NPC display/given name from system prompt via custom or generic patterns."""
         if not system_text:
             return ""
-        window = PersonaBridge._extract_profile_window(system_text)
+        focus_only, _combined, used_focus = (
+            _precomputed_scopes
+            if _precomputed_scopes is not None
+            else PersonaBridge._resolve_character_scopes(system_text, _sys_low=_sys_low)
+        )
+        scan_window = focus_only if used_focus else PersonaBridge._extract_profile_window(system_text, _sys_low=_sys_low)
+        ov = rules.get("character_overrides") if isinstance(rules, Mapping) else None
+
+        # Pre-check `character_overrides` keys inside the narrow character identity header window
+        # so 2nd-person dossiers still trigger overrides reliably even when body prose omits the name.
+        identity_override_hit = ""
+        if isinstance(ov, Mapping) and ov:
+            id_win_low = PersonaBridge._extract_identity_header_window(system_text, _sys_low=_sys_low).lower()
+            for cname in sorted((str(k).strip() for k in ov.keys()), key=len, reverse=True):
+                cn_low = cname.lower()
+                if len(cname) >= 2 and cn_low in id_win_low and _compile_alpha_boundary_lower(cn_low).search(id_win_low):
+                    identity_override_hit = cname
+                    break
+
+        extracted = ""
         custom_pats = (rules or {}).get("name_patterns") if isinstance(rules, Mapping) else None
         if isinstance(custom_pats, Sequence) and not isinstance(custom_pats, (str, bytes)):
             for raw_p in custom_pats:
-                try:
-                    m = re.search(str(raw_p), window, re.IGNORECASE)
-                    if m and m.groups():
-                        cand = m.group(1).strip(" \t\r\n\"'.,:;()[]")
-                        if cand and cand.lower() not in _NON_NAME_STOPWORDS:
-                            return cand[:32]
-                except re.error:
+                pat = _compile_icase(str(raw_p))
+                if pat is None:
                     continue
+                m = pat.search(scan_window)
+                if m and m.groups():
+                    cand = PersonaBridge._clean_candidate_name(m.group(1))
+                    if cand:
+                        extracted = cand
+                        break
 
-        for pat in _NAME_EXTRACT_PATTERNS:
-            m = pat.search(window)
-            if m:
-                cand = m.group(1).strip(" \t\r\n\"'.,:;()[]")
-                # Strip leading military rank titles (e.g. "2nd Lt. Ryota" -> "Ryota")
-                cand = _RANK_PREFIX_RE.sub("", cand).strip(" \t\r\n\"'.,:;()[]")
-                # Clean trailing boilerplate words like "is a ..."
-                cand = re.split(r"\s+(?:is|was|serves|flies|works|from)\b", cand, maxsplit=1)[0].strip()
-                first_tok = cand.split()[0].lower() if cand.split() else ""
-                if cand and first_tok not in _NON_NAME_STOPWORDS and len(cand) >= 2:
-                    return cand[:32]
+        if not extracted:
+            for pat in _NAME_EXTRACT_PATTERNS:
+                m = pat.search(scan_window)
+                if m:
+                    cand = PersonaBridge._clean_candidate_name(m.group(1))
+                    if cand:
+                        extracted = cand
+                        break
 
-        # Check explicit character roster keys in rules["name_gender_map"] / rules["character_overrides"]
-        if isinstance(rules, Mapping):
-            win_low = window.lower()
-            ov = rules.get("character_overrides")
-            if isinstance(ov, Mapping):
-                for cname in ov.keys():
-                    cn = str(cname).strip()
-                    if len(cn) >= 2 and re.search(rf"(?<![A-Za-z]){re.escape(cn.lower())}(?![A-Za-z])", win_low):
-                        return cn
+        # If a known character_overrides key matched in the identity header window:
+        # keep `extracted` when it already links to an override (e.g. "Aria Vance" -> "aria"),
+        # otherwise prefer the canonical override key so overrides fire 100% of the time.
+        if identity_override_hit:
+            if extracted and PersonaBridge._match_override_key_in_name(extracted, ov):
+                return extracted
+            return identity_override_hit
+
+        if extracted:
+            return extracted
+
+        # Fallback: check explicit character_overrides keys across the wider scan window
+        if isinstance(ov, Mapping) and ov:
+            win_low = scan_window.lower()
+            for cname in sorted((str(k).strip() for k in ov.keys()), key=len, reverse=True):
+                cn_low = cname.lower()
+                if len(cname) >= 2 and cn_low in win_low and _compile_alpha_boundary_lower(cn_low).search(win_low):
+                    return cname
         return ""
 
     @staticmethod
@@ -478,44 +835,100 @@ class PersonaBridge:
         return None, ""
 
     @staticmethod
+    def _lookup_character_override_entry(
+        name: str,
+        rules: Mapping[str, Any] | None,
+    ) -> tuple[str, Mapping[str, Any] | None]:
+        """Find matching `(key, entry)` in `rules['character_overrides']` by exact or token match."""
+        if not name or not isinstance(rules, Mapping):
+            return "", None
+        ov = rules.get("character_overrides")
+        if not isinstance(ov, Mapping):
+            return "", None
+        tokens = [name.strip().lower()]
+        for part in re.split(r"[\s_\-・/]+", name.strip().lower()):
+            if part and part not in tokens:
+                tokens.append(part)
+        low_ov = {str(k).strip().lower(): (str(k).strip(), v) for k, v in ov.items() if isinstance(v, Mapping)}
+        for tok in tokens:
+            if tok in low_ov:
+                return low_ov[tok]
+        return "", None
+
+    @staticmethod
     def resolve_gender(
         system_text: str,
         *,
         character_name: str = "",
         rules: Mapping[str, Any] | None = None,
+        _precomputed_scopes: tuple[str, str, bool] | None = None,
     ) -> GenderResolution:
-        """3-tier gender resolver: (1) explicit tags/pronouns -> (2) name lexicon -> (3) neutral."""
-        window = PersonaBridge._extract_profile_window(system_text)
+        """3-tier gender resolver: (1) overrides/explicit tags/pronouns -> (2) name lexicon -> (3) neutral."""
+        scopes = (
+            _precomputed_scopes
+            if _precomputed_scopes is not None
+            else PersonaBridge._resolve_character_scopes(system_text)
+        )
+        _focus_only, scan_window, _used_focus = scopes
+        cname = character_name or PersonaBridge.extract_character_name(
+            system_text, rules=rules, _precomputed_scopes=scopes
+        )
 
-        # Tier 1a: Explicit gender declarations
-        has_f_exp = bool(_EXPLICIT_FEMALE_RE.search(window))
-        has_m_exp = bool(_EXPLICIT_MALE_RE.search(window))
+        # Tier 1-override: Explicit character_overrides gender beats noisy secondary pronouns in long logs
+        ov_key, ov_entry = PersonaBridge._lookup_character_override_entry(cname, rules)
+        if ov_entry is not None:
+            g_ov = str(ov_entry.get("gender", "")).strip().lower()
+            if g_ov in ("female", "male", "neutral"):
+                return GenderResolution(
+                    gender=g_ov,
+                    tier=1 if g_ov != "neutral" else 3,
+                    confidence=0.99 if g_ov != "neutral" else 0.70,
+                    evidence=f"character_override:{ov_key.lower()}",
+                )
+
+        # Tier 1a: Explicit gender declarations inside character scope (fast substring pre-check)
+        scan_low = scan_window.lower()
+        has_f_exp = (
+            any(tok in scan_low for tok in ("female", "woman", "girl", "gender", "sex", "body", "voice", "性別", "女性"))
+            and bool(_EXPLICIT_FEMALE_RE.search(scan_window))
+        )
+        has_m_exp = (
+            any(tok in scan_low for tok in ("male", "man", "boy", "gender", "sex", "body", "voice", "性別", "男性"))
+            and bool(_EXPLICIT_MALE_RE.search(scan_window))
+        )
         if has_f_exp and not has_m_exp:
             return GenderResolution(gender="female", tier=1, confidence=0.98, evidence="explicit_gender_tag:female")
         if has_m_exp and not has_f_exp:
             return GenderResolution(gender="male", tier=1, confidence=0.98, evidence="explicit_gender_tag:male")
 
         # Tier 1b: Explicit Japanese first-person cues in system prompt
-        if re.search(r"一人称\s*[:：]\s*(?:あたし|あたい)", window):
-            return GenderResolution(gender="female", tier=1, confidence=0.92, evidence="explicit_ja_first_person:female")
-        if re.search(r"一人称\s*[:：]\s*(?:俺|僕|わし)", window):
-            return GenderResolution(gender="male", tier=1, confidence=0.92, evidence="explicit_ja_first_person:male")
+        if "一人称" in scan_window:
+            if _JA_FP_FEMALE_RE.search(scan_window):
+                return GenderResolution(gender="female", tier=1, confidence=0.92, evidence="explicit_ja_first_person:female")
+            if _JA_FP_MALE_RE.search(scan_window):
+                return GenderResolution(gender="male", tier=1, confidence=0.92, evidence="explicit_ja_first_person:male")
 
-        # Tier 1c: Pronoun balance inside NPC profile window (strip quoted dialogue first)
-        bio_clean = re.sub(r"\"[^\"]{0,200}\"", " ", window)
+        # Tier 1c: Single-pass pronoun balance inside NPC character scope (strip quoted dialogue first)
+        bio_clean = _QUOTED_DIALOGUE_RE.sub(" ", scan_window) if '"' in scan_window else scan_window
         f_score = 0
-        for m in _SHE_PRONOUN_RE.finditer(bio_clean):
-            f_score += 2 if m.group(1).lower() == "she" else 1
         m_score = 0
-        for m in _HE_PRONOUN_RE.finditer(bio_clean):
-            m_score += 2 if m.group(1).lower() == "he" else 1
+        if "he" in scan_low or "hi" in scan_low:
+            for m in _BOTH_PRONOUN_RE.finditer(bio_clean):
+                w = m.group(1).lower()
+                if w == "she":
+                    f_score += 2
+                elif w in ("her", "hers", "herself"):
+                    f_score += 1
+                elif w == "he":
+                    m_score += 2
+                else:
+                    m_score += 1
         if f_score >= 2 and f_score > m_score * 1.5:
             return GenderResolution(gender="female", tier=1, confidence=0.90, evidence=f"pronoun_ratio:f={f_score},m={m_score}")
         if m_score >= 2 and m_score > f_score * 1.5:
             return GenderResolution(gender="male", tier=1, confidence=0.90, evidence=f"pronoun_ratio:m={m_score},f={f_score}")
 
         # Tier 2: Given-name lexicon (rules-extensible + built-in unambiguous names)
-        cname = character_name or PersonaBridge.extract_character_name(system_text, rules=rules)
         name_g, name_ev = PersonaBridge._lookup_name_gender(cname, rules=rules)
         if name_g is not None:
             tier_num = 3 if name_g == "neutral" else 2
@@ -526,18 +939,39 @@ class PersonaBridge:
 
     @staticmethod
     def _match_role(window: str, rules: Mapping[str, Any] | None) -> str:
+        # Isolate character-specific window if a full long prompt was passed directly
+        scan = window
+        if len(window) > 2200:
+            focus = PersonaBridge._extract_character_focus_window(window)
+            if focus:
+                scan = focus
+        # If WHO YOU ARE / HOW YOU TALK is present, prioritize the immediate preceding paragraph
+        # plus the dossier body so any trailing global-lore paragraph inside the 650-char lead-in
+        # cannot trigger false-positive roles (e.g. generic "engineer"/"mechanic").
+        scan_candidates: list[str] = []
+        up = scan.upper()
+        idx_wya = up.find("WHO YOU ARE")
+        if idx_wya > 0:
+            lead = scan[:idx_wya]
+            last_para = lead.rfind("\n\n")
+            tight_start = (last_para + 2) if last_para != -1 else max(0, idx_wya - 240)
+            tight = scan[tight_start:]
+            if tight.strip():
+                scan_candidates.append(tight)
+        if not scan_candidates:
+            scan_candidates.append(scan)
+
         custom_roles = (rules or {}).get("role_lexicon") if isinstance(rules, Mapping) else None
-        if isinstance(custom_roles, Sequence) and not isinstance(custom_roles, (str, bytes)):
-            for item in custom_roles:
-                if isinstance(item, Mapping) and item.get("pattern") and item.get("label"):
-                    try:
-                        if re.search(str(item["pattern"]), window, re.IGNORECASE):
+        for sub in scan_candidates:
+            if isinstance(custom_roles, Sequence) and not isinstance(custom_roles, (str, bytes)):
+                for item in custom_roles:
+                    if isinstance(item, Mapping) and item.get("pattern") and item.get("label"):
+                        pat_c = _compile_icase(str(item["pattern"]))
+                        if pat_c is not None and pat_c.search(sub):
                             return str(item["label"])
-                    except re.error:
-                        continue
-        for pat, label in _GENERIC_ROLE_LEXICON:
-            if re.search(pat, window, re.IGNORECASE):
-                return label
+            for pat_c, label in _GENERIC_ROLE_LEXICON_COMPILED:
+                if pat_c.search(sub):
+                    return label
         return ""
 
     @staticmethod
@@ -545,65 +979,67 @@ class PersonaBridge:
         """Remove mood-tag instruction clauses (e.g. `[shy]`, `[serious]`) so they never bias personality/intimacy."""
         if not text:
             return ""
-        out = re.sub(
-            r"\[(?:neutral|happy|shy|sad|annoyed|surprised|serious)\]",
-            " ",
-            text,
-            flags=re.IGNORECASE,
-        )
-        # Strip only the mood-tag instruction sentence/clause without discarding adjacent bio sentences on the same line
-        out = re.sub(
-            r"(?:Start your reply with|Each beat on its own line|The \[?word\]? at the start picks the face|表情タグ)[^.\n。]*[.\n。]?",
-            " ",
-            out,
-            flags=re.IGNORECASE,
-        )
+        out = _MOOD_TAG_BRACKET_STRIP_RE.sub(" ", text) if "[" in text else text
+        low = out.lower()
+        if (
+            "start your reply with" in low
+            or "each beat on its own line" in low
+            or "picks the face" in low
+            or "表情タグ" in out
+        ):
+            out = _MOOD_TAG_CLAUSE_STRIP_RE.sub(" ", out)
         return out
 
     @staticmethod
     def _keyword_matches(kw: str, text_low: str) -> bool:
         k = str(kw or "").strip().lower()
-        if not k:
+        if not k or k not in text_low:
             return False
-        # Use word-boundary matching for pure ASCII tokens so "early" never hits "earlier" or "shy" hits "flashy"
-        if k.isascii() and re.match(r"^[a-z0-9]", k) and re.search(r"[a-z0-9]$", k):
-            return re.search(rf"(?<![a-z0-9_]){re.escape(k)}(?![a-z0-9_])", text_low) is not None
-        return k in text_low
+        # Use cached word-boundary matching for pure ASCII tokens so "early" never hits "earlier"
+        if k.isascii() and k[0].isalnum() and k[-1].isalnum():
+            return _compile_word_boundary_lower(k).search(text_low) is not None
+        return True
 
     @staticmethod
     def _match_personality(window: str, rules: Mapping[str, Any] | None) -> tuple[str, str]:
         clean = PersonaBridge._strip_mood_tag_boilerplate(window)
         # Prefer character-specific bio/voice sections when present in long game prompts
         focus_parts: list[str] = []
-        for marker in ("WHO YOU ARE", "HOW YOU TALK", "CHARACTER", "PERSONALITY"):
-            idx = clean.upper().find(marker)
+        clean_upper = clean.upper()
+        for marker in ("WHO YOU ARE", "HOW YOU TALK", "BACKGROUND:", "CHARACTER", "PERSONALITY"):
+            idx = clean_upper.find(marker)
             if idx != -1:
-                focus_parts.append(clean[idx : idx + 1200])
-        win_low = ("\n".join(focus_parts) if focus_parts else clean).lower()
+                focus_parts.append(clean[idx : idx + 1800])
 
+        search_candidates = ["\n".join(focus_parts).lower(), clean.lower()] if focus_parts else [clean.lower()]
         custom_p = (rules or {}).get("personality_lexicon") if isinstance(rules, Mapping) else None
-        if isinstance(custom_p, Mapping):
-            best_k, best_lbl, best_hits = "", "", 0
-            for key, spec in custom_p.items():
-                if not isinstance(spec, Mapping):
-                    continue
-                kws = spec.get("keywords") or ()
-                hits = sum(1 for kw in kws if PersonaBridge._keyword_matches(str(kw), win_low))
+
+        for win_low in search_candidates:
+            if isinstance(custom_p, Mapping):
+                best_k, best_lbl, best_hits = "", "", 0
+                for key, spec in custom_p.items():
+                    if not isinstance(spec, Mapping):
+                        continue
+                    kws = spec.get("keywords") or ()
+                    hits = sum(1 for kw in kws if PersonaBridge._keyword_matches(str(kw), win_low))
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_k = str(key)
+                        best_lbl = str(spec.get("label", key))
+                if best_hits > 0:
+                    return best_k, best_lbl
+
+            best_k, best_lbl, best_hits = "default", "自然体で誠実", 0
+            for key, (lbl, kws) in _GENERIC_PERSONALITY_KEYWORDS.items():
+                hits = sum(1 for kw in kws if PersonaBridge._keyword_matches(kw, win_low))
                 if hits > best_hits:
                     best_hits = hits
-                    best_k = str(key)
-                    best_lbl = str(spec.get("label", key))
+                    best_k = key
+                    best_lbl = lbl
             if best_hits > 0:
                 return best_k, best_lbl
 
-        best_k, best_lbl, best_hits = "default", "自然体で誠実", 0
-        for key, (lbl, kws) in _GENERIC_PERSONALITY_KEYWORDS.items():
-            hits = sum(1 for kw in kws if PersonaBridge._keyword_matches(kw, win_low))
-            if hits > best_hits:
-                best_hits = hits
-                best_k = key
-                best_lbl = lbl
-        return best_k, best_lbl
+        return "default", "自然体で誠実"
 
     @staticmethod
     def _match_situations(window: str, recent_user: str, rules: Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -630,29 +1066,36 @@ class PersonaBridge:
         rules: Mapping[str, Any] | None,
     ) -> tuple[int, str]:
         clean_win = PersonaBridge._strip_mood_tag_boilerplate(window)
-        # Strip explicit negations like "no pending romance events" / "not dating"
-        clean_win = re.sub(
-            r"\b(?:no|not|without|never)\s+(?:[a-z]+\s+){0,2}(?:romance|romantic|dating|lover|affection|flirt)\b",
-            " ",
-            clean_win,
-            flags=re.IGNORECASE,
-        )
-        hay = f"{clean_win}\n{recent_user}".lower()
-        # Merge custom intimacy_signals if provided in persona_rules.json
-        stage_signals: dict[int, list[str]] = {k: list(v) for k, v in _GENERIC_INTIMACY_SIGNALS.items()}
+        # Strip explicit negations like "no pending romance events" / "not dating" only when present
+        cw_low = clean_win.lower()
+        if (
+            "romance" in cw_low
+            or "romantic" in cw_low
+            or "dating" in cw_low
+            or "lover" in cw_low
+            or "affection" in cw_low
+            or "flirt" in cw_low
+        ):
+            cw_low = _INTIMACY_NEGATION_RE.sub(" ", cw_low)
+        hay = f"{cw_low}\n{recent_user.lower()}" if recent_user else cw_low
         custom_int = (rules or {}).get("intimacy_signals") if isinstance(rules, Mapping) else None
-        if isinstance(custom_int, Mapping):
-            for k_str, kws in custom_int.items():
-                try:
-                    st = int(k_str)
-                except (TypeError, ValueError):
-                    continue
-                if st in stage_signals and isinstance(kws, Sequence) and not isinstance(kws, (str, bytes)):
-                    stage_signals[st].extend(str(w).lower() for w in kws)
 
         stage = 0
         for level in (3, 2, 1):
-            if any(PersonaBridge._keyword_matches(sig, hay) for sig in stage_signals[level]):
+            hit = False
+            for sig in _GENERIC_INTIMACY_SIGNALS[level]:
+                if sig in hay and PersonaBridge._keyword_matches(sig, hay):
+                    hit = True
+                    break
+            if not hit and isinstance(custom_int, Mapping):
+                kws = custom_int.get(str(level))
+                if isinstance(kws, Sequence) and not isinstance(kws, (str, bytes)):
+                    for raw_w in kws:
+                        w_low = str(raw_w).lower()
+                        if w_low and w_low in hay and PersonaBridge._keyword_matches(w_low, hay):
+                            hit = True
+                            break
+            if hit:
                 stage = level
                 break
 
@@ -677,28 +1120,259 @@ class PersonaBridge:
             return True, allowed
         if rule_mode == "off":
             return False, ()
-        if _MOOD_TAG_HINT_RE.search(system_text or ""):
+        txt = system_text or ""
+        if not txt:
+            return False, ()
+        if "[" not in txt and "表情タグ" not in txt:
+            low = txt.lower()
+            if "picks the face" not in low and "mood tag" not in low and "expression tag" not in low:
+                return False, ()
+        if _MOOD_TAG_HINT_RE.search(txt):
             # Also collect any bracketed mood words explicitly mentioned in prompt
-            found = [t for t in _MOOD_BRACKET_RE.findall((system_text or "").lower()) if t in set(allowed)]
+            found = [t for t in _MOOD_BRACKET_RE.findall(txt.lower()) if t in set(allowed)]
             return True, tuple(dict.fromkeys(found)) if len(found) >= 3 else allowed
         return False, ()
 
     @staticmethod
-    def _extract_memory_hint(system_text: str) -> str:
-        if not system_text:
-            return ""
-        for marker in ("SCENE DIRECTION", "LAST TIME", "SAID BEFORE", "CURRENT SCENE"):
-            idx = system_text.upper().find(marker)
-            if idx != -1:
-                seg = system_text[idx : idx + 220].strip()
-                lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]
-                if len(lines) >= 2:
-                    hint = " / ".join(lines[1:3])
-                    return hint[:110]
-        return ""
+    def _extract_query_memory_tokens(recent_user_text: str) -> list[tuple[str, bool]]:
+        """Extract proper-noun / salient query tokens `(token_lower, is_ascii)` for `<0.5ms` lookup."""
+        if not recent_user_text:
+            return []
+        seen: set[str] = set()
+        tokens: list[tuple[str, bool]] = []
+
+        for m in _QUERY_ASCII_TOKEN_RE.finditer(recent_user_text):
+            raw = m.group(0).strip("-")
+            low = raw.lower()
+            if len(low) >= 3 and low not in _QUERY_ASCII_STOPWORDS and low not in seen:
+                seen.add(low)
+                tokens.append((low, True))
+
+        for m in _QUERY_KATAKANA_TOKEN_RE.finditer(recent_user_text):
+            tok = m.group(0)
+            if tok not in _QUERY_KATAKANA_STOPWORDS and tok not in seen:
+                seen.add(tok)
+                tokens.append((tok, False))
+
+        for m in _QUERY_KANJI_TOKEN_RE.finditer(recent_user_text):
+            tok = m.group(0)
+            if tok not in _QUERY_KANJI_STOPWORDS and tok not in seen:
+                seen.add(tok)
+                tokens.append((tok, False))
+
+        return tokens[:12]
 
     @staticmethod
-    def _resolve_voice_card(
+    def _is_memory_noise_line(line: str, line_low: str) -> bool:
+        if len(line) < 4:
+            return True
+        if any(noise in line_low for noise in _MEMORY_NOISE_PATTERNS):
+            return True
+        if _MEMORY_SECTION_HEADER_RE.match(line):
+            # Pure section heading (e.g. "LAST TIME (...):" or "EARLIER CONVERSATIONS (...):")
+            if line.endswith(":") or ":" not in line:
+                return True
+            # Heading followed only by parenthetical instruction
+            after_colon = line.split(":", 1)[1].strip()
+            if not after_colon or len(after_colon) < 8:
+                return True
+        return False
+
+    @staticmethod
+    def _clip_memory_line(line: str, matched_tokens: Sequence[str], max_len: int = 96) -> str:
+        clean = re.sub(r"\s+", " ", line).strip(" \t\r\n-*•—–")
+        if len(clean) <= max_len:
+            return clean
+        if matched_tokens:
+            low = clean.lower()
+            first_pos = -1
+            for tok in matched_tokens:
+                p = low.find(tok)
+                if p != -1 and (first_pos == -1 or p < first_pos):
+                    first_pos = p
+            if first_pos != -1 and first_pos > max_len - 20:
+                start = max(0, first_pos - 28)
+                end = min(len(clean), start + max_len)
+                prefix = "…" if start > 0 else ""
+                suffix = "…" if end < len(clean) else ""
+                return f"{prefix}{clean[start:end].strip()}{suffix}"
+        return clean[:max_len].rstrip() + "…"
+
+    @staticmethod
+    def _extract_memory_hint(system_text: str, recent_user_text: str = "", *, _sys_low: str | None = None) -> str:
+        """Query-aware `<0.5ms` reverse lookup + recent episode extractor (max 3 lines, <=220 chars)."""
+        if not system_text:
+            return ""
+        # Scope: character focus window + post-`HOW YOU TALK` tail (up to trailing common rules)
+        # Use a single lowercase pass to avoid redundant 40KB upper/lower allocations.
+        sys_low = _sys_low if _sys_low is not None else system_text.lower()
+        start = sys_low.find("who you are")
+        if start == -1:
+            start = sys_low.find("how you talk")
+        cut_start = max(0, start - 200) if start != -1 else 0
+        region = system_text[cut_start:]
+        region_low = sys_low[cut_start:]
+        if "rules" in region_low[-2500:]:
+            m_rules = _COMMON_RULES_TAIL_RE.search(region)
+            if m_rules:
+                region = region[: m_rules.start()]
+                region_low = region_low[: m_rules.start()]
+
+        query_tokens = PersonaBridge._extract_query_memory_tokens(recent_user_text)
+        # Fast pre-filter: only keep query tokens that actually occur somewhere in `region_low`
+        present_ascii: list[tuple[str, re.Pattern[str]]] = [
+            (tok, _compile_alnum_boundary_lower(tok))
+            for tok, is_asc in query_tokens
+            if is_asc and tok in region_low
+        ]
+        present_non_ascii = [tok for tok, is_asc in query_tokens if (not is_asc) and (tok in region_low)]
+
+        query_hits: list[tuple[int, int, int, str, list[str]]] = []
+        recent_events: list[tuple[int, int, str]] = []
+
+        # Track memory section spans using fast lowercase `find` (zero extra 40KB upper() allocation)
+        mem_section_starts: list[int] = []
+        for marker in ("last time", "said before", "earlier conversations", "scene direction", "current scene"):
+            p = region_low.find(marker)
+            while p != -1:
+                mem_section_starts.append(p)
+                p = region_low.find(marker, p + len(marker))
+        mem_section_starts.sort()
+
+        def _extract_line_at(pos: int) -> tuple[int, str]:
+            ls = region.rfind("\n", 0, pos) + 1
+            le = region.find("\n", pos)
+            if le == -1:
+                le = len(region)
+            return ls, region[ls:le].strip()
+
+        def _is_in_mem_section(line_start: int) -> bool:
+            for ms in mem_section_starts:
+                if ms <= line_start <= ms + 2400:
+                    return True
+            return False
+
+        # 1. Fast O(hits) query proper-noun reverse lookup via substring find
+        hit_lines: dict[int, tuple[str, list[str]]] = {}
+        for tok, pat in present_ascii:
+            pos = region_low.find(tok)
+            while pos != -1:
+                ls, ln = _extract_line_at(pos)
+                if ln and ls not in hit_lines:
+                    ln_low = ln.lower()
+                    if not PersonaBridge._is_memory_noise_line(ln, ln_low):
+                        matched: list[str] = []
+                        for t2, p2 in present_ascii:
+                            if t2 in ln_low and p2.search(ln_low):
+                                matched.append(t2)
+                        for t2 in present_non_ascii:
+                            if t2 in ln_low:
+                                matched.append(t2)
+                        if matched:
+                            hit_lines[ls] = (ln, matched)
+                pos = region_low.find(tok, pos + len(tok))
+                if len(hit_lines) >= 24:
+                    break
+
+        for tok in present_non_ascii:
+            pos = region_low.find(tok)
+            while pos != -1:
+                ls, ln = _extract_line_at(pos)
+                if ln and ls not in hit_lines:
+                    ln_low = ln.lower()
+                    if not PersonaBridge._is_memory_noise_line(ln, ln_low):
+                        matched = [t2 for t2 in present_non_ascii if t2 in ln_low]
+                        for t2, p2 in present_ascii:
+                            if t2 in ln_low and p2.search(ln_low):
+                                matched.append(t2)
+                        if matched:
+                            hit_lines[ls] = (ln, matched)
+                pos = region_low.find(tok, pos + len(tok))
+                if len(hit_lines) >= 24:
+                    break
+
+        for ls, (ln, matched) in hit_lines.items():
+            query_hits.append((len(matched), 1 if _is_in_mem_section(ls) else 0, ls, ln, matched))
+
+        selected: list[str] = []
+        seen_norms: set[str] = set()
+
+        # Priority 1: Query-matched lines (most matched tokens first, memory sections first, newer lines first)
+        query_hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        for _cnt, _in_mem, _ls, ln, matched in query_hits:
+            clipped = PersonaBridge._clip_memory_line(ln, matched, max_len=96)
+            norm = clipped.lower()
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                selected.append(clipped)
+            if len(selected) >= 3:
+                break
+
+        # Priority 2: Fill remaining slots from memory sections & recent sortie/loss hooks (only if < 3 lines)
+        if len(selected) < 3:
+            seen_ev_starts: set[int] = set(hit_lines.keys())
+            for ms in mem_section_starts:
+                seg = region[ms : ms + 1200]
+                offset = ms
+                for raw_ln in seg.splitlines():
+                    ln = raw_ln.strip()
+                    ls = offset
+                    offset += len(raw_ln) + 1
+                    if not ln or ls in seen_ev_starts:
+                        continue
+                    ln_low = ln.lower()
+                    if PersonaBridge._is_memory_noise_line(ln, ln_low):
+                        continue
+                    seen_ev_starts.add(ls)
+                    recent_events.append((2, ls, ln))
+                    if len(recent_events) >= 12:
+                        break
+
+            if len(recent_events) < 3:
+                # Scan last 8,000 chars for sortie/loss/memorial hooks
+                tail_offset = max(0, len(region) - 8000)
+                tail_seg = region[tail_offset:]
+                for m in _MEMORY_EVENT_HINT_RE.finditer(tail_seg):
+                    abs_pos = tail_offset + m.start()
+                    ls, ln = _extract_line_at(abs_pos)
+                    if not ln or ls in seen_ev_starts:
+                        continue
+                    ln_low = ln.lower()
+                    if PersonaBridge._is_memory_noise_line(ln, ln_low):
+                        continue
+                    seen_ev_starts.add(ls)
+                    recent_events.append((1, ls, ln))
+                    if len(recent_events) >= 12:
+                        break
+
+            recent_events.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _prio, _ls, ln in recent_events:
+                clipped = PersonaBridge._clip_memory_line(ln, (), max_len=88)
+                norm = clipped.lower()
+                if norm not in seen_norms:
+                    seen_norms.add(norm)
+                    selected.append(clipped)
+                if len(selected) >= 3:
+                    break
+
+        if not selected:
+            return ""
+
+        out_parts: list[str] = []
+        total_len = 0
+        for part in selected[:3]:
+            sep_len = 3 if out_parts else 0
+            rem = 220 - total_len - sep_len
+            if rem < 16:
+                break
+            if len(part) > rem:
+                part = part[: max(12, rem - 1)].rstrip() + "…"
+            out_parts.append(part)
+            total_len += sep_len + len(part)
+        return " / ".join(out_parts)[:220]
+
+    @staticmethod
+    def _resolve_voice_card_details(
         *,
         gender: str,
         personality_key: str,
@@ -706,8 +1380,8 @@ class PersonaBridge:
         intimacy_stage: int,
         romance_policy: str,
         rules: Mapping[str, Any] | None,
-    ) -> tuple[str, str, str, str]:
-        """Resolve (first_person, second_person, tone_directive, romance_directive) from rules or defaults."""
+    ) -> tuple[str, str, str, str, str, str]:
+        """Resolve `(fp, sp, tone_desc, romance_dir, override_role_label, override_speech_register)`."""
         card: dict[str, Any] = {}
         # 1. Default built-in card
         g_def = _DEFAULT_VOICE_PROFILES.get(gender, _DEFAULT_VOICE_PROFILES["neutral"])
@@ -725,17 +1399,17 @@ class PersonaBridge:
                         card.update(g_vp[personality_key])
 
             # 3. Override from rules["character_overrides"][character_name]
-            ov = rules.get("character_overrides")
-            if isinstance(ov, Mapping) and character_name:
-                cname_low = character_name.strip().lower()
-                for k, v in ov.items():
-                    if isinstance(v, Mapping) and (str(k).strip().lower() == cname_low or str(k).strip().lower() in cname_low):
-                        card.update(v)
-                        break
+            _ov_key, ov_entry = PersonaBridge._lookup_character_override_entry(character_name, rules)
+            if ov_entry is not None:
+                card.update(ov_entry)
 
         fp = str(card.get("first_person", "私"))
         sp = str(card.get("second_person", "あなた"))
         tone_desc = str(card.get("tone_desc", "自然な日本語の話し言葉"))
+        override_role_label = str(card.get("role_label", "") or "").strip()
+        override_speech_reg = str(card.get("speech_register", "") or "").strip().lower()
+        if override_speech_reg not in ("casual", "polite"):
+            override_speech_reg = ""
         # Note: Do not inject literal full-sentence examples into the compact 1.7B prompt,
         # as compact INT4 models tend to echo example lines verbatim instead of answering the user.
 
@@ -743,7 +1417,6 @@ class PersonaBridge:
         romance_dir = ""
         custom_rom = (rules or {}).get("romance_directives") if isinstance(rules, Mapping) else None
         if isinstance(custom_rom, Mapping):
-            # Support per-gender or stage-keyed directives
             g_rom = custom_rom.get(gender) if isinstance(custom_rom.get(gender), Mapping) else custom_rom
             if isinstance(g_rom, Mapping):
                 romance_dir = str(g_rom.get(str(intimacy_stage), "") or "")
@@ -789,6 +1462,27 @@ class PersonaBridge:
                 if intimacy_stage >= 2:
                     romance_dir = "相手との親しい関係性を大切に、温かく自然な距離感で会話すること。"
 
+        return fp, sp, tone_desc, romance_dir, override_role_label, override_speech_reg
+
+    @staticmethod
+    def _resolve_voice_card(
+        *,
+        gender: str,
+        personality_key: str,
+        character_name: str,
+        intimacy_stage: int,
+        romance_policy: str,
+        rules: Mapping[str, Any] | None,
+    ) -> tuple[str, str, str, str]:
+        """Backward-compatible wrapper returning `(first_person, second_person, tone_directive, romance_directive)`."""
+        fp, sp, tone_desc, romance_dir, _role_lbl, _speech_reg = PersonaBridge._resolve_voice_card_details(
+            gender=gender,
+            personality_key=personality_key,
+            character_name=character_name,
+            intimacy_stage=intimacy_stage,
+            romance_policy=romance_policy,
+            rules=rules,
+        )
         return fp, sp, tone_desc, romance_dir
 
     @staticmethod
@@ -838,7 +1532,10 @@ class PersonaBridge:
         """Distill arbitrary-length multilingual game system prompts into a crisp Japanese RP card."""
         t0 = time.perf_counter()
         raw_sys = str(system_text or "")
-        window = self._extract_profile_window(raw_sys)
+        raw_sys_low = raw_sys.lower()
+        window = self._extract_profile_window(raw_sys, _sys_low=raw_sys_low)
+        scopes = self._resolve_character_scopes(raw_sys, _sys_low=raw_sys_low)
+        focus_only, focus_plus_hooks, _used_focus = scopes
 
         recent_users: list[str] = []
         for m in reversed(messages):
@@ -850,13 +1547,14 @@ class PersonaBridge:
                     break
         recent_user_text = "\n".join(reversed(recent_users))
 
-        cname = self.extract_character_name(raw_sys, rules=rules)
-        gres = self.resolve_gender(raw_sys, character_name=cname, rules=rules)
-        role_lbl = self._match_role(window, rules)
-        pers_key, pers_lbl = self._match_personality(window, rules)
+        cname = self.extract_character_name(raw_sys, rules=rules, _precomputed_scopes=scopes, _sys_low=raw_sys_low)
+        gres = self.resolve_gender(raw_sys, character_name=cname, rules=rules, _precomputed_scopes=scopes)
+        role_lbl = self._match_role(focus_only, rules)
+        pers_key, pers_lbl = self._match_personality(focus_plus_hooks, rules)
 
-        # Refine generated / neutral characters from the game's authored Japanese opening assistant line
-        op_gender, op_pk, op_pl, speech_reg = self._infer_from_opening_assistant_line(messages)
+        # Refine generated / neutral characters from the game's authored Japanese opening assistant line.
+        # NEVER override an already-resolved Tier 1 / Tier 2 gender (`female` / `male`) with opening prose.
+        op_gender, op_pk, op_pl, op_speech_reg = self._infer_from_opening_assistant_line(messages)
         if gres.gender == "neutral" and op_gender in ("male", "female"):
             gres = GenderResolution(
                 gender=op_gender,
@@ -870,10 +1568,10 @@ class PersonaBridge:
         sits = self._match_situations(window, recent_user_text, rules)
         int_stage, int_lbl = self._detect_intimacy_stage(window, recent_user_text, rules)
         romance_policy = str((rules or {}).get("romance_policy", "standard")).strip().lower() if isinstance(rules, Mapping) else "standard"
-        mood_mode, mood_tags = self._detect_mood_tag_mode(raw_sys, rules)
-        mem_hint = self._extract_memory_hint(raw_sys)
+        mood_mode, mood_tags = self._detect_mood_tag_mode(window, rules)
+        mem_hint = self._extract_memory_hint(raw_sys, recent_user_text=recent_user_text, _sys_low=raw_sys_low)
 
-        fp, sp, tone_dir, rom_dir = self._resolve_voice_card(
+        fp, sp, tone_dir, rom_dir, override_role_lbl, override_speech_reg = self._resolve_voice_card_details(
             gender=gres.gender,
             personality_key=pers_key,
             character_name=cname,
@@ -881,6 +1579,23 @@ class PersonaBridge:
             romance_policy=romance_policy,
             rules=rules,
         )
+        if override_role_lbl:
+            role_lbl = override_role_lbl
+
+        # Determine final speech_register (gender-agnostic):
+        # 1. Explicit `character_overrides` / `voice_profiles` `speech_register`
+        # 2. Opening assistant line inference
+        # 3. Temperament fallback (hothead/joker/grim -> casual; nervous -> polite)
+        if override_speech_reg in ("casual", "polite"):
+            speech_reg = override_speech_reg
+        elif op_speech_reg in ("casual", "polite"):
+            speech_reg = op_speech_reg
+        elif pers_key in ("hothead", "joker", "grim"):
+            speech_reg = "casual"
+        elif pers_key == "nervous":
+            speech_reg = "polite"
+        else:
+            speech_reg = ""
 
         world_brief = str((rules or {}).get("world_brief_ja", "")).strip() if isinstance(rules, Mapping) else ""
         gender_ja = {"female": "女性", "male": "男性", "neutral": "性別中立（断定しない）"}[gres.gender]
@@ -897,13 +1612,15 @@ class PersonaBridge:
         id_parts.append(f"性格={pers_lbl}")
         lines.append("人物: " + " / ".join(id_parts))
         lines.append(f"一人称: 「{fp}」 / 相手の呼び方: 「{sp}」 / 口調: {tone_dir}")
-        if speech_reg == "casual" or (gres.gender == "male" and pers_key in ("hothead", "joker", "grim")):
-            lines.append("口調厳守: 敬語（です・ます・ごめんなさい）や堅苦しい表現は絶対禁止。必ず砕けたタメ口で短く話すこと。")
+        if speech_reg == "casual":
+            lines.append(
+                f"口調厳守: 敬語（です・ます・願います等）は禁止。一人称「{fp}」・呼称「{sp}」の自然なタメ口で短く話すこと。"
+            )
         lines.append(f"関係性: {int_lbl}")
         if sits:
             lines.append("今の状況: " + "・".join(sits))
         if mem_hint:
-            lines.append(f"直前の場面ヒント: {mem_hint}")
+            lines.append(f"直近の記憶・戦友・作戦メモ: {mem_hint}")
         if rom_dir:
             lines.append(rom_dir)
 

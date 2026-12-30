@@ -357,7 +357,7 @@ _STRAY_EN_PROSE_FALLBACK: dict[str, str] = {
     "enemy": "敵",
     "radio": "ラジオ",
     "news": "ニュース",
-    "pilot": "衛士",
+    "pilot": "パイロット",
     "sorry": "悪い",
     "thanks": "ありがとう",
 }
@@ -865,11 +865,17 @@ class RoleplayWorldEngine:
         user_query: str,
     ) -> dict[str, Any]:
         if hasattr(core_adapter, "generate_direct_chat"):
+            lora_br = getattr(core_adapter, "lora_bridge", None)
+            use_lora_gate = bool(
+                lora_br is not None
+                and hasattr(lora_br, "has_active_neural_lora")
+                and lora_br.has_active_neural_lora()
+            )
             out = core_adapter.generate_direct_chat(
                 messages=messages,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
-                cvec_phase_gate=False,
+                cvec_phase_gate=use_lora_gate,
                 token_callback=token_callback,
             )
             if isinstance(out, dict):
