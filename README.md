@@ -1,6 +1,6 @@
 [English](./README.md) | [日本語](./README.ja.md)
 
-# engram-kernel-ai (`v0.9.0` Public Beta)
+# engram-kernel-ai (`v0.10.0` Public Beta)
 
 **Minimal Core, Maximal Moddability.** — *Decouple reasoning from monolithic weights: run a sub-1GB microkernel on your laptop NPU (with automatic GPU/CPU fallback) and hot-swap pure-data `.aimod` cartridges for domain knowledge, live OCR/translation, and agent triage in `0.013 ms`.*
 
@@ -20,7 +20,7 @@ Monolithic LLMs bake fragile facts, languages, and personas into a single heavy 
 - **Pure-Data Security Boundary (`0` Executables)**: `AimodLoader.verify_pure_data_safety` strictly rejects executables/scripts (`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`), preventing code execution inside community mods.
 - **`0%` 3D-GPU NPU Residency**: Runs on the Intel AI Boost (48 TOPS) NPU while leaving your `Arc 140V` / dGPU completely free for games, video calls, or creative rendering.
 - **Automatic `NPU → GPU → CPU` Fallback**: No Copilot+ NPU? `SETUP-ENGRAM.bat` silently probes your hardware and automatically falls back from `NPU` to `GPU` to `CPU` on standard Windows PCs.
-- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.8.0` and `v0.9.0`).
+- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.8.0`, `v0.9.0`, and `v0.10.0`).
 
 ---
 
@@ -54,6 +54,7 @@ All numbers below are directly measured on real hardware across Stage 1–26 aud
 
 | Capability | Verified Result | Notes |
 | --- | --- | --- |
+| **Game Roleplay World Engine & Coexistence (`v0.10.0`)** | **`mod_kind: "roleplay_world"` · `0` VRAM** | Data-driven 3-tier `PersonaBridge` (`persona_rules.json`), tolerant Custom OpenAI-compatible path/key + `READY` probe fast-path, `--game-safe` / `START-ENGRAM-GAME.bat` (`NPU 28L -> Intel GPU 28L -> CPU 28L 4-6T BelowNormal`) |
 | **Frontline Agentic Triage & Tool Guard (`v0.9.0`)** | **`100.0%` (`36/36`) · `-77.8%` upstream calls** | 6-axis 108-turn real-NPU audit: `local_first` tool calling (`0` fabricated args, `3 ms` destructive hold), `model_roster.aimod` 4-worker routing, `0` offline guessing (`450.2 ms` median) |
 | **Pre-Crystallized `.aimod` Pure-NPU Grounded Q&A** | **`87.5%` (`21/24`)** | `2.86 MB` 36-topic pack, **`0` external LLM**, **`100%` (`6/6`)** hallucination guard, **`0.58 ms`** Shelf Auto-Recall (`83.3%`, `32.0 tok/s`), **`+4.4 MB`** RAM delta |
 | **On-Demand SSD Deep Vault (`30.5 GB` `Qwen4` `mmap`)** | **`0.0 MB` idle/evicted RAM** | 1-time cold extraction (`~3.46 GB` Private RAM, `--cpu-moe` Vulkan Hybrid) -> `.aimod` crystallization -> **`~0.51 s` TTFT** pure-NPU paraphrased recall; `3,584 MB` hard clamp & `0%` iGPU in 3D-game coexist mode |
@@ -69,6 +70,7 @@ All numbers below are directly measured on real hardware across Stage 1–26 aud
 
 ## Key Features
 
+- **Generic Roleplay World Engine, 3-Tier `PersonaBridge` & Game-Safe Coexistence (`v0.10.0`)**: Mount any pure-data `mod_kind: "roleplay_world"` `.aimod` cartridge with declarative `persona_rules.json` (3-tier gender/rank/tone/relationship distillation, sanitizer & anti-parroting/pronoun retry guard), tolerant Custom OpenAI-compatible client paths & optional API keys with an instant `READY` connection-probe fast-path, and `--game-safe` / `START-ENGRAM-GAME.bat` (`NPU 28L -> Intel GPU 28L -> CPU 28L 4-6T BelowNormal`) to keep 3D games smooth on both Copilot+ and standard gaming PCs.
 - **Frontline Agentic Receptionist, Local Tool Guard & `model_roster.aimod` (`100.0%` `36/36`, `-77.8%` Upstream Calls)**: `tools_triage_mode="local_first"` handles local read/write tool schemas directly on the 1.7B NPU with a 2-gate anti-fabrication & destructive-action `ASK_USER` guard (`0` invented file paths, `3 ms` destructive confirmation hold), routes heavy math/code/vision/security tasks dynamically across hot-swappable `model_roster.aimod` worker cards with `Tier3PIIScrubber`, and returns honest `ABSTAIN_CAPABILITY` explanations (`0` guessing) when offline.
 - **Pre-Crystallized `.aimod` Pure-NPU Grounded Synthesis (`87.5%` `21/24`, `0` External LLM)**: Mount a `2.86 MB` 36-topic pure-data knowledge pack (`+4.4 MB` RAM) to answer technical engineering questions directly on the 48 TOPS NPU with **`100%` (`6/6`)** out-of-cartridge hallucination blocking, **`0.58 ms`** Shelf Auto-Recall (`83.3%` at `32.0 tok/s`), and zero external inference server calls.
 - **On-Demand SSD Deep Vault (`30.5 GB` `Qwen4` `mmap` + `--cpu-moe` Vulkan Hybrid)**: Keep **`0.0 MB` idle/evicted RAM** until an unseen query arrives; run a 1-time cold extraction (`~3.46 GB` Private RAM), purify via `CJKPurityGate` (`0` Simplified-CN), crystallize into `.aimod`, and serve all subsequent paraphrased queries directly on the NPU at **`~0.51 s` TTFT** (automatic `3,584 MB` Win32 hard clamp & `0%` iGPU in 3D-game coexist mode).

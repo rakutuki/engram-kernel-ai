@@ -399,8 +399,11 @@ class SpeculativeTurboController:
             draft_loaded = True
             return props, False, True
 
-        # Enable zero-memory prompt_lookup capability so off <-> auto <-> prompt_lookup toggles in < 0.05 ms
-        if dev in ("NPU", "GPU", "CPU"):
+        # Enable zero-memory prompt_lookup capability:
+        # - On NPU: safe to pre-arm even in "off" mode so off <-> auto <-> prompt_lookup toggles in < 0.05 ms.
+        # - On CPU/GPU: OpenVINO GenAI PromptLookupImpl requires max_ngram_size & num_assistant_tokens on every
+        #   generate() call, so only enable prompt_lookup when speculative_mode is explicitly active.
+        if dev == "NPU" or (dev in ("GPU", "CPU") and norm_mode in ("auto", "prompt_lookup")):
             props["prompt_lookup"] = True
             pl_ready = True
         return props, pl_ready, draft_loaded

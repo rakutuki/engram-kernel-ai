@@ -163,6 +163,11 @@ from poc_a_router.openai_core_adapter import (
     make_http_health_probe,
 )
 from poc_a_router.pii_scrubber import Tier3PIIScrubber
+from poc_a_router.roleplay_engine import (
+    RoleplayWorldEngine,
+    detect_connection_test_probe,
+    is_roleplay_world_manifest,
+)
 from poc_a_router.setup_doctor import run_setup_doctor, run_setup_doctor_action
 from poc_a_router.studio_service import (
     StudioJobBusyError,
@@ -549,6 +554,7 @@ class ResidentKernelRuntime:
             g_store = None
         self._glossary = DynamicGlossaryEngine(store_path=g_store)
         self._translator = TranslationService(self._glossary)
+        self._roleplay_engine = RoleplayWorldEngine()
         self._hud_bus = HudEventBus(max_history=64)
         self._perception = ScreenPerceptionService()
         self._voice_io = VoiceIOService(hud_bus=self._hud_bus)
@@ -1264,18 +1270,112 @@ class ResidentKernelRuntime:
 
     def get_models_payload(self) -> dict[str, Any]:
         with self._lock:
+            created_ts = int(self._started_at)
+            items: list[dict[str, Any]] = [
+                {
+                    "id": self._model_id,
+                    "object": "model",
+                    "created": created_ts,
+                    "owned_by": "engram-kernel-ai",
+                    "device": self._device_label,
+                    "mod_kind": "core",
+                }
+            ]
+            seen_ids: set[str] = {self._model_id}
+
+            def _append_mod_models(mod_id: str, mod_path: Path, manifest: Mapping[str, Any]) -> None:
+                mk = str(manifest.get("mod_kind") or (manifest.get("conversation_meta") or {}).get("mod_kind") or "knowledge")
+                dname = str(manifest.get("display_name") or mod_id)
+                aliases: list[str] = []
+                raw_aliases = manifest.get("model_aliases")
+                if isinstance(raw_aliases, (list, tuple)):
+                    aliases.extend(str(a).strip() for a in raw_aliases if str(a).strip())
+                if is_roleplay_world_manifest(manifest):
+                    stem = mod_path.stem.strip()
+                    if stem and stem not in aliases:
+                        aliases.append(stem)
+                for candidate_id in (*aliases, mod_id):
+                    if candidate_id and candidate_id not in seen_ids:
+                        seen_ids.add(candidate_id)
+                        items.append(
+                            {
+                                "id": candidate_id,
+                                "object": "model",
+                                "created": created_ts,
+                                "owned_by": "engram-kernel-ai",
+                                "device": self._device_label,
+                                "mod_id": mod_id,
+                                "mod_kind": mk,
+                                "display_name": dname,
+                            }
+                        )
+
+            for mid in self._load_order:
+                reg = self._loader._registered.get(mid)
+                if reg is not None:
+                    _append_mod_models(mid, reg.root_dir, reg.manifest)
+
+            if self._mod_shelf is not None:
+                for entry in self._mod_shelf.catalog.entries.values():
+                    _append_mod_models(entry.mod_id, entry.path, entry.manifest)
+
             return {
                 "object": "list",
-                "data": [
-                    {
-                        "id": self._model_id,
-                        "object": "model",
-                        "created": int(self._started_at),
-                        "owned_by": "engram-kernel-ai",
-                        "device": self._device_label,
-                    }
-                ],
+                "data": items,
             }
+
+    def _matches_model_token(self, token: str, mod_id: str, mod_path: Path, manifest: Mapping[str, Any]) -> bool:
+        tok_low = token.strip().lower()
+        if not tok_low:
+            return False
+        if tok_low == mod_id.strip().lower():
+            return True
+        if tok_low == mod_path.stem.strip().lower():
+            return True
+        raw_aliases = manifest.get("model_aliases")
+        if isinstance(raw_aliases, (list, tuple)):
+            for a in raw_aliases:
+                if tok_low == str(a).strip().lower():
+                    return True
+        return False
+
+    def _resolve_roleplay_target_locked(
+        self,
+        requested_model: str | None,
+    ) -> tuple[str | None, Path | None, dict[str, Any] | None]:
+        """Resolve & auto-prioritize a `roleplay_world` `.aimod` from mounted mods or ModShelf."""
+        req = str(requested_model or "").strip()
+
+        # 1. Explicit model="<mod_id>" / alias resolution (mounted first, then ModShelf)
+        if req and req.lower() not in (self._model_id.lower(), "default", "local", "engram-local"):
+            for mid, reg in self._loader._registered.items():
+                if self._matches_model_token(req, mid, reg.root_dir, reg.manifest):
+                    if mid not in self._load_order or (self._load_order and self._load_order[0] != mid):
+                        new_order = tuple([mid, *[m for m in self._load_order if m != mid]])
+                        self._activate_locked(self._profile_name, self._persona_id, new_order)
+                    if is_roleplay_world_manifest(reg.manifest):
+                        return mid, reg.root_dir, reg.manifest
+                    return None, None, None
+
+            if self._mod_shelf is not None:
+                for entry in self._mod_shelf.catalog.entries.values():
+                    if self._matches_model_token(req, entry.mod_id, entry.path, entry.manifest):
+                        AimodLoader.verify_pure_data_safety(entry.path)
+                        if entry.mod_id not in self._loader._registered:
+                            self._loader.register_mod(entry.path)
+                        new_order = tuple([entry.mod_id, *[m for m in self._load_order if m != entry.mod_id]])
+                        self._activate_locked(self._profile_name, self._persona_id, new_order)
+                        reg_now = self._loader._registered.get(entry.mod_id)
+                        if reg_now is not None and is_roleplay_world_manifest(reg_now.manifest):
+                            return entry.mod_id, reg_now.root_dir, reg_now.manifest
+                        return None, None, None
+
+        # 2. Fallback: active mounted `roleplay_world` mod in current load_order
+        for mid in self._load_order:
+            reg = self._loader._registered.get(mid)
+            if reg is not None and is_roleplay_world_manifest(reg.manifest):
+                return mid, reg.root_dir, reg.manifest
+        return None, None, None
 
     def _any_mounted_db_contains_long_symbol_locked(self, long_syms: Sequence[str]) -> bool:
         """Fast SQLite FTS/LIKE check across all mounted L2 & overlay DBs for >=6-char symbols."""
@@ -1515,6 +1615,147 @@ class ResidentKernelRuntime:
         req_allow_upstream = payload.get("ek_allow_upstream", True)
         if not isinstance(req_allow_upstream, bool):
             req_allow_upstream = bool(req_allow_upstream)
+
+        # Stage-28 Fast-Path 1: Deterministic connection test probe (e.g. "Reply with the one word READY.")
+        probe_word = detect_connection_test_probe(messages)
+        if probe_word is not None:
+            ek_meta_probe = {
+                "action": ActionType.ANSWER.value,
+                "gateway_route": GatewayRoute.ROLEPLAY_WORLD.value,
+                "upstream_called": False,
+                "upstream_error": None,
+                "degraded": False,
+                "test_probe": True,
+                "turn_wall_ms": 0.1,
+                "profile": str(req_profile or self._profile_name),
+                "persona": str(req_persona or self._persona_id),
+            }
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": str(payload.get("model") or self._model_id),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": probe_word},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 1, "total_tokens": 1},
+                "ek_meta": ek_meta_probe,
+            }
+
+        # Stage-28 Fast-Path 2: `mod_kind: "roleplay_world"` NPC dialogue engine
+        # Bypasses PASSTHROUGH_COMPLEX and technical QA `<|ek_abstain|>` so long game system
+        # prompts stay 100% local via PersonaBridge + <2ms background lore injection.
+        with self._lock:
+            rp_mod_id, rp_mod_dir, rp_manifest = self._resolve_roleplay_target_locked(payload.get("model"))
+        if rp_mod_id is not None:
+            with self._scheduler.acquire(priority, label="roleplay_world") as lease:
+                cb_scope = (
+                    self._core.active_token_callback_scope(lambda _sub: not lease.should_abort()[0])
+                    if (priority == NPUPriority.P2_BACKGROUND and hasattr(self._core, "active_token_callback_scope"))
+                    else None
+                )
+                if cb_scope is not None:
+                    cb_scope.__enter__()
+                try:
+                    with self._lock:
+                        assert self._fsm is not None
+                        req_temp = payload.get("temperature")
+                        req_max_tok = payload.get("max_tokens")
+                        rp_res = self._roleplay_engine.run_turn(
+                            core_adapter=self._core,
+                            messages=messages,
+                            active_mod_id=rp_mod_id,
+                            mod_dir=rp_mod_dir,
+                            manifest=rp_manifest,
+                            dbs=self._fsm.readonly_l2_dbs,
+                            requested_temperature=float(req_temp) if req_temp is not None else None,
+                            requested_max_tokens=int(req_max_tok) if req_max_tok is not None else None,
+                        )
+                        self._stats.total_turns += 1
+                        if rp_res.lore_chunk_ids:
+                            self._stats.l2_chunk_hit_turns += 1
+                            self._stats.l2_chunks_used_total += len(rp_res.lore_chunk_ids)
+                        self._stats.last_turn_wall_ms = rp_res.turn_wall_ms
+                        self._stats.last_ttft_ms = rp_res.ttft_ms
+                        self._stats.last_tpot_ms = rp_res.tpot_ms
+                        self._stats.last_throughput_tok_s = rp_res.throughput_tok_s
+                        if rp_res.throughput_tok_s > 0.0:
+                            self._stats.throughput_sum_tok_s += rp_res.throughput_tok_s
+                            self._stats.throughput_samples += 1
+
+                        self._gateway_stats.record(
+                            route=GatewayRoute.ROLEPLAY_WORLD,
+                            upstream_called=False,
+                            pii_scrubbed=False,
+                            redacted_secret_count=0,
+                            query_chars=compute_messages_char_count(messages),
+                            answer_chars=len(rp_res.reply_text),
+                            tokens_generated=rp_res.tokens_generated,
+                        )
+                        persona_meta = rp_res.persona.to_meta_dict() if rp_res.persona is not None else {}
+                        ek_meta_rp = {
+                            "action": ActionType.ANSWER.value,
+                            "gateway_route": GatewayRoute.ROLEPLAY_WORLD.value,
+                            "upstream_called": False,
+                            "upstream_error": None,
+                            "degraded": False,
+                            "mod_kind": "roleplay_world",
+                            "roleplay_mod_id": rp_res.mod_id,
+                            "l2_chunks_used": list(rp_res.lore_chunk_ids),
+                            "lore_lookup_ms": rp_res.lore_lookup_ms,
+                            "turn_wall_ms": rp_res.turn_wall_ms,
+                            "ttft_ms": round(rp_res.ttft_ms, 2),
+                            "tpot_ms": round(rp_res.tpot_ms, 2),
+                            "throughput_tok_s": round(rp_res.throughput_tok_s, 2),
+                            "tokens_generated": rp_res.tokens_generated,
+                            "persona_meta": persona_meta,
+                            "sanitize_meta": rp_res.sanitize_meta,
+                            "retried_for_purity": rp_res.retried_for_purity,
+                            "cjk_clean": bool(rp_res.sanitize_meta.get("cjk_clean", True)),
+                            "epistemic_guardrail_triggered": False,
+                            "profile": str(req_profile or self._profile_name),
+                            "persona": str(req_persona or self._persona_id),
+                            "priority": priority.label,
+                            "scheduler_wait_ms": round(lease.wait_ms, 2),
+                            "preempted": lease.is_preempted,
+                        }
+                        self._turn_seq += 1
+                        self._telemetry_ring.append(
+                            {
+                                "turn_id": self._turn_seq,
+                                "timestamp": round(time.time(), 3),
+                                "query_preview": extract_last_user_query(messages)[:240],
+                                "answer_preview": rp_res.reply_text[:360],
+                                "active_mods": list(self._load_order),
+                                **ek_meta_rp,
+                            }
+                        )
+                        return {
+                            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                            "object": "chat.completion",
+                            "created": int(time.time()),
+                            "model": str(payload.get("model") or rp_res.mod_id),
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": rp_res.reply_text},
+                                    "finish_reason": "preempted" if lease.is_preempted else "stop",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 0,
+                                "completion_tokens": rp_res.tokens_generated,
+                                "total_tokens": rp_res.tokens_generated,
+                            },
+                            "ek_meta": ek_meta_rp,
+                        }
+                finally:
+                    if cb_scope is not None:
+                        cb_scope.__exit__(None, None, None)
 
         # Stage-10/11: 0-token (<0.5 ms) HarnessPassthroughGuard BEFORE any LLM inference.
         # In pure Embedded Fixed Mode (no ModShelf & no upstream_url), non-tool prompts bypass
@@ -4947,9 +5188,17 @@ class ResidentMicroDaemonServer:
                     raise ValueError("JSON request body must be an object")
                 return parsed
 
+            def do_OPTIONS(self) -> None:
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Engram-Priority")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_GET(self) -> None:
                 parsed = urlsplit(self.path)
-                path = parsed.path
+                path = parsed.path.rstrip("/") or "/"
                 qs = parse_qs(parsed.query)
                 if path in ("/", "/ui"):
                     if not _COCKPIT_HTML_PATH.is_file():
@@ -4957,7 +5206,7 @@ class ResidentMicroDaemonServer:
                         return
                     self._send_html(200, _COCKPIT_HTML_PATH.read_bytes())
                     return
-                if path in ("/health", "/v1/status"):
+                if path in ("/health", "/v1/status", "/status"):
                     self._send_json(200, server_ref.get_lifecycle_status())
                     return
                 if path == "/v1/ui/prefs":
@@ -4967,7 +5216,7 @@ class ResidentMicroDaemonServer:
                 if rt is None:
                     self._send_json(503, server_ref._not_ready_payload(), extra_headers={"Retry-After": "2"})
                     return
-                if path == "/v1/models":
+                if path in ("/v1/models", "/models"):
                     self._send_json(200, rt.get_models_payload())
                     return
                 if path == "/v1/mods/shelf":
@@ -5137,7 +5386,7 @@ class ResidentMicroDaemonServer:
                 self._send_json(404, {"error": "not_found", "path": path})
 
             def do_POST(self) -> None:
-                path = urlsplit(self.path).path
+                path = urlsplit(self.path).path.rstrip("/") or "/"
                 if (
                     path in (
                         "/v1/core/switch_profile",
@@ -5373,7 +5622,7 @@ class ResidentMicroDaemonServer:
                         )
                         self._send_json(200, resp)
                         return
-                    if path == "/v1/chat/completions":
+                    if path in ("/v1/chat/completions", "/chat/completions"):
                         resp = rt.handle_chat_completion(
                             body,
                             header_priority=self.headers.get("X-Engram-Priority"),

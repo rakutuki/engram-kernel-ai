@@ -378,7 +378,7 @@ curl.exe -s -X POST http://127.0.0.1:18080/v1/vault/evict -H "Content-Type: appl
 
 リポジトリには検証済みの以下 7 カートリッジ＋自動結晶化オーバーレイが標準用意されています。レシピ作成時の手本として `poc/studio_recipes/*.json` も参照してください。
 
-1. **`persona_tactical_navigator.aimod`**（Slot-A `base_lang` + 知識ハイブリッド）：架空戦術機 `TSF-Valkyrie Mk-IV` 仕様（`.egm`/`.db`）＋戦術ナビゲーター口調 LoRA/CVec。
+1. **`persona_tactical_navigator.aimod`**（Slot-A `base_lang` + 知識ハイブリッド）：架空機動ユニット `TSF-Valkyrie Mk-IV` 仕様（`.egm`/`.db`）＋戦術ナビゲーター口調 LoRA/CVec。
 2. **`persona_warm_partner.aimod`**（Slot-A `base_lang`）：硬い官僚調を排した自然な日本語技術パートナー口調 LoRA/CVec。
 3. **`skill_structured_analyst.aimod`**（Slot-B `domain`）：回答を「■ 要点 / Root-Cause」「■ トレードオフ / Trade-off」「■ 検証チェックリスト（`- [ ]`）」へ構造化するドメインスキル LoRA/CVec（Slot-A 人格と同時装着可能）。
 4. **`skill_translate_ja_en.aimod`**（Slot-B `domain`）：前置きゼロ・UI プレースホルダ（`{0}`, `%s`, `%d`）100% 保持の双方向日⇄英高速翻訳 LoRA/CVec（単体クリーン翻訳にも、Slot-A 相棒口調との同時装着にも両対応）。

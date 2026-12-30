@@ -15,7 +15,9 @@ Hard Invariants:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import sys
 import threading
 import time
@@ -266,6 +268,153 @@ def filter_ov_config_for_device(ov_config: Mapping[str, Any] | None, resolved_de
             continue
         filtered[k] = v
     return filtered
+
+
+# ---------------------------------------------------------------------------
+# Stage-28: Generic `--game-safe` Hardware Coexistence Profile
+# ---------------------------------------------------------------------------
+
+_WINDOWS_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+@dataclass(frozen=True)
+class GameSafePlan:
+    """Hardware-aware game coexistence launch plan (`NPU -> Intel GPU -> CPU-Slim`)."""
+
+    requested_device: str
+    resolved_device: str
+    device_full_name: str
+    core_profile: str  # "balanced" (28L) | "ultra-slim" (24L)
+    inference_num_threads: int | None
+    extra_ov_properties: dict[str, Any]
+    apply_below_normal_priority: bool
+    prefer_cpu_slim: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requested_device": self.requested_device,
+            "resolved_device": self.resolved_device,
+            "device_full_name": self.device_full_name,
+            "core_profile": self.core_profile,
+            "inference_num_threads": self.inference_num_threads,
+            "extra_ov_properties": dict(self.extra_ov_properties),
+            "apply_below_normal_priority": bool(self.apply_below_normal_priority),
+            "prefer_cpu_slim": bool(self.prefer_cpu_slim),
+            "reason": self.reason,
+        }
+
+
+def compute_game_safe_cpu_threads(cpu_count: int | None = None) -> int:
+    """Compute game-safe CPU inference threads (`4` on 6-8 cores, `4-6` on 12-24 cores) with BelowNormal active."""
+    cores = int(cpu_count) if cpu_count is not None else int(os.cpu_count() or 4)
+    if cores >= 6:
+        return max(2, min(6, max(4, cores // 2)))
+    return max(2, cores // 2)
+
+
+def resolve_game_safe_profile(
+    requested_device: str = "auto",
+    *,
+    prefer_cpu_slim: bool = False,
+    strict_device: bool = False,
+    available_devices: Sequence[str] | None = None,
+    device_names: Mapping[str, str] | None = None,
+    cpu_count: int | None = None,
+    force_refresh: bool = False,
+) -> GameSafePlan:
+    """Resolve optimal `--game-safe` device, core profile (`balanced`/`ultra-slim`), and CPU cap.
+
+    Policy:
+    - NPU detected (and requested is auto/NPU): `NPU` + `balanced` (28L INT4, 0% GPU/CPU hit).
+    - No NPU + Intel GPU detected (unless `--prefer-cpu-slim`): `GPU` + `balanced` (28L INT4).
+    - CPU default fallback (non-NPU discrete GPU PCs or `--ov-device CPU` with `prefer_cpu_slim=False`):
+      `CPU` + `balanced` (28L 1.7B INT4) + `4-6` threads (`INFERENCE_NUM_THREADS`) + `BelowNormal` priority.
+    - Explicit `--prefer-cpu-slim` (`prefer_cpu_slim=True`, low-RAM PCs):
+      `CPU` + `ultra-slim` (24L INT4) + `4-6` threads + `BelowNormal` priority.
+    """
+    res = resolve_openvino_device(
+        requested_device,
+        strict_device=strict_device,
+        available_devices=available_devices,
+        device_names=device_names,
+        force_refresh=force_refresh,
+    )
+    resolved = res.resolved_device
+    full_name = res.device_full_name
+
+    # If user explicitly asked for --prefer-cpu-slim and we landed on GPU (non-NPU), shift to CPU-Slim
+    if prefer_cpu_slim and resolved.upper().startswith("GPU"):
+        cpu_res = resolve_openvino_device(
+            "CPU",
+            strict_device=False,
+            available_devices=available_devices if available_devices is not None else res.available_devices,
+            device_names=device_names,
+            force_refresh=False,
+        )
+        resolved = cpu_res.resolved_device
+        full_name = cpu_res.device_full_name
+
+    dev_up = resolved.upper()
+    if dev_up.startswith("NPU"):
+        return GameSafePlan(
+            requested_device=res.requested_device,
+            resolved_device=resolved,
+            device_full_name=full_name,
+            core_profile="balanced",
+            inference_num_threads=None,
+            extra_ov_properties={},
+            apply_below_normal_priority=False,
+            prefer_cpu_slim=bool(prefer_cpu_slim),
+            reason="NPU resident mode (28L balanced INT4; 0% 3D GPU / CPU contention)",
+        )
+
+    if dev_up.startswith("GPU"):
+        return GameSafePlan(
+            requested_device=res.requested_device,
+            resolved_device=resolved,
+            device_full_name=full_name,
+            core_profile="balanced",
+            inference_num_threads=None,
+            extra_ov_properties={},
+            apply_below_normal_priority=False,
+            prefer_cpu_slim=bool(prefer_cpu_slim),
+            reason="Intel GPU fallback mode (28L balanced INT4; use --prefer-cpu-slim to free iGPU)",
+        )
+
+    threads = compute_game_safe_cpu_threads(cpu_count)
+    cpu_profile = "ultra-slim" if prefer_cpu_slim else "balanced"
+    profile_desc = "24L ultra-slim INT4" if prefer_cpu_slim else "28L balanced INT4"
+    return GameSafePlan(
+        requested_device=res.requested_device,
+        resolved_device=resolved,
+        device_full_name=full_name,
+        core_profile=cpu_profile,
+        inference_num_threads=threads,
+        extra_ov_properties={
+            "INFERENCE_NUM_THREADS": threads,
+            "PERFORMANCE_HINT": "LATENCY",
+        },
+        apply_below_normal_priority=True,
+        prefer_cpu_slim=bool(prefer_cpu_slim),
+        reason=(
+            f"CPU game-safe fallback ({profile_desc}, INFERENCE_NUM_THREADS={threads}, "
+            "BelowNormal process priority)"
+        ),
+    )
+
+
+def apply_below_normal_process_priority() -> bool:
+    """Lower current process scheduling priority to BelowNormal on Windows (protects game FPS)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = k32.GetCurrentProcess()
+        ok = bool(k32.SetPriorityClass(handle, _WINDOWS_BELOW_NORMAL_PRIORITY_CLASS))
+        return ok
+    except Exception:
+        return False
 
 
 def main(argv: Sequence[str] | None = None) -> int:

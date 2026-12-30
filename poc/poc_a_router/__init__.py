@@ -62,6 +62,25 @@ from .openai_core_adapter import (
     make_http_health_probe,
     strip_think_tags,
 )
+from .device_resolver import (
+    GameSafePlan,
+    apply_below_normal_process_priority,
+    compute_game_safe_cpu_threads,
+    resolve_game_safe_profile,
+)
+from .persona_bridge import (
+    DistilledPersona,
+    GenderResolution,
+    PersonaBridge,
+    load_persona_rules,
+)
+from .roleplay_engine import (
+    RoleplayTurnResult,
+    RoleplayWorldEngine,
+    detect_connection_test_probe,
+    is_roleplay_world_manifest,
+    sanitize_roleplay_reply,
+)
 from .pii_scrubber import ScrubSession, Tier3PIIScrubber
 
 __all__ = [
@@ -118,4 +137,17 @@ __all__ = [
     "card_to_roster_dict",
     "load_model_roster_aimod",
     "sync_matcher_from_roster_aimod",
+    "GameSafePlan",
+    "compute_game_safe_cpu_threads",
+    "resolve_game_safe_profile",
+    "apply_below_normal_process_priority",
+    "GenderResolution",
+    "DistilledPersona",
+    "PersonaBridge",
+    "load_persona_rules",
+    "RoleplayTurnResult",
+    "RoleplayWorldEngine",
+    "is_roleplay_world_manifest",
+    "detect_connection_test_probe",
+    "sanitize_roleplay_reply",
 ]

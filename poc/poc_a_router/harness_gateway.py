@@ -94,6 +94,7 @@ class GatewayRoute(str, Enum):
     LOCAL_DIRECT = "LOCAL_DIRECT"
     SHELF_RECALLED = "SHELF_RECALLED"
     CRYSTALLIZED_HIT = "CRYSTALLIZED_HIT"
+    ROLEPLAY_WORLD = "ROLEPLAY_WORLD"
     LOCAL_TOOL_CALL = "LOCAL_TOOL_CALL"
     LOCAL_ASK_USER = "LOCAL_ASK_USER"
     DELEGATED_UPSTREAM = "DELEGATED_UPSTREAM"
@@ -108,6 +109,7 @@ LOCAL_OFFLOAD_ROUTES: frozenset[GatewayRoute] = frozenset(
         GatewayRoute.LOCAL_DIRECT,
         GatewayRoute.SHELF_RECALLED,
         GatewayRoute.CRYSTALLIZED_HIT,
+        GatewayRoute.ROLEPLAY_WORLD,
         GatewayRoute.LOCAL_TOOL_CALL,
         GatewayRoute.LOCAL_ASK_USER,
     }
