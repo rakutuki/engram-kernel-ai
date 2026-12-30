@@ -340,13 +340,81 @@ def _normalize_for_overlap(text: str) -> str:
     return _NORMALIZE_PUNCT_RE.sub("", str(text or "")).lower()
 
 
+_UNQUOTED_NARRATION_SENT_RE = re.compile(
+    r"(?:ながら|そうに|静かに|小さく|優しく|軽く|少し|そっと|目を伏せ|肩をすくめ|視線を|ため息を|苦笑し|微笑み)"
+    r"[^。！？!?]{0,24}(?:言う|言った|呟く|呟いた|囁く|囁いた|答える|答えた|笑う|笑った|尋ねる|尋ねた|微笑む|微笑んだ|頷く|頷いた|うなずく)[。！？!?]?$"
+)
+_STRAY_EN_WORD_RE = re.compile(r"(?<![A-Za-z0-9_/\-])([a-z]{3,14})(?![A-Za-z0-9_/\-])")
+_STRAY_EN_PROSE_FALLBACK: dict[str, str] = {
+    "war": "戦争",
+    "battle": "戦闘",
+    "fight": "戦い",
+    "home": "故郷",
+    "peace": "平和",
+    "future": "未来",
+    "mission": "任務",
+    "sortie": "出撃",
+    "enemy": "敵",
+    "radio": "ラジオ",
+    "news": "ニュース",
+    "pilot": "衛士",
+    "sorry": "悪い",
+    "thanks": "ありがとう",
+}
+_POLITE_DRIFT_RE = re.compile(
+    r"(?:ごめんなさい|申し訳ありません|ございます|しなければなりません|なりません|ましょう[。！？!?]?$|しなさい[。！？!?]?$|でしょう[。！？!?]?$|ましたね[。！？!?]?$|ますね[。！？!?]?$|ですね[。！？!?]?$|ですよ[。！？!?]?$|ものです[。！？!?]?$|願いです[。！？!?]?$|今宵)"
+)
+_MALE_FEMININE_END_RE = re.compile(r"(?:ないわ|だわ|あるわ|するわ|いるわ|かしら|なのよ|わよ|わね)[。！？!?]?$")
+
+
+def _strip_unquoted_narration_sentences(body: str) -> tuple[str, bool]:
+    """Drop unquoted third-person stage-direction sentences such as `少し寂しそうに言う。`."""
+    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(body) if s.strip()]
+    if not sents:
+        return body, False
+    kept: list[str] = []
+    removed = False
+    for s in sents:
+        if _UNQUOTED_NARRATION_SENT_RE.search(s):
+            removed = True
+            continue
+        kept.append(s)
+    if removed and kept:
+        return "".join(kept).strip(), True
+    return body, False
+
+
+def _find_stray_english_words(body: str) -> list[str]:
+    """Find stray lowercase English prose words (e.g. `war`, `battle`) mixed into Japanese speech."""
+    hits: list[str] = []
+    for m in _STRAY_EN_WORD_RE.finditer(body):
+        w = m.group(1)
+        if w in ("neutral", "happy", "shy", "sad", "annoyed", "surprised", "serious"):
+            continue
+        hits.append(w)
+    return hits
+
+
+def _is_casual_register_persona(persona: DistilledPersona) -> bool:
+    """Return True when the persona expects casual Japanese speech (タメ口) rather than polite です/ます."""
+    if getattr(persona, "speech_register", "") == "casual":
+        return True
+    if getattr(persona, "speech_register", "") == "polite":
+        return False
+    if persona.gender == "male" and persona.personality_key in ("hothead", "joker", "grim", "default"):
+        return True
+    if persona.gender == "female" and persona.personality_key in ("hothead", "joker"):
+        return True
+    return False
+
+
 def _needs_quality_retry(
     body: str,
     user_query: str,
     persona: DistilledPersona,
     prev_assistant_replies: Sequence[str] = (),
 ) -> tuple[bool, str]:
-    """Detect self-repetition loops, parroting, pronoun contamination, hostile hallucinations, or degenerate stubs."""
+    """Detect self-repetition loops, parroting, stray English, register drift, pronoun contamination, or stubs."""
     text = _LEADING_TAG_RE.sub("", str(body or "")).strip()
     query = str(user_query or "").strip()
 
@@ -368,6 +436,17 @@ def _needs_quality_retry(
                 denom = min(len(g_b_self), len(g_p))
                 if denom > 0 and (len(g_b_self & g_p) / denom) >= 0.45:
                     return True, "self_repetition:trigram_overlap"
+
+    # 0.5 Stray English prose word mixed into Japanese (e.g. "今 war の終わりには")
+    if _find_stray_english_words(text):
+        return True, "english_word_leak"
+
+    # 0.6 Polite / essay register drift on a clearly casual character (e.g. hothead rival speaking です/ます)
+    if _is_casual_register_persona(persona) and _POLITE_DRIFT_RE.search(text):
+        return True, "register_drift:polite_on_casual"
+    # 0.7 Feminine sentence-ending leak on a male character (e.g. "ないわ。")
+    if persona.gender == "male" and _MALE_FEMININE_END_RE.search(text):
+        return True, "register_drift:feminine_on_male"
 
     # 1. Prompt-tail / substring parroting
     norm_query = _normalize_for_overlap(query)
@@ -416,6 +495,17 @@ def _build_quality_retry_hint(reason: str, persona: DistilledPersona, user_query
             f"\n【再生成指示】直前と同じセリフ・同じ言い回しを絶対に繰り返すな。"
             f"相手は今「{q_snip}」と尋ねている。この話題に直接かつ具体的に答える新しいセリフを、"
             f"一人称「{fp}」・呼称「{sp}」で1〜2文（30〜110字）だけ返せ。"
+        )
+    if reason == "english_word_leak":
+        return (
+            f"\n【再生成指示】英単語（war 等）を1語も混ぜず、すべて自然な日本語の話し言葉だけで"
+            f"「{q_snip}」に1〜2文（30〜100字）で答えろ。"
+        )
+    if reason.startswith("register_drift"):
+        return (
+            f"\n【再生成指示】敬語（です・ます・ません・ごめんなさい）や堅苦しい解説口調は絶対禁止。"
+            f"必ず一人称「{fp}」・相手「{sp}」の砕けたタメ口（『〜だ』『〜だぜ』『〜だろ』『〜な』）で、"
+            f"「{q_snip}」に1〜2文（30〜95字）のセリフだけで答えろ。"
         )
     if reason.startswith("parroting"):
         return (
@@ -489,11 +579,19 @@ def sanitize_roleplay_reply(
 
     # Extract only spoken spans when mixed with third-person narration bridges (BEFORE stripping brackets)
     body, narration_detected = _extract_spoken_from_quoted_narration(body)
+    body, unquoted_narr = _strip_unquoted_narration_sentences(body)
+    if unquoted_narr:
+        narration_detected = True
 
     # Strip outer ASCII quotes and all remaining stray/unmatched Japanese quotation brackets
     if len(body) >= 4 and body[0] == '"' and body[-1] == '"':
         body = body[1:-1].strip()
     body = body.replace("「", "").replace("」", "").strip()
+
+    # Deterministic cleanup of stray lowercase English prose words (e.g. "今 war の終わりには")
+    for en_w, ja_w in _STRAY_EN_PROSE_FALLBACK.items():
+        if re.search(rf"(?<![A-Za-z0-9_/\-]){re.escape(en_w)}(?![A-Za-z0-9_/\-])", body):
+            body = re.sub(rf"\s*(?<![A-Za-z0-9_/\-]){re.escape(en_w)}(?![A-Za-z0-9_/\-])\s*", ja_w, body)
 
     # CJK purity audit & deterministic scrub
     cjk_before = audit_cjk_purity(body, target_lang="ja")
@@ -621,13 +719,24 @@ class RoleplayWorldEngine:
         if not dbs:
             return [], [], 0.0
 
+        # Search strictly from `user_query` (without appending generic `role_label`) and require
+        # at least one real content-token overlap so casual greetings never pull unrelated lore.
+        q_clean = user_query.strip()
+        if not q_clean:
+            return [], [], round((time.perf_counter() - t0) * 1000.0, 3)
+
+        # Extract meaningful 2+ char CJK/ASCII content tokens from user_query (100% game-agnostic)
+        q_tokens = [
+            tok.lower()
+            for tok in re.findall(r"[A-Za-z0-9\-]{3,}|[ァ-ヶー]{2,}|[一-龥]{2,}", q_clean)
+            if tok not in ("調子", "本当", "今夜", "今日", "明日", "昨日", "最近", "元気", "大丈夫", "気持ち")
+        ]
+        if not q_tokens:
+            return [], [], round((time.perf_counter() - t0) * 1000.0, 3)
+
         # Prioritize the active roleplay_world DB first
         ordered_dbs = sorted(dbs, key=lambda d: (0 if d.mod_id == target_mod_id else 1))
-        search_terms = user_query.strip()
-        if persona.situation_tags:
-            search_terms = f"{search_terms} {' '.join(persona.situation_tags[:2])}".strip()
-        if persona.role_label:
-            search_terms = f"{search_terms} {persona.role_label}".strip()
+        search_terms = q_clean
         q_vec = HashedCharNgramEncoder256()(search_terms[:32], search_terms) if search_terms else None
 
         snippets: list[str] = []
@@ -678,6 +787,9 @@ class RoleplayWorldEngine:
 
             for hit in hits:
                 if hit.chunk_id in seen_ids:
+                    continue
+                hay_low = f"{hit.title or ''} {hit.content or ''}".lower()
+                if not any(tok in hay_low for tok in q_tokens):
                     continue
                 seen_ids.add(hit.chunk_id)
                 title = str(hit.title or "").strip()

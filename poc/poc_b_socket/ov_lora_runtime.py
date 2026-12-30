@@ -407,9 +407,9 @@ class OpenVINOLoRARuntimeBridge:
             gen_cfg.do_sample = True
             gen_cfg.temperature = float(tokens.temperature)
             if hasattr(gen_cfg, "top_p"):
-                gen_cfg.top_p = 0.85
+                gen_cfg.top_p = 0.80
             if hasattr(gen_cfg, "top_k"):
-                gen_cfg.top_k = 30
+                gen_cfg.top_k = 24
             if hasattr(gen_cfg, "rng_seed"):
                 gen_cfg.rng_seed = _random.SystemRandom().randint(1, 2**31 - 1)
         eff_rep = max(float(tokens.repetition_penalty), 1.15) if tokens.temperature > 0.0 else float(tokens.repetition_penalty)

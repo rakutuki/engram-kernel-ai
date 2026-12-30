@@ -241,6 +241,22 @@ _MOOD_TAG_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _MOOD_BRACKET_RE = re.compile(r"\[([a-z]{3,14})\]")
+_OPENING_MALE_CUES_RE = re.compile(
+    r"(?:俺|僕|お前|抜いてやる|見てろ|任せろ|やるぜ|いくぞ|行くぞ|負けねぇ|じゃねぇ|ねえぞ|だぜ|だろ[。！？!?]?$|ぞ[。！？!?]$|ろよ[。！？!?]?$)"
+)
+_OPENING_FEMALE_CUES_RE = re.compile(
+    r"(?:あたし|あたい|わよ[。！？!?]?$|わね[。！？!?]?$|だわ[。！？!?]?$|かしら[。！？!?]?$|でしょ[。！？!?]?$|なのよ[。！？!?]?$)"
+)
+_OPENING_POLITE_RE = re.compile(r"(?:です|ます|ません|でしょう|ございます|ください)[。！？!?]?$")
+_OPENING_CASUAL_RE = re.compile(
+    r"(?:だぜ|だろ|だぞ|だよ|だな|だね|だわ|やる|見てろ|任せろ|ろよ|しろ|なよ|ぞ|ぜ|じゃん|でしょ|かよ|かな)[。！？!?]?$"
+)
+_OPENING_PERSONALITY_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("hothead", "熱血・勝気で真っ直ぐ", re.compile(r"(?:抜いてやる|見てろ|負けねぇ|負けない|勝負|やってやる|任せろ|ぶっ潰|燃えて)")),
+    ("joker", "軽口好きで明るく気さく", re.compile(r"(?:はは|ふふ|冗談|コーヒー|気楽|面白い)")),
+    ("grim", "寡黙で現実的、内に強い覚悟を秘める", re.compile(r"(?:無駄死|油断|生き残|覚悟|……)")),
+    ("steady", "落ち着いていて頼もしい", re.compile(r"(?:お疲れ|落ち着|確認|休めたか|準備)")),
+)
 
 _NON_NAME_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -290,6 +306,7 @@ class DistilledPersona:
     distilled_system_ja: str
     source_chars: int
     elapsed_ms: float
+    speech_register: str = ""  # "casual" | "polite" | ""
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {
@@ -303,6 +320,7 @@ class DistilledPersona:
             "intimacy_label": self.intimacy_label,
             "romance_policy": self.romance_policy,
             "first_person": self.first_person,
+            "speech_register": self.speech_register,
             "mood_tag_mode": self.mood_tag_mode,
             "source_chars": self.source_chars,
             "distilled_chars": len(self.distilled_system_ja),
@@ -773,6 +791,43 @@ class PersonaBridge:
 
         return fp, sp, tone_desc, romance_dir
 
+    @staticmethod
+    def _infer_from_opening_assistant_line(
+        messages: Sequence[Mapping[str, Any]],
+    ) -> tuple[str | None, str, str, str]:
+        """Infer `(gender, personality_key, personality_label, speech_register)` from the game's authored Japanese opening line."""
+        opening = ""
+        for m in messages:
+            if str(m.get("role", "")).lower() == "assistant":
+                c = m.get("content", "")
+                if isinstance(c, str) and c.strip():
+                    opening = re.sub(r"^\s*\[[a-z]{3,14}\]\s*", "", c.strip(), flags=re.IGNORECASE).strip()
+                    break
+        if not opening or len(opening) > 180:
+            return None, "", "", ""
+
+        # Gender cues from Japanese opening speech
+        inferred_gender: str | None = None
+        has_m = bool(_OPENING_MALE_CUES_RE.search(opening))
+        has_f = bool(_OPENING_FEMALE_CUES_RE.search(opening))
+        if has_m and not has_f:
+            inferred_gender = "male"
+        elif has_f and not has_m:
+            inferred_gender = "female"
+
+        # Personality cues from opening speech
+        inferred_pk, inferred_pl = "", ""
+        for pk, pl, pat in _OPENING_PERSONALITY_PATTERNS:
+            if pat.search(opening):
+                inferred_pk, inferred_pl = pk, pl
+                break
+
+        # Politeness register (casual タメ口 vs polite です/ます)
+        has_polite = bool(_OPENING_POLITE_RE.search(opening))
+        has_casual = bool(_OPENING_CASUAL_RE.search(opening)) or has_m or has_f
+        speech_reg = "casual" if (has_casual and not has_polite) else ("polite" if has_polite and not has_casual else "")
+        return inferred_gender, inferred_pk, inferred_pl, speech_reg
+
     def distill(
         self,
         system_text: str,
@@ -799,6 +854,19 @@ class PersonaBridge:
         gres = self.resolve_gender(raw_sys, character_name=cname, rules=rules)
         role_lbl = self._match_role(window, rules)
         pers_key, pers_lbl = self._match_personality(window, rules)
+
+        # Refine generated / neutral characters from the game's authored Japanese opening assistant line
+        op_gender, op_pk, op_pl, speech_reg = self._infer_from_opening_assistant_line(messages)
+        if gres.gender == "neutral" and op_gender in ("male", "female"):
+            gres = GenderResolution(
+                gender=op_gender,
+                tier=2,
+                confidence=0.82,
+                evidence=f"opening_ja_speech:{op_gender}",
+            )
+        if pers_key == "default" and op_pk:
+            pers_key, pers_lbl = op_pk, op_pl
+
         sits = self._match_situations(window, recent_user_text, rules)
         int_stage, int_lbl = self._detect_intimacy_stage(window, recent_user_text, rules)
         romance_policy = str((rules or {}).get("romance_policy", "standard")).strip().lower() if isinstance(rules, Mapping) else "standard"
@@ -829,6 +897,8 @@ class PersonaBridge:
         id_parts.append(f"性格={pers_lbl}")
         lines.append("人物: " + " / ".join(id_parts))
         lines.append(f"一人称: 「{fp}」 / 相手の呼び方: 「{sp}」 / 口調: {tone_dir}")
+        if speech_reg == "casual" or (gres.gender == "male" and pers_key in ("hothead", "joker", "grim")):
+            lines.append("口調厳守: 敬語（です・ます・ごめんなさい）や堅苦しい表現は絶対禁止。必ず砕けたタメ口で短く話すこと。")
         lines.append(f"関係性: {int_lbl}")
         if sits:
             lines.append("今の状況: " + "・".join(sits))
@@ -873,4 +943,5 @@ class PersonaBridge:
             distilled_system_ja=distilled_ja,
             source_chars=len(raw_sys),
             elapsed_ms=elapsed_ms,
+            speech_register=speech_reg,
         )

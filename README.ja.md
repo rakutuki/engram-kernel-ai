@@ -1,6 +1,6 @@
 [English](./README.md) | [日本語](./README.ja.md)
 
-# engram-kernel-ai（`v0.10.5` Public Beta）
+# engram-kernel-ai（`v0.10.6` Public Beta）
 
 **基礎は最小、拡張幅は最大級！** — 肥大化する単一 LLM を脱却し、軽量 NPU 常駐コアに純粋データ `.aimod`（知識・言語・画面 OCR/通訳・ツール委任）を `0.013 ms` で後付け。薄型ノート PC から上位 GPU まで同一資産で動くマイクロカーネル AI ランタイム（`NPU → GPU → CPU` 自動対応）。
 
@@ -20,7 +20,7 @@
 - **純粋データセキュリティ境界（実行ファイル `0`）**: `AimodLoader.verify_pure_data_safety` が実行可能ファイル・スクリプト（`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`）の混入を厳格に遮断します。
 - **3D-GPU 負荷 `0%` の NPU 常駐**: Intel AI Boost（48 TOPS）上で推論を実行し、`Arc 140V` / dGPU をゲームや Web 会議・制作アプリのために完全に空けておきます。
 - **`NPU → GPU → CPU` 自動フォールバック**: NPU 非搭載の標準 Windows PC でも、`SETUP-ENGRAM.bat` が環境を自動検出し、`NPU → GPU → CPU` の順に安全にフォールバックします。
-- **肥大化ゼロの Layer-0 コア**: `poc/ek_core/` は Python 標準ライブラリ + `numpy` + `xxhash` のみで構成され、`v0.2.0 → v0.8.0 / v0.9.0 / v0.10.0–v0.10.5` を通じて変更 **`0 bytes`** を維持しています。
+- **肥大化ゼロの Layer-0 コア**: `poc/ek_core/` は Python 標準ライブラリ + `numpy` + `xxhash` のみで構成され、`v0.2.0 → v0.8.0 / v0.9.0 / v0.10.0–v0.10.6` を通じて変更 **`0 bytes`** を維持しています。
 
 ---
 
@@ -54,7 +54,7 @@
 
 | 項目 | 実測値 | 備考 |
 | --- | --- | --- |
-| **初心者向けゲームランチャー GUI ＆ 対話品質・小型 NPU 保護堅牢化（`v0.10.5`）** | **`ek_cli.py game-gui` · ループ防止 RP · Torch 非依存** | 高 DPI ダーク調 `tkinter` ランチャー（最前面起動・小型 NPU `arch < 4000` 自動回避＆`ZE_RESULT_ERROR_DEVICE_LOST` 案内）、毎ターン乱数 `rng_seed` ＋自己反復リトライガード＋表情タグ誤判定防止 `PersonaBridge`、`jinja2`＋純粋 Python ChatML フォールバック、純粋 ASCII CRLF `.bat`、`py -0p` Python `3.11–3.13` 自動検出、PEP 562 遅延インポート |
+| **初心者向けゲームランチャー GUI ＆ 1.7B 口調推定・フィルタ堅牢化（`v0.10.6`）** | **`ek_cli.py game-gui` · ループ防止 RP · 口調ロック** | 高 DPI ダーク調 `tkinter` ランチャー（最前面起動・小型 NPU 自動回避）、ランダム生成 NPC の開幕セリフからの性別・気質・タメ口自動推定、括弧なし地の文／英単語混入／敬語・語尾ブレ防止フィルタ、話題連動ローレ注入、毎ターン乱数 `rng_seed` ＋自己反復ガード、`jinja2`＋純粋 Python ChatML、PEP 562 遅延インポート |
 | **汎用ゲーム・ロールプレイ世界観エンジン＆ゲーム共存モード（`v0.10.0`）** | **`mod_kind: "roleplay_world"` · VRAM `0 MB`** | 3層データ駆動 `PersonaBridge`（`persona_rules.json`）、柔軟なカスタム OpenAI 互換パス／キー受理＆`READY` 接続テスト高速応答、`--game-safe` / `START-ENGRAM-GAME.bat`（`NPU 28L → Intel GPU 28L → CPU 28L 4-6T BelowNormal`） |
 | **1次受けエージェント振り分け＆ツール安全ガード（`v0.9.0`）** | **`100.0%`（`36/36`）· 上位呼出 `-77.8%`** | 6軸108ターン実 NPU 監査：`local_first` ツール呼出（引数捏造 `0`・破壊操作 `3 ms` 保留）・`model_roster.aimod` 4ワーカー動的委任・オフライン推測誤答 `0`（中央値 `450.2 ms`） |
 | **事前結晶化 `.aimod` 装着・純 NPU 単体専門応答** | **`87.5%`（`21/24`）** | `2.86 MB` 36トピック、**外部 LLM 起動 `0`**・未収録架空規格の幻覚防止 **`100%`（`6/6`）**・Shelf 自動召還 **`0.58 ms`**（`83.3%`, `32.0 tok/s`）・RAM 増分 **`+4.4 MB`** |
@@ -71,7 +71,7 @@
 
 ## 主な機能
 
-- **初心者向けネイティブゲームランチャー GUI ＆ 対話品質・小型 NPU 保護堅牢化（`v0.10.5`）**: `poc\ek_cli.py game-gui` により、追加依存ゼロ・高 DPI 対応のダーク調 `tkinter` ランチャー（前面表示・小型 NPU `arch < 4000` の `Auto` 自動回避・`ZE_RESULT_ERROR_DEVICE_LOST` 案内・PII マスク済エラー表示対応）を提供。ロールプレイ推論では毎ターン乱数 `rng_seed`・`top_p=0.85`/`top_k=30`/`repetition_penalty>=1.15`・自己反復リトライガード・表情タグ誤判定防止 `PersonaBridge` を備え、`jinja2`＋純粋 Python ChatML フォールバック、純粋 ASCII CRLF `.bat`、`py -0p` 互換 Python 自動検出、PEP 562 遅延インポートにより PyTorch なしで確実に動作します。
+- **初心者向けネイティブゲームランチャー GUI ＆ 1.7B 口調推定・フィルタ堅牢化（`v0.10.6`）**: `poc\ek_cli.py game-gui`（前面表示・小型 NPU 自動回避・エラー詳細表示）に加え、生成 NPC の開幕セリフから性別・気質・タメ口／敬語レジスタを自動推定し、括弧なしト書き除去・英単語混入防止・タメ口キャラへの敬語／女性語尾ブレ検知・話題連動ローレ注入・毎ターン乱数 `rng_seed`（`top_p=0.80`/`top_k=24`）＋自己反復リトライガードで 1.7B モデルの日本語ロールプレイ一貫性を大幅に向上させました。
 - **汎用ロールプレイ世界観エンジン・3層 `PersonaBridge` ＆ ゲーム共存モード（`v0.10.0`）**: 純粋データ `mod_kind: "roleplay_world"` カートリッジと宣言的 `persona_rules.json` により、性別・役職・口調・親密度の3層自動蒸留やサニタイザー／オウム返し・一人称ブレ再試行ガードを提供。柔軟なカスタム OpenAI 互換パス／空キー受理と `READY` 接続テスト即答パスに加え、`--game-safe` / `START-ENGRAM-GAME.bat`（`NPU 28L → Intel GPU 28L → CPU 28L 4-6T BelowNormal`）で NPU 機から一般ゲーミング PC まで 3D ゲームの FPS を妨げず安全に共存します。
 - **1次受けエージェント・ローカルツール安全ガード＆ `model_roster.aimod`（`100.0%` `36/36`・上位モデル呼出 `77.8%` 削減）**: `tools_triage_mode="local_first"` により 1.7B NPU 上でローカルツール呼出を完結させつつ、2段スキーマ検証で未指定パスの捏造（`0件`）や無確認の破壊的操作（`3 ms` 即時保留・`ASK_USER` 確認）を遮断。さらに着脱式純粋データ `model_roster.aimod` に基づき数理・コード・画像・外部監査を最適ワーカーへ `Tier3PIIScrubber` 付きで動的振り分けし、オフライン時は当てずっぽうの誤答を行わず誠実に能力外申告（`ABSTAIN_CAPABILITY`）を返します。
 - **事前結晶化 `.aimod` 装着・純 NPU 単体専門応答（総合 `87.5%` `21/24`・外部 LLM 起動 `0`）**: わずか `2.86 MB`（RAM 増分 `+4.4 MB`）の 36 トピック純粋データ知識パックを装着し、外部推論サーバーを一切起動せず 48 TOPS NPU 単体で専門技術質問へ応答。未収録架空規格の幻覚防止 **`100%`（`6/6`）**、Shelf 自動召還 **`0.58 ms`**（`83.3%` / `32.0 tok/s`）を実証。

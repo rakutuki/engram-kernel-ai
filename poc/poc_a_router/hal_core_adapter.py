@@ -1255,9 +1255,9 @@ class DirectHALCoreAdapter:
             gen_cfg.do_sample = True
             gen_cfg.temperature = float(span.temperature)
             if hasattr(gen_cfg, "top_p"):
-                gen_cfg.top_p = 0.85
+                gen_cfg.top_p = 0.80
             if hasattr(gen_cfg, "top_k"):
-                gen_cfg.top_k = 30
+                gen_cfg.top_k = 24
             if hasattr(gen_cfg, "rng_seed"):
                 gen_cfg.rng_seed = _random.SystemRandom().randint(1, 2**31 - 1)
         eff_rep = max(float(span.repetition_penalty), 1.15) if span.temperature > 0.0 else float(span.repetition_penalty)

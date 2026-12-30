@@ -398,6 +398,50 @@ def test_roleplay_anti_loop_persona_hygiene_and_small_npu_auto_avoid() -> None:
     assert plan_explicit.resolved_device == "NPU", f"Expected explicit NPU to be honored, got {plan_explicit}"
 
 
+def test_opening_line_tone_inference_narration_and_stray_english_filters() -> None:
+    """Verify v0.10.6 opening-line male/hothead/casual inference, unquoted narration strip, English & register guards."""
+    from poc_a_router.persona_bridge import PersonaBridge
+    from poc_a_router.roleplay_engine import _needs_quality_retry, sanitize_roleplay_reply
+
+    bridge = PersonaBridge()
+    gen_sys = (
+        "You are a fighter pilot. Start with a mood tag ([neutral] [happy] [shy] [sad]).\n"
+        "WHO YOU ARE: 2nd Lt. Viper, generated unit member."
+    )
+    msgs = [
+        {"role": "system", "content": gen_sys},
+        {"role": "assistant", "content": "次の出撃じゃお前の撃破数を抜いてやる。見てろよ。"},
+        {"role": "user", "content": "調子はどうだ？"},
+    ]
+    p = bridge.distill(gen_sys, msgs)
+    assert p.gender == "male", f"Expected male from opening line, got {p.gender}"
+    assert p.personality_key == "hothead", f"Expected hothead from opening line, got {p.personality_key}"
+    assert p.speech_register == "casual", f"Expected casual register, got {p.speech_register}"
+    assert "敬語" in p.distilled_system_ja
+
+    # Unquoted narration sentence stripping
+    cleaned_n, meta_n = sanitize_roleplay_reply(
+        "[sad] あなたのことを思いながら、少し寂しそうに言う。あの戦いには忘れられないことがあったんだ。",
+        persona=p,
+        user_query="さっきの出撃のことだけど……",
+    )
+    assert "寂しそうに言う" not in cleaned_n, f"Narration leaked: {cleaned_n}"
+    assert "あの戦いには忘れられないことがあったんだ" in cleaned_n
+    assert meta_n["narration_detected"] is True
+
+    # Stray lowercase English prose cleanup + retry detection
+    bad_en, reason_en = _needs_quality_retry("[neutral] 今 war の終わりには何をするんだ？", "戦争が終わったら？", p)
+    assert bad_en and reason_en == "english_word_leak"
+    cleaned_en, _ = sanitize_roleplay_reply("[neutral] 今 war の終わりには何をするんだ？", persona=p)
+    assert "war" not in cleaned_en and "戦争" in cleaned_en
+
+    # Polite & feminine register drift detection on casual male character
+    bad_pol, reason_pol = _needs_quality_retry("[neutral] 今宵も良い眠れましたね。ごめんなさい。", "調子はどうだ？", p)
+    assert bad_pol and reason_pol == "register_drift:polite_on_casual"
+    bad_fem, reason_fem = _needs_quality_retry("[neutral] そんなことで戦えないってことはないわ。", "故郷のことを教えて。", p)
+    assert bad_fem and reason_fem == "register_drift:feminine_on_male"
+
+
 def run_all() -> dict[str, Any]:
     tests = [
         test_engram_bat_and_ps1_byte_level_crlf_ascii_audit,
@@ -408,6 +452,7 @@ def run_all() -> dict[str, Any]:
         test_clean_runtime_imports_without_torch_or_studio_deps,
         test_jinja2_in_requirements_and_zero_jinja2_chat_fallback,
         test_roleplay_anti_loop_persona_hygiene_and_small_npu_auto_avoid,
+        test_opening_line_tone_inference_narration_and_stray_english_filters,
     ]
     for fn in tests:
         fn()
