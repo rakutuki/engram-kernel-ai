@@ -981,9 +981,13 @@ class PersonaBridge:
 
         # 1. Check `character_overrides` (canonical IDs + aliases) inside identity header window
         identity_override_hit = ""
+        callsign_line_override_hit = ""
         if isinstance(ov, (dict, Mapping)) and ov:
             id_win = PersonaBridge._extract_identity_header_window(system_text, rules=rules, _sys_low=_sys_low)
             identity_override_hit = PersonaBridge._match_override_in_text(id_win, ov)
+            m_cs_hdr = _CALLSIGN_HEADER_LINE_RE.search(id_win)
+            if m_cs_hdr:
+                callsign_line_override_hit = PersonaBridge._match_override_in_text(m_cs_hdr.group(0), ov)
 
         # 2. Extract name/callsign groups via custom & built-in patterns (inspect ALL capture groups)
         extracted = ""
@@ -1030,6 +1034,11 @@ class PersonaBridge:
 
         if extracted_ov_id:
             return extracted, extracted_ov_id
+
+        # If the speaker's own single callsign header line explicitly mentions an overridden character name
+        # (even when the translated callsign inside quotes is unrecognized), resolve the canonical character_id.
+        if callsign_line_override_hit:
+            return extracted or callsign_line_override_hit, callsign_line_override_hit
 
         # If an explicit `<Rank> <Name>, callsign ...` header identified a procedural/non-overridden speaker,
         # never let incidental mentions of an overridden commander in global lore or dossier prose hijack them.

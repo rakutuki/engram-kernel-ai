@@ -257,8 +257,8 @@ def _remove_dir_with_readonly_retry(target: Path) -> None:
 
 
 DEFAULT_COMMIT_MESSAGE = (
-    "engram-kernel-ai v0.12.0: Hybrid Tier-Aware DialogueBank, UtteranceBridge, "
-    "5-Subroute Roleplay Dispatch, Multilingual PersonaBridge & :18088 Nonce Isolation"
+    "engram-kernel-ai v0.12.1: Dictionary-Driven mission|comrade Smart Slot Routing, "
+    "Callsign-Line Override Resolution & 48-Char Stage-2 N-Gram Window"
 )
 
 

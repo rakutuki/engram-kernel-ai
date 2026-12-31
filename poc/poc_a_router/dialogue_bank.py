@@ -540,6 +540,25 @@ class DialogueBank:
                 return f"{base_hit or base_s}（{par_hit or par_s}）"
         return None
 
+    def _can_translate_in_slot(self, slot_name: str, raw_val: str) -> bool:
+        """Return True iff `raw_val` (or any compound part after prefix stripping) matches `slot_translations[slot_name]`."""
+        val = str(raw_val or "").strip()
+        if not val:
+            return False
+        mp = self._slot_translations.get(slot_name.lower())
+        if not mp:
+            return False
+        if self._lookup_slot_part(mp, val) is not None:
+            return True
+        work = _SLOT_PREFIX_RE.sub("", val).strip() or val
+        if work != val and self._lookup_slot_part(mp, work) is not None:
+            return True
+        if _SLOT_COMPOUND_SPLIT_RE.search(work):
+            parts = [p.strip() for p in _SLOT_COMPOUND_SPLIT_RE.split(work) if p.strip()]
+            if any(self._lookup_slot_part(mp, part) is not None for part in parts):
+                return True
+        return False
+
     def _translate_slot_value(self, slot_name: str, raw_val: str) -> str:
         val = str(raw_val or "").strip()
         if not val:
@@ -583,8 +602,24 @@ class DialogueBank:
             "second_person": persona.second_person or "あなた",
         }
         u_args = dict(utterance_args or {})
-        if arg0_slot and u_args.get("arg0") and arg0_slot not in u_args:
-            u_args[arg0_slot] = u_args["arg0"]
+        raw_arg0 = str(u_args.get("arg0") or "").strip()
+        mission_bound_raw_arg0 = ""
+        if arg0_slot and raw_arg0:
+            arg0_candidates = [s.strip().lower() for s in re.split(r"[|,]", arg0_slot) if s.strip()]
+            if ("mission" in arg0_candidates and "comrade" in arg0_candidates) or arg0_candidates == ["comrade"]:
+                if (
+                    not self._can_translate_in_slot("comrade", raw_arg0)
+                    and (self._can_translate_in_slot("mission", raw_arg0) or bool(_SLOT_PREFIX_RE.match(raw_arg0)))
+                ):
+                    u_args.setdefault("mission", raw_arg0)
+                    mission_bound_raw_arg0 = raw_arg0.lower()
+                else:
+                    u_args.setdefault("comrade", raw_arg0)
+            elif arg0_candidates:
+                primary_slot = arg0_candidates[0]
+                u_args.setdefault(primary_slot, raw_arg0)
+                if primary_slot == "mission":
+                    mission_bound_raw_arg0 = raw_arg0.lower()
 
         for key in ("comrade", "mission", "home"):
             if u_args.get(key):
@@ -593,16 +628,29 @@ class DialogueBank:
         # Fallback extraction from raw_user_query / memory_hint / system_text
         scan_sources = (raw_user_query or "", persona.memory_hint or "", system_text or "")
         if "comrade" not in slots:
-            for src in scan_sources:
+            for src_idx, src in enumerate(scan_sources):
                 if not src:
                     continue
                 for pat in _COMRADE_PATTERNS:
                     m = pat.search(src)
                     if m:
                         cand = m.group(1).strip()
-                        if cand and cand.lower() not in _SLOT_STOPWORDS:
-                            slots["comrade"] = self._translate_slot_value("comrade", cand)
-                            break
+                        if not cand or cand.lower() in _SLOT_STOPWORDS:
+                            continue
+                        is_comrade_hit = self._can_translate_in_slot("comrade", cand)
+                        is_mission_hit = self._can_translate_in_slot("mission", cand) or bool(_SLOT_PREFIX_RE.match(cand))
+                        if not is_comrade_hit and is_mission_hit:
+                            slots.setdefault("mission", self._translate_slot_value("mission", cand))
+                            continue
+                        if (
+                            src_idx == 0
+                            and mission_bound_raw_arg0
+                            and not is_comrade_hit
+                            and cand.lower() in mission_bound_raw_arg0
+                        ):
+                            continue
+                        slots["comrade"] = self._translate_slot_value("comrade", cand)
+                        break
                 if "comrade" in slots:
                     break
 
@@ -677,6 +725,8 @@ class DialogueBank:
                 return rec["topic_id"], "stage1_utterance", rec.get("arg0_slot", "")
 
         # Stage 2: High-confidence near-query match (typed Japanese/English intent -> bank)
+        # 2-pass evaluation: run fast O(1) phrase/keyword scan across all triggers first, and only
+        # invoke 256d char n-gram cosine similarity when no high-confidence lexical match (>= 0.82) hits.
         best_topic: str | None = None
         best_score = 0.0
         q_candidates = [q for q in (bridged_user_query, raw_user_query) if str(q or "").strip()]
@@ -686,19 +736,19 @@ class DialogueBank:
             if len(q_norm) < 2 or q_norm in seen_norms:
                 continue
             seen_norms.add(q_norm)
-            q_vec: tuple[float, ...] | None = None
+            eligible_trigs: list[_CompiledTopicTrigger] = []
+            # Pass 1: Fast lexical phrase & keyword match
             for trig in self._topic_triggers:
                 if trig.exclude_keywords_norm and any(ex in q_norm for ex in trig.exclude_keywords_norm):
                     continue
+                eligible_trigs.append(trig)
                 score = 0.0
-                # Exact or high-coverage phrase match
                 for ph in trig.phrases_norm:
                     if q_norm == ph:
-                        score = max(score, 1.0)
+                        score = 1.0
                         break
                     if ph in q_norm and (len(ph) / max(len(q_norm), 1)) >= 0.45:
                         score = max(score, 0.90)
-                # Keyword intent match for natural typed queries (<= 48 normalized chars)
                 if score < 0.85 and len(q_norm) <= 48 and trig.keywords_norm:
                     matched_kws = [kw for kw in trig.keywords_norm if kw in q_norm]
                     if matched_kws:
@@ -706,21 +756,30 @@ class DialogueBank:
                         cov = max_kw / max(len(q_norm), 1)
                         if cov >= 0.16 or max_kw >= 4 or len(matched_kws) >= 2:
                             score = max(score, 0.82)
-                # 256d char n-gram cosine similarity for near-paraphrases (<= 48 normalized chars)
-                if score < 0.80 and len(q_norm) <= 48 and trig.phrases_raw:
-                    if trig.phrase_vecs is None:
-                        trig.phrase_vecs = tuple(
-                            tuple(float(x) for x in self._encoder(ps[:24], ps))
-                            for ps in trig.phrases_raw
-                        )
-                    if q_vec is None:
-                        q_vec = tuple(float(x) for x in self._encoder(q_raw[:24], q_raw))
-                    max_sim = max(_vec_cosine(q_vec, pv) for pv in trig.phrase_vecs)
-                    if max_sim >= trig.min_ngram_sim:
-                        score = max(score, max_sim)
                 if score > best_score:
                     best_score = score
                     best_topic = trig.topic_id
+                    if best_score >= 1.0:
+                        break
+            if best_score >= 1.0:
+                break
+            # Pass 2: 256d char n-gram cosine similarity only if Pass 1 did not reach >= 0.82
+            if best_score < 0.82 and len(q_norm) <= 48:
+                q_vec: tuple[float, ...] | None = None
+                for trig in eligible_trigs:
+                    if not trig.phrases_raw:
+                        continue
+                    if trig.phrase_vecs is None:
+                        trig.phrase_vecs = tuple(
+                            tuple(float(x) for x in self._encoder(ps[:48], ps))
+                            for ps in trig.phrases_raw
+                        )
+                    if q_vec is None:
+                        q_vec = tuple(float(x) for x in self._encoder(q_raw[:48], q_raw))
+                    max_sim = max(_vec_cosine(q_vec, pv) for pv in trig.phrase_vecs)
+                    if max_sim >= trig.min_ngram_sim and max_sim > best_score:
+                        best_score = max_sim
+                        best_topic = trig.topic_id
 
         if best_topic is not None and best_score >= 0.72:
             return best_topic, "stage2_near_query", ""

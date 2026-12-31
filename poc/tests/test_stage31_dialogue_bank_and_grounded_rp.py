@@ -970,3 +970,307 @@ def test_stage31_2_compound_mission_callsign_slots_and_freeform_guards() -> None
         assert not r_guard.reply_text.startswith("[neutral] いいえ、")
 
 
+def test_stage31_3_smart_mission_vs_comrade_slot_routing_and_callsign_line_override() -> None:
+    """Verify Stage-31.3 dictionary-driven mission|comrade smart routing, 1-word mission guard & callsign-line override."""
+    from poc_a_router.persona_bridge import PersonaBridge
+
+    bank_data = _sample_bank_payload()
+    bank_data["slot_translations"]["comrade"] = {
+        "wingmate_leo": "レオ",
+        "leo": "レオ",
+    }
+    bank_data["slot_translations"]["mission"] = {
+        "solar - vanguard": "ソーラー作戦・先鋒",
+        "solar": "ソーラー作戦",
+        "vanguard": "先鋒",
+        "citadel": "シタデル防衛戦",
+    }
+    bank_data["utterance_topic_map"]["about %s. how are you with it?"] = {
+        "topic_id": "memorial_comrade",
+        "arg0_slot": "mission|comrade",
+    }
+    bank_data["utterance_topic_map"]["about %s..."] = {
+        "topic_id": "memorial_comrade",
+        "arg0_slot": "mission|comrade",
+    }
+    bank_data["entries"].extend(
+        [
+            {
+                "id": "lt_shadow_mem_mission_only",
+                "topic_id": "memorial_comrade",
+                "character_ids": ["lt_shadow"],
+                "archetypes": ["female_steady_casual"],
+                "intimacy_min": 0,
+                "intimacy_max": 3,
+                "multibeat": False,
+                "text": "[sad] {mission}の激戦は今も脳裏に焼き付いている。……だが気持ちの整理はついている、次の空域も飛び切るぞ。",
+            },
+            {
+                "id": "lt_shadow_mem_mission_and_comrade",
+                "topic_id": "memorial_comrade",
+                "character_ids": ["lt_shadow"],
+                "archetypes": ["female_steady_casual"],
+                "intimacy_min": 0,
+                "intimacy_max": 3,
+                "multibeat": False,
+                "text": "[sad] {mission}で散った{comrade}のことは一日も忘れん。あいつの分まで私たちが生き抜くぞ。",
+            },
+            {
+                "id": "lt_shadow_mem_comrade_only",
+                "topic_id": "memorial_comrade",
+                "character_ids": ["lt_shadow"],
+                "archetypes": ["female_steady_casual"],
+                "intimacy_min": 0,
+                "intimacy_max": 3,
+                "multibeat": False,
+                "text": "[sad] {comrade}のことは忘れない。{comrade}の分まで生き抜くぞ。",
+            },
+        ]
+    )
+
+    utterances = _sample_utterances()
+    utterances["player_utterances"]["templates"].extend(
+        [
+            {
+                "en": "About %s. How are you with it?",
+                "ja": "%sのことだが。気持ちの整理はついたか？",
+                "regex": r"^About\ (?P<arg0>.+?)\.\ How\ are\ you\ with\ it\?$",
+                "ja_template": "{arg0}のことだが。気持ちの整理はついたか？",
+                "category": "ask_about_sent",
+            },
+            {
+                "en": "About %s. How are you with it?",
+                "ja": "%sのことだが。気持ちの整理はついたか？",
+                "regex": r"^(?P<arg0>.+?)のことだが。\s*気持ちの整理はついたか[？?]$",
+                "ja_template": "{arg0}のことだが。気持ちの整理はついたか？",
+                "category": "ask_about_sent_ja",
+                "topic_id": "memorial_comrade",
+            },
+        ]
+    )
+
+    rules: dict[str, Any] = {
+        "mood_tag_mode": "auto",
+        "name_patterns": [
+            r"(?:^|\n)\s*(?:大尉|中尉|少尉|訓練生)\s*[\"“「『]?([^、,。\n\"”」』]{1,24})[\"”」』]?、コールサイン「([^」]{1,24})」",
+            r"コールサイン「([^」]{2,24})」",
+        ],
+        "character_overrides": {
+            "lt_shadow": {
+                "aliases": ["shadow", "シャドウ"],
+                "gender": "female",
+                "role_label": "少尉（二番機）",
+                "is_trainee": False,
+                "speech_register": "casual",
+                "first_person": "私",
+                "second_person": "お前",
+                "tone_desc": "冷静で簡潔な二番機口調（〜だ・〜だな）",
+            },
+            "captain_aria": {
+                "aliases": ["captain aria", "アリア", "アリア大尉"],
+                "gender": "female",
+                "role_label": "大尉（指揮官）",
+                "is_trainee": False,
+                "speech_register": "casual",
+                "first_person": "私",
+                "second_person": "お前",
+                "tone_desc": "毅然とした指揮官口調",
+            },
+        },
+    }
+
+    # 4. Callsign header line override: speaker name "シャドウ" in overrides, callsign "アルファ2" NOT registered
+    world_prefix = ("WORLD PRIMER (2098): Orbital defense base commanded by Captain Aria.\n") * 10
+    shadow_ja_sys = (
+        world_prefix
+        + "\n二番機 シャドウ、コールサイン「アルファ2」。星間防衛中隊 二番機。\n\n"
+        + "あなたの人物情報（自身の経歴書）：\nYou fly silent wingman cover.\n"
+        + "The [word] at the start picks the face: [neutral] [happy] [sad] [serious]\n"
+    )
+    dp_shadow = PersonaBridge().distill(shadow_ja_sys, rules=rules)
+    assert dp_shadow.character_id == "lt_shadow", f"Expected lt_shadow, got {dp_shadow.character_id!r}"
+    assert dp_shadow.first_person == "私" and dp_shadow.second_person == "お前"
+
+    # Procedural pilot whose header line has NO override MUST still NOT be hijacked by Captain Aria in lore/dossier
+    proc_sys = (
+        world_prefix
+        + "\n少尉 佐藤 美咲、コールサイン「ヴァルキリー2」。防衛中隊 パイロット。\n\n"
+        + "あなたの人物情報（自身の経歴書）：\nYou reported to Captain Aria last winter.\n"
+    )
+    dp_proc = PersonaBridge().distill(proc_sys, rules=rules)
+    assert dp_proc.character_id == "", f"Procedural pilot was hijacked: {dp_proc.character_id!r}"
+    assert dp_proc.character_name == "佐藤 美咲"
+
+    with tempfile.TemporaryDirectory() as td:
+        mod_dir = Path(td)
+        (mod_dir / "persona_rules.json").write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+        (mod_dir / "utterance_bridge.json").write_text(json.dumps(utterances, ensure_ascii=False), encoding="utf-8")
+        (mod_dir / "dialogue_bank.json").write_text(json.dumps(bank_data, ensure_ascii=False), encoding="utf-8")
+        manifest = {"components": {"dialogue_bank": {"path": "dialogue_bank.json", "mode": "auto"}}}
+        eng = RoleplayWorldEngine()
+        core_empty = _MockCore([])
+
+        # 1. Mission-only "About OPERATION: SOLAR - VANGUARD. How are you with it?" (no fallen comrade context)
+        r1 = eng.run_turn(
+            core_adapter=core_empty,
+            messages=[
+                {"role": "system", "content": shadow_ja_sys},
+                {"role": "user", "content": "About OPERATION: SOLAR - VANGUARD. How are you with it?"},
+            ],
+            active_mod_id="pack_starlight_ja",
+            mod_dir=mod_dir,
+            manifest=manifest,
+            dbs=[],
+            active_core_family="qwen3-1.7b-52k",
+        )
+        assert r1.dialogue_source == "bank_direct"
+        assert "ソーラー作戦・先鋒" in r1.reply_text
+        assert "SOLAR" not in r1.reply_text and "VANGUARD" not in r1.reply_text
+        assert "の分まで" not in r1.reply_text
+
+        # 2. Same query WITH fallen comrade record in system_text -> selects 2-slot entry ({mission} + {comrade})
+        shadow_with_leo = (
+            shadow_ja_sys
+            + "\n前回（昨日）：\nwingmate_leo（LEO）は昨日に戦死した：長距離砲撃、SOLAR - VANGUARDにおいて。\n"
+        )
+        r2 = eng.run_turn(
+            core_adapter=core_empty,
+            messages=[
+                {"role": "system", "content": shadow_with_leo},
+                {"role": "user", "content": "About OPERATION: SOLAR - VANGUARD. How are you with it?"},
+            ],
+            active_mod_id="pack_starlight_ja",
+            mod_dir=mod_dir,
+            manifest=manifest,
+            dbs=[],
+            active_core_family="qwen3-1.7b-52k",
+        )
+        assert r2.dialogue_source == "bank_direct"
+        assert "ソーラー作戦・先鋒" in r2.reply_text
+        assert "レオ" in r2.reply_text
+        assert "の分まで" in r2.reply_text
+
+        # 3. Single-word mission "CITADELのことだが。気持ちの整理はついたか？" -> routes to {mission}, NOT {comrade}
+        r3 = eng.run_turn(
+            core_adapter=core_empty,
+            messages=[
+                {"role": "system", "content": shadow_ja_sys},
+                {"role": "user", "content": "CITADELのことだが。気持ちの整理はついたか？"},
+            ],
+            active_mod_id="pack_starlight_ja",
+            mod_dir=mod_dir,
+            manifest=manifest,
+            dbs=[],
+            active_core_family="qwen3-1.7b-52k",
+        )
+        assert r3.dialogue_source == "bank_direct"
+        assert "シタデル防衛戦" in r3.reply_text
+        assert "CITADEL" not in r3.reply_text
+        assert "の分まで" not in r3.reply_text
+        assert len(core_empty.calls) == 0
+
+
+def test_stage31_3_dialect_and_translation_drift_gate_and_fallback() -> None:
+    """Generic Japanese quality gate catches unnatural dialectal endings (`〜なんよ。`/`〜なんや。`)
+    and literal translation drift (`国際空間`) and safely falls back to DialogueBank."""
+    from poc_a_router.persona_bridge import DistilledPersona
+    from poc_a_router.roleplay_engine import RoleplayWorldEngine, _needs_quality_retry
+
+    persona = DistilledPersona(
+        character_id="captain_rei",
+        character_name="Rei",
+        gender="female",
+        gender_tier=1,
+        gender_evidence="explicit",
+        role_label="小隊長",
+        personality_key="steady",
+        personality_label="落ち着き",
+        situation_tags=(),
+        intimacy_stage=1,
+        intimacy_label="戦友",
+        romance_policy="off",
+        first_person="私",
+        second_person="お前",
+        tone_directive="落ち着いたタメ口",
+        romance_directive="",
+        mood_tag_mode="single",
+        allowed_mood_tags=("neutral", "serious", "happy"),
+        memory_hint="",
+        distilled_system_ja="小隊長レイとして話す。",
+        source_chars=40,
+        elapsed_ms=0.2,
+        speech_register="casual",
+    )
+
+    for bad_line in (
+        "[neutral] それは前線の整備班が決めることなんよ。",
+        "[serious] 次の任務はまだまだ先のことなんや。",
+        "[neutral] 国際空間の観測データを確認してから決めよう。",
+    ):
+        needs, reason = _needs_quality_retry(bad_line, "次の作戦はどうする？", persona)
+        assert needs, f"Expected drift gate to catch {bad_line!r}"
+        assert reason == "dialect_or_translation_drift", f"Unexpected reason={reason!r}"
+
+    clean_line = "[neutral] 次の出撃までに補給と点検を済ませておこう。お前も準備を怠るなよ。"
+    needs_clean, reason_clean = _needs_quality_retry(clean_line, "次の作戦はどうする？", persona)
+    assert not needs_clean, f"False positive on clean line: {reason_clean!r}"
+
+    with tempfile.TemporaryDirectory(prefix="engram_s31_3_drift_") as td:
+        mod_dir = Path(td) / "pack_starlight_ja.aimod"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "mod_id": "pack_starlight_ja",
+            "mod_kind": "roleplay_world",
+            "dialogue_bank_file": "dialogue_bank.json",
+            "persona_rules_file": "persona_rules.json",
+            "utterance_bridge_file": "utterance_bridge.json",
+        }
+        (mod_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (mod_dir / "dialogue_bank.json").write_text(json.dumps(_sample_bank_payload()), encoding="utf-8")
+        (mod_dir / "persona_rules.json").write_text(json.dumps(_sample_rules()), encoding="utf-8")
+        (mod_dir / "utterance_bridge.json").write_text(json.dumps(_sample_utterances()), encoding="utf-8")
+
+        class _AlwaysDriftingCore:
+            def __init__(self) -> None:
+                self.calls: list[Any] = []
+
+            def generate_direct_chat(self, **kwargs: Any) -> dict[str, Any]:
+                self.calls.append(kwargs)
+                return {
+                    "text": "[neutral] 国際空間の気流が乱れているから仕方ないことなんよ。",
+                    "tokens_generated": 18,
+                    "ttft_ms": 12.0,
+                    "tpot_ms": 1.0,
+                    "throughput_tok_s": 40.0,
+                }
+
+        eng = RoleplayWorldEngine()
+        core = _AlwaysDriftingCore()
+        res = eng.run_turn(
+            core_adapter=core,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are Captain Rei (Commander), female, steady. Speak naturally.",
+                },
+                {
+                    "role": "user",
+                    "content": "銀河の果ての気象観測データって普段どうやって確認してるんだ？",
+                },
+            ],
+            active_mod_id="pack_starlight_ja",
+            mod_dir=mod_dir,
+            manifest=manifest,
+            dbs=[],
+            active_core_family="qwen3-1.7b-52k",
+        )
+        assert len(core.calls) == 2, f"Expected initial + 1 retry call, got {len(core.calls)}"
+        assert res.dialogue_source == "bank_fallback"
+        assert "なんよ" not in res.reply_text
+        assert "国際空間" not in res.reply_text
+        assert res.sanitize_meta.get("quality_retry_reason") == "dialect_or_translation_drift"
+        assert res.sanitize_meta.get("quality_fallback_used") is True
+
+
+
+

@@ -791,6 +791,9 @@ _HALLUCINATION_AND_COINAGE_RE = re.compile(
     r"伝わりない|分かれない|わかりない|心が転んで|おまけで壊れて|足が冷えて|一か二本立てて|"
     r"訊[ばびぶべぼ]|問[ばびぶべぼ]|答[ばびぶべぼ]|聞こえてくるな|残された悪臭)"
 )
+_DIALECT_AND_TRANSLATION_DRIFT_RE = re.compile(
+    r"(?:(?:なんよ|なんや|やねん|やで|やんけ)(?:[。！？!?、]|$)|国際空間)"
+)
 _CASUAL_POLITE_OPENER_RE = re.compile(r"^(?:はい|いいえ)[、,\s]+(?:お前|あんた|それは|そんな|私|俺|僕|あたし)?")
 _SECOND_PERSON_OMAE_RE = re.compile(r"お前(?:は|が|の|に|を|も|ら|たち|こそ|だけ|だって|なら|と|へ|って)")
 _SECOND_PERSON_ANTA_RE = re.compile(r"あんた(?:は|が|の|に|を|も|ら|たち|こそ|だけ|だって|なら|と|へ|って)")
@@ -935,6 +938,9 @@ def _needs_quality_retry(
     # 0.8 Stage-31 Hallucination, death-wish drift, & known coinage gate
     if _HALLUCINATION_AND_COINAGE_RE.search(text):
         return True, "hallucination_or_coinage"
+    # 0.85 Stage-31.3 Unnatural dialectal sentence-ending or literal-translation drift gate
+    if _DIALECT_AND_TRANSLATION_DRIFT_RE.search(text):
+        return True, "dialect_or_translation_drift"
 
     # 1. Prompt-tail / substring parroting
     norm_query = _normalize_for_overlap(query)
@@ -1014,6 +1020,12 @@ def _build_quality_retry_hint(reason: str, persona: DistilledPersona, user_query
         return (
             f"\n【再生成指示】不自然な造語や脈絡のない死・悲観の言い回しを絶対に使わず、"
             f"相手の質問「{q_snip}」に正面から答える自然で落ち着いた日本語セリフを"
+            f"一人称「{fp}」・呼称「{sp}」で1〜2文（30〜95字）だけ返せ。"
+        )
+    if reason == "dialect_or_translation_drift":
+        return (
+            f"\n【再生成指示】不自然な方言語尾（〜なんよ／〜なんや等）や直訳調の表現を一切使わず、"
+            f"相手の質問「{q_snip}」に正面から答える自然で落ち着いた標準的な日本語セリフを"
             f"一人称「{fp}」・呼称「{sp}」で1〜2文（30〜95字）だけ返せ。"
         )
     if reason == "second_person_mix":
