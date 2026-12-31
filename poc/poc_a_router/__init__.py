@@ -77,6 +77,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "apply_below_normal_process_priority": ("device_resolver", "apply_below_normal_process_priority"),
     "compute_game_safe_cpu_threads": ("device_resolver", "compute_game_safe_cpu_threads"),
     "resolve_game_safe_profile": ("device_resolver", "resolve_game_safe_profile"),
+    # dialogue_bank
+    "DialogueBank": ("dialogue_bank", "DialogueBank"),
+    "DialogueBankEntry": ("dialogue_bank", "DialogueBankEntry"),
+    "DialogueBankLookupResult": ("dialogue_bank", "DialogueBankLookupResult"),
+    "DialogueBankRotationState": ("dialogue_bank", "DialogueBankRotationState"),
+    "load_dialogue_bank": ("dialogue_bank", "load_dialogue_bank"),
+    "resolve_dialogue_bank_spec": ("dialogue_bank", "resolve_dialogue_bank_spec"),
+    "resolve_effective_bank_mode": ("dialogue_bank", "resolve_effective_bank_mode"),
     # persona_bridge
     "DistilledPersona": ("persona_bridge", "DistilledPersona"),
     "GenderResolution": ("persona_bridge", "GenderResolution"),

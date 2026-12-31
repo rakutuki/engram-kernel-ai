@@ -251,18 +251,30 @@ def _create_core_and_backend(
 
         lora_bridge: Any | None = None
         if want_lora:
-            from poc_b_socket.ov_lora_runtime import OpenVINOLoRARuntimeBridge
+            from poc_b_socket.ov_lora_runtime import (
+                OpenVINOLoRARuntimeBridge,
+                detect_max_lora_layer_count,
+            )
 
             ph_root = (Path(ov_cache_dir).resolve() / "lora_placeholders") if ov_cache_dir else None
             try:
+                core_fam_hint = detect_core_family_from_model_dir(model_p)
+                req_lora_layers = detect_max_lora_layer_count(
+                    initial_mod_paths,
+                    mod_shelf_dirs,
+                    core_family=core_fam_hint,
+                    device=dev,
+                )
                 lora_bridge = OpenVINOLoRARuntimeBridge(
                     model_dir=model_p,
                     device=dev,
                     placeholder_root=ph_root,
+                    num_lora_layers=req_lora_layers,
                 )
                 extra_npu_props["adapters"] = lora_bridge.build_init_adapter_config()
-                if resolved_cache is not None and not str(resolved_cache.name).endswith("_lora2slot"):
-                    resolved_cache = resolved_cache.parent / f"{resolved_cache.name}_lora2slot"
+                cache_suffix = lora_bridge.cache_dir_suffix()
+                if resolved_cache is not None and not str(resolved_cache.name).endswith(cache_suffix):
+                    resolved_cache = resolved_cache.parent / f"{resolved_cache.name}{cache_suffix}"
             except Exception as lora_init_exc:
                 print(
                     f"[ek_cli HAL] LoRA bridge init degraded on {dev} ({type(lora_init_exc).__name__}: {lora_init_exc}); continuing with base pipeline",
@@ -1095,6 +1107,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_loader=_bootstrap_runtime,
         initial_core_profile=resolved_core_prof,
         initial_startup_detail=initial_detail,
+        startup_nonce=getattr(args, "startup_nonce", None),
     )
     try:
         base_url = server.bind()
@@ -1303,6 +1316,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=18080, help="Bind TCP port (default: 18080; avoids :8080)")
+    p_serve.add_argument(
+        "--startup-nonce",
+        default=None,
+        help="Optional launcher-issued ownership token echoed by /health and /v1/status",
+    )
     p_serve.add_argument("--core-url", default="http://127.0.0.1:8080/v1/chat/completions")
     p_serve.add_argument("--core-model", default="default")
     p_serve.add_argument("--api-key", default="")
@@ -1485,7 +1503,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch the beginner-friendly native tkinter Game Launcher GUI (manual NPU/GPU/CPU switcher & speed test)",
     )
     p_gui.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
-    p_gui.add_argument("--port", type=int, default=18080, help="Bind TCP port (default: 18080)")
+    p_gui.add_argument("--port", type=int, default=18088, help="Bind TCP port (default: 18088; isolated from generic :18080)")
     p_gui.add_argument("--mod", action="append", default=[], help="Initial .aimod directory to mount (repeatable)")
     p_gui.add_argument(
         "--mod-shelf",

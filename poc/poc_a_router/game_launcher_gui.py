@@ -34,6 +34,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.request
+import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 POC_ROOT = SCRIPT_DIR.parent
@@ -45,7 +46,22 @@ from poc_a_router.device_resolver import probe_openvino_devices
 
 CREATE_NO_WINDOW = 0x08000000
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 18080
+DEFAULT_PORT = 18088
+LEGACY_DEFAULT_PORT = 18080
+RESERVED_SKIP_PORTS: frozenset[int] = frozenset({18090})
+PORT_FALLBACK_CANDIDATES: tuple[int, ...] = (
+    18088,
+    18089,
+    18091,
+    18092,
+    18093,
+    18094,
+    18095,
+    18096,
+    18097,
+    18098,
+    18099,
+)
 DEFAULT_PREFS_PATH = REPO_ROOT / "runtime" / "game_launcher_prefs.json"
 
 PALETTE: dict[str, str] = {
@@ -628,6 +644,28 @@ def _is_tcp_port_open(host: str, port: int, timeout_sec: float = 0.2) -> bool:
         return False
 
 
+def find_available_launcher_port(
+    host: str,
+    preferred_port: int = DEFAULT_PORT,
+    *,
+    port_check_fn: Callable[[str, int], bool] = _is_tcp_port_open,
+    exclude_ports: Sequence[int] = (),
+) -> int | None:
+    """Pick an unused loopback port, prioritizing `preferred_port` then `18088, 18089, 18091..18099` (skipping 18090)."""
+    excluded = set(RESERVED_SKIP_PORTS) | {int(p) for p in exclude_ports}
+    candidates: list[int] = []
+    pref = int(preferred_port)
+    if 1 <= pref <= 65535 and pref not in excluded:
+        candidates.append(pref)
+    for cand in PORT_FALLBACK_CANDIDATES:
+        if cand not in excluded and cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        if not port_check_fn(host, cand):
+            return cand
+    return None
+
+
 class GameLauncherController:
     """Headless controller managing hardware mode selection, prefs, child server, and speed tests."""
 
@@ -675,12 +713,33 @@ class GameLauncherController:
             loaded.gpu_device = "GPU"
         self.prefs = loaded
 
-        self.ui_config = load_launcher_ui_config(self.mod_paths, host=self.host, port=self.prefs.port)
-
         self._lock = threading.RLock()
         self._proc: Any | None = None
         self._log_thread: threading.Thread | None = None
         self._log_lines: deque[str] = deque(maxlen=300)
+        self._expected_startup_nonce: str | None = None
+        self._nonce_relocation_attempted: bool = False
+        self._port_relocated_from: int | None = None
+
+        # Auto-relocate legacy :18080 prefs if an external process already occupies :18080
+        if port is None and self.prefs.port == LEGACY_DEFAULT_PORT:
+            if self._port_check_fn(self.host, LEGACY_DEFAULT_PORT):
+                new_port = find_available_launcher_port(
+                    self.host,
+                    DEFAULT_PORT,
+                    port_check_fn=self._port_check_fn,
+                    exclude_ports=(LEGACY_DEFAULT_PORT,),
+                )
+                if new_port is not None and new_port != self.prefs.port:
+                    self._port_relocated_from = self.prefs.port
+                    self.prefs.port = new_port
+                    save_launcher_prefs(self.prefs_path, self.prefs)
+                    self.append_log(
+                        f"[launcher] Port {LEGACY_DEFAULT_PORT} is already in use by another process; "
+                        f"automatically switched game launcher port to {new_port}."
+                    )
+
+        self.ui_config = load_launcher_ui_config(self.mod_paths, host=self.host, port=self.prefs.port)
 
         self.state: str = "stopped"  # "stopped" | "starting" | "running" | "error"
         self.status_detail: str = ""
@@ -757,6 +816,29 @@ class GameLauncherController:
         with self._lock:
             self._log_lines.append(cleaned)
 
+    def _relocate_port_locked(self, *, reason: str, exclude_current: bool = True) -> int | None:
+        """Switch to a free fallback port (`18088, 18089, 18091..18099`, skipping `18090`) and refresh UI config."""
+        old_port = int(self.prefs.port)
+        excl = (old_port,) if exclude_current else ()
+        pref = DEFAULT_PORT if old_port == LEGACY_DEFAULT_PORT else old_port
+        new_port = find_available_launcher_port(
+            self.host,
+            pref,
+            port_check_fn=self._port_check_fn,
+            exclude_ports=excl,
+        )
+        if new_port is None or new_port == old_port:
+            return None
+        self._port_relocated_from = old_port
+        self.prefs.port = new_port
+        self.ui_config = load_launcher_ui_config(self.mod_paths, host=self.host, port=self.prefs.port)
+        save_launcher_prefs(self.prefs_path, self.prefs)
+        self.append_log(
+            f"[launcher] Port {old_port} unavailable ({reason}); "
+            f"relocated to http://{self.host}:{new_port}/v1 (copyable settings updated)."
+        )
+        return new_port
+
     def build_serve_command(self) -> list[str]:
         """Construct the `ek_cli.py serve --game-safe` command line for current selection."""
         eff_dev = self.effective_ov_device()
@@ -774,6 +856,8 @@ class GameLauncherController:
             "--ov-device",
             eff_dev,
         ]
+        if self._expected_startup_nonce:
+            cmd.extend(["--startup-nonce", self._expected_startup_nonce])
         if self.prefs.ultra_slim:
             cmd.extend(["--core-profile", "ultra-slim"])
             if self.prefs.device_mode in ("auto", "CPU"):
@@ -807,6 +891,16 @@ class GameLauncherController:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return
+            if self._port_check_fn(self.host, self.prefs.port):
+                relocated = self._relocate_port_locked(reason="occupied before launch", exclude_current=True)
+                if relocated is None:
+                    self.state = "error"
+                    self.last_error = f"ポート {self.prefs.port} および代替ポートがすべて使用中です。"
+                    self.status_detail = self.last_error
+                    self.append_log(f"[launcher ERROR] {self.last_error}")
+                    return
+            self._expected_startup_nonce = uuid.uuid4().hex
+            self._nonce_relocation_attempted = False
             save_launcher_prefs(self.prefs_path, self.prefs)
             cmd = self.build_serve_command()
             self.last_error = ""
@@ -857,6 +951,7 @@ class GameLauncherController:
             proc = self._proc
             self._proc = None
             self._active_launch_signature = None
+            self._expected_startup_nonce = None
 
         terminated_cleanly = True
         if proc is not None:
@@ -896,10 +991,12 @@ class GameLauncherController:
         self.start_server()
 
     def poll_health(self, *, timeout_sec: float = 1.5) -> dict[str, Any]:
-        """Poll `/health` on loopback and update controller state."""
+        """Poll `/health` on loopback and verify both child liveness and `startup_nonce` ownership."""
         with self._lock:
             proc = self._proc
             cur_state = self.state
+            expected_nonce = self._expected_startup_nonce
+            cur_port = int(self.prefs.port)
 
         if proc is None:
             if cur_state != "error":
@@ -912,6 +1009,7 @@ class GameLauncherController:
             with self._lock:
                 self._proc = None
                 self._active_launch_signature = None
+                self._expected_startup_nonce = None
                 last_line = self._log_lines[-1] if self._log_lines else f"exit code {rc}"
                 self.state = "error"
                 self.last_error = scrub_launcher_text(f"サーバーが予期せず終了しました (code={rc}): {last_line}")
@@ -928,6 +1026,56 @@ class GameLauncherController:
 
         if not isinstance(data, dict):
             return {"state": self.state, "ready": False}
+
+        # Re-check child process liveness after HTTP roundtrip
+        if proc.poll() is not None:
+            with self._lock:
+                self._proc = None
+                self._active_launch_signature = None
+                self._expected_startup_nonce = None
+                self.state = "error"
+                self.last_error = "サーバー子プロセスが起動直後に終了しました。"
+                self.status_detail = self.last_error
+            return {"state": "error", "ready": False, "error": self.last_error}
+
+        # Verify ownership handshake: service_id & startup_nonce must match our spawned child
+        resp_service_id = data.get("service_id")
+        resp_nonce = data.get("startup_nonce")
+        service_mismatch = resp_service_id is not None and str(resp_service_id) != "engram-kernel-ai"
+        nonce_mismatch = bool(expected_nonce) and (str(resp_nonce or "") != str(expected_nonce))
+        if service_mismatch or nonce_mismatch:
+            self.append_log(
+                f"[launcher WARN] Port {cur_port} responded with foreign/unowned process "
+                f"(service_id={resp_service_id!r}, nonce_match={not nonce_mismatch}); rejecting false-positive ready."
+            )
+            with self._lock:
+                can_relocate = not self._nonce_relocation_attempted
+                if can_relocate:
+                    self._nonce_relocation_attempted = True
+            if can_relocate:
+                self.stop_server(timeout_sec=3.0)
+                with self._lock:
+                    new_port = self._relocate_port_locked(
+                        reason=f"foreign process on port {cur_port}",
+                        exclude_current=True,
+                    )
+                if new_port is not None:
+                    self.start_server()
+                    return {
+                        "state": self.state,
+                        "ready": False,
+                        "relocated_port": new_port,
+                        "foreign_process_detected": True,
+                    }
+            err_msg = (
+                f"ポート {cur_port} で別のプロセスが応答しています（起動ノンス不一致）。"
+                "別ポートを指定して再起動してください。"
+            )
+            with self._lock:
+                self.state = "error"
+                self.last_error = err_msg
+                self.status_detail = err_msg
+            return {"state": "error", "ready": False, "error": err_msg, "foreign_process_detected": True}
 
         if data.get("ready") is True:
             dev_info = data.get("device_info") if isinstance(data.get("device_info"), dict) else {}
@@ -1112,6 +1260,9 @@ class GameLauncherApp:
         self._poll_after_id: str | None = None
         self._speed_running = False
         self._copy_buttons: list[tuple[Any, str]] = []
+        self._copy_row_widgets: list[tuple[Any, Any]] = []
+        self._footer_port_label: Any | None = None
+        self._rendered_port: int = int(controller.prefs.port)
         self._radio_widgets: dict[str, Any] = {}
 
         self.device_var = tk.StringVar(value=controller.prefs.device_mode)
@@ -1419,19 +1570,21 @@ class GameLauncherApp:
             btn.configure(command=lambda b=btn, v=item.value: self._copy_value(b, v, "コピー"))
             btn.pack(side="right")
             self._copy_buttons.append((btn, item.value))
+            self._copy_row_widgets.append((ent, btn))
 
         # 4. Compact Footer
         footer = tk.Frame(outer, bg=PALETTE["bg"])
         footer.pack(fill="x")
 
-        tk.Label(
+        self._footer_port_label = tk.Label(
             footer,
             text=f"{self.controller.host}:{self.controller.prefs.port} | 個人パス自動マスク済",
             bg=PALETTE["bg"],
             fg=PALETTE["muted"],
             font=(ff, 8),
             anchor="w",
-        ).pack(side="left")
+        )
+        self._footer_port_label.pack(side="left")
 
         self.log_copy_btn = tk.Button(
             footer,
@@ -1554,9 +1707,31 @@ class GameLauncherApp:
         self.speed_label.configure(fg=color_map.get(res.level, PALETTE["text"]))
         self._refresh_ui_state()
 
+    def _sync_copy_rows_if_port_changed(self) -> None:
+        cur_port = int(self.controller.prefs.port)
+        if cur_port == self._rendered_port:
+            return
+        self._rendered_port = cur_port
+        self._copy_buttons.clear()
+        for idx, item in enumerate(self.controller.ui_config.copy_rows):
+            if idx >= len(self._copy_row_widgets):
+                break
+            ent, btn = self._copy_row_widgets[idx]
+            ent.configure(state="normal")
+            ent.delete(0, "end")
+            ent.insert(0, item.value)
+            ent.configure(state="readonly")
+            btn.configure(command=lambda b=btn, v=item.value: self._copy_value(b, v, "コピー"))
+            self._copy_buttons.append((btn, item.value))
+        if self._footer_port_label is not None:
+            self._footer_port_label.configure(
+                text=f"{self.controller.host}:{cur_port} | 個人パス自動マスク済"
+            )
+
     def _refresh_ui_state(self) -> None:
         if self._closed:
             return
+        self._sync_copy_rows_if_port_changed()
         pill_text, st = self.controller.status_pill_text()
         self.status_text_var.set(pill_text)
 

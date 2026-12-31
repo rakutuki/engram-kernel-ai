@@ -63,6 +63,7 @@ FORBIDDEN_EXPORT_PATTERNS = (
     "runtime/gateway_config.json",
     "runtime/gateway_config.*.json",
     "runtime/ui_prefs.json",
+    "GEMINI.md",
 )
 ALLOWED_PUBLIC_TEMPLATE_PATHS = frozenset(
     {
@@ -73,6 +74,7 @@ ALLOWED_PUBLIC_TEMPLATE_PATHS = frozenset(
 INTERNAL_PROMPT_PATTERN = "05_poc_and_eval/*_PROMPT.md"
 
 REQUIRED_PUBLIC_FILES = (
+    ".gitattributes",
     "LICENSE",
     "NOTICE",
     "README.md",
@@ -128,7 +130,10 @@ def _run_git(
 
 
 def _norm_posix(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    p = path.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
 
 
 def _is_forbidden_export_path(rel_posix: str, *, exclude_internal_prompts: bool = False) -> bool:
@@ -252,8 +257,8 @@ def _remove_dir_with_readonly_retry(target: Path) -> None:
 
 
 DEFAULT_COMMIT_MESSAGE = (
-    "engram-kernel-ai v0.8.0: Pre-Crystallized .aimod Pack Forging, "
-    "87.5% Pure-NPU Grounded Synthesis & SSD Deep Vault"
+    "engram-kernel-ai v0.12.0: Hybrid Tier-Aware DialogueBank, UtteranceBridge, "
+    "5-Subroute Roleplay Dispatch, Multilingual PersonaBridge & :18088 Nonce Isolation"
 )
 
 
@@ -370,6 +375,9 @@ def export_public_repo(
         sync_stats = _sync_incremental_tree(src_root, dst_root, files)
         removed_files = sync_stats["removed_files"]
 
+        ga_dst = dst_root / ".gitattributes"
+        if not ga_dst.is_file():
+            ga_dst.write_text("*.bat text eol=crlf\n*.cmd text eol=crlf\n*.ps1 text eol=crlf\n", encoding="utf-8")
         _run_git(["config", "user.name", "engram-kernel-ai-release"], cwd=dst_root, check=True)
         _run_git(["config", "user.email", "release@engram-kernel-ai.local"], cwd=dst_root, check=True)
         _run_git(["add", "--all"], cwd=dst_root, check=True)
@@ -393,6 +401,9 @@ def export_public_repo(
 
         # Initialize a fresh Git repo with release-only local identity
         _run_git(["init", "-b", "main"], cwd=dst_root, check=True)
+        ga_dst = dst_root / ".gitattributes"
+        if not ga_dst.is_file():
+            ga_dst.write_text("*.bat text eol=crlf\n*.cmd text eol=crlf\n*.ps1 text eol=crlf\n", encoding="utf-8")
         _run_git(["config", "user.name", "engram-kernel-ai-release"], cwd=dst_root, check=True)
         _run_git(["config", "user.email", "release@engram-kernel-ai.local"], cwd=dst_root, check=True)
         _run_git(["add", "--all"], cwd=dst_root, check=True)

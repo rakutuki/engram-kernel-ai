@@ -19,13 +19,16 @@ Key guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.numpy import save_file as np_save_file
 
 from poc_a_router.core_profiles import detect_core_family_from_model_dir
@@ -35,12 +38,87 @@ if TYPE_CHECKING:
     from ek_core.engine_hal import BackendStatus, EngramInput256, OpenVINOEngineBackend, StepOutput, TokenSpan
 
 DEFAULT_LORA_RANK = 16
+DEFAULT_LORA_LAYER_COUNT = 4
+NPU_MAX_STATIC_LORA_LAYERS = 8
+_PEFT_LAYER_KEY_RE = re.compile(r"\.layers\.(\d+)\.")
 PEFT_TARGET_PROJS: tuple[str, ...] = (
     "self_attn.q_proj",
     "self_attn.v_proj",
     "self_attn.o_proj",
     "mlp.down_proj",
 )
+
+
+def inspect_peft_lora_layers(peft_path: str | Path) -> tuple[int, ...]:
+    """Return sorted unique transformer layer indices present in a PEFT `.safetensors` adapter."""
+    p = Path(peft_path)
+    if not p.is_file():
+        return ()
+    layers: set[int] = set()
+    try:
+        with safe_open(str(p), framework="numpy") as f:
+            for k in f.keys():
+                m = _PEFT_LAYER_KEY_RE.search(k)
+                if m:
+                    layers.add(int(m.group(1)))
+    except Exception:
+        return ()
+    return tuple(sorted(layers))
+
+
+def detect_max_lora_layer_count(
+    mod_paths: Sequence[str | Path] = (),
+    mod_shelf_dirs: Sequence[str | Path] = (),
+    *,
+    core_family: str | None = None,
+    device: str = "NPU",
+    default_layers: int = DEFAULT_LORA_LAYER_COUNT,
+) -> int:
+    """Scan mounted/shelf `.aimod` cartridges and return the required LoRA layer count `K` (>=4)."""
+    max_k = int(default_layers)
+    roots: list[Path] = []
+    for raw in mod_paths:
+        p = Path(raw)
+        if p.is_dir():
+            roots.append(p)
+    for raw_sd in mod_shelf_dirs:
+        sd = Path(raw_sd)
+        if sd.is_dir():
+            for child in sd.iterdir():
+                if child.is_dir() and (child / "manifest.json").is_file():
+                    roots.append(child)
+
+    for mdir in roots:
+        mf_p = mdir / "manifest.json"
+        if mf_p.is_file():
+            try:
+                mf = json.loads(mf_p.read_text(encoding="utf-8"))
+                sc = (mf.get("components") or {}).get("sidecar_lora")
+                if isinstance(sc, Mapping):
+                    ll = sc.get("lora_layers") or sc.get("num_lora_layers")
+                    if isinstance(ll, int) and ll > max_k:
+                        max_k = ll
+                    elif isinstance(ll, Sequence) and not isinstance(ll, (str, bytes)) and len(ll) > max_k:
+                        max_k = len(ll)
+            except Exception:
+                pass
+        ad_root = mdir / "adapters"
+        if ad_root.is_dir():
+            fam_dirs = [ad_root / core_family] if (core_family and (ad_root / core_family).is_dir()) else [
+                d for d in ad_root.iterdir() if d.is_dir()
+            ]
+            for fdir in fam_dirs:
+                for cand in ("peft_lora.safetensors", "adapter_model.safetensors"):
+                    cp = fdir / cand
+                    if cp.is_file():
+                        lyrs = inspect_peft_lora_layers(cp)
+                        if len(lyrs) > max_k:
+                            max_k = len(lyrs)
+                        break
+
+    if str(device).upper().startswith("NPU") and max_k > NPU_MAX_STATIC_LORA_LAYERS:
+        max_k = NPU_MAX_STATIC_LORA_LAYERS
+    return max(DEFAULT_LORA_LAYER_COUNT, max_k)
 
 
 @dataclass(frozen=True)
@@ -54,9 +132,20 @@ class ModelLoRAShapeSpec:
     o_in_dim: int
     ffn_size: int
     rank: int = DEFAULT_LORA_RANK
+    num_lora_layers: int = DEFAULT_LORA_LAYER_COUNT
+
+    @property
+    def lora_layers(self) -> tuple[int, ...]:
+        """Active LoRA target layer indices (supports K=4, K=8, K=12, etc.)."""
+        return self.top4_layers
 
     @classmethod
-    def from_model_dir(cls, model_dir: str | Path, rank: int = DEFAULT_LORA_RANK) -> "ModelLoRAShapeSpec":
+    def from_model_dir(
+        cls,
+        model_dir: str | Path,
+        rank: int = DEFAULT_LORA_RANK,
+        num_lora_layers: int = DEFAULT_LORA_LAYER_COUNT,
+    ) -> "ModelLoRAShapeSpec":
         mp = Path(model_dir).resolve()
         cfg_p = mp / "config.json"
         if cfg_p.is_file():
@@ -71,18 +160,20 @@ class ModelLoRAShapeSpec:
         head_dim = int(cfg.get("head_dim", hidden_size // max(1, num_heads)))
         q_out = num_heads * head_dim
         v_out = num_kv_heads * head_dim
-        top4 = tuple(range(max(0, num_layers - 4), num_layers))
+        eff_k = max(1, min(num_layers, int(num_lora_layers)))
+        target_layers = tuple(range(max(0, num_layers - eff_k), num_layers))
         fam = detect_core_family_from_model_dir(mp)
         return cls(
             core_family=fam,
             num_layers=num_layers,
-            top4_layers=top4,
+            top4_layers=target_layers,
             hidden_size=hidden_size,
             q_out_dim=q_out,
             v_out_dim=v_out,
             o_in_dim=q_out,
             ffn_size=ffn_size,
             rank=int(rank),
+            num_lora_layers=eff_k,
         )
 
     def projection_dims(self) -> tuple[tuple[str, int, int], ...]:
@@ -95,10 +186,10 @@ class ModelLoRAShapeSpec:
 
 
 def write_zero_placeholder_peft_lora(out_path: Path, spec: ModelLoRAShapeSpec) -> Path:
-    """Create a deterministic all-zero FP16 PEFT LoRA `.safetensors` matching Top-4 layers of `spec`."""
+    """Create a deterministic all-zero FP16 PEFT LoRA `.safetensors` matching `spec.lora_layers`."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, np.ndarray] = {}
-    for l_idx in spec.top4_layers:
+    for l_idx in spec.lora_layers:
         for proj, in_dim, out_dim in spec.projection_dims():
             prefix = f"base_model.model.model.layers.{l_idx}.{proj}"
             tensors[f"{prefix}.lora_A.weight"] = np.zeros((spec.rank, in_dim), dtype=np.float16)
@@ -111,10 +202,15 @@ def ensure_placeholder_zero_loras(
     model_dir: str | Path,
     placeholder_root: str | Path,
     rank: int = DEFAULT_LORA_RANK,
+    num_lora_layers: int = DEFAULT_LORA_LAYER_COUNT,
 ) -> tuple[ModelLoRAShapeSpec, Path, Path]:
-    """Ensure Slot-A and Slot-B zero placeholder `.safetensors` exist for `model_dir`."""
-    spec = ModelLoRAShapeSpec.from_model_dir(model_dir, rank=rank)
-    fam_dir = (Path(placeholder_root).resolve() / f"{spec.core_family}_L{spec.num_layers}_F{spec.ffn_size}_r{spec.rank}")
+    """Ensure Slot-A and Slot-B zero placeholder `.safetensors` exist for `model_dir` & `num_lora_layers`."""
+    spec = ModelLoRAShapeSpec.from_model_dir(model_dir, rank=rank, num_lora_layers=num_lora_layers)
+    k_suffix = "" if spec.num_lora_layers == DEFAULT_LORA_LAYER_COUNT else f"_K{spec.num_lora_layers}"
+    fam_dir = (
+        Path(placeholder_root).resolve()
+        / f"{spec.core_family}_L{spec.num_layers}_F{spec.ffn_size}_r{spec.rank}{k_suffix}"
+    )
     slot_a = fam_dir / "slot_a_zero.safetensors"
     slot_b = fam_dir / "slot_b_zero.safetensors"
     if not slot_a.is_file():
@@ -122,6 +218,59 @@ def ensure_placeholder_zero_loras(
     if not slot_b.is_file():
         write_zero_placeholder_peft_lora(slot_b, spec)
     return spec, slot_a, slot_b
+
+
+def ensure_layer_padded_peft_lora(
+    peft_path: Path,
+    spec: ModelLoRAShapeSpec,
+    cache_dir: Path,
+) -> Path:
+    """Pad a smaller-layer-count adapter (e.g. Stage-15 Top-4) with FP16 zero tensors to match `spec.lora_layers`.
+
+    Preserves 100% `MODE_STATIC_RANK` shape invariance on NPU when mixing 4-layer and 8/12-layer `.aimod` packs.
+    Returns `peft_path` unchanged when all target layers are already present.
+    """
+    src_layers = set(inspect_peft_lora_layers(peft_path))
+    target_layers = set(spec.lora_layers)
+    if not src_layers or target_layers.issubset(src_layers):
+        return peft_path
+
+    st = peft_path.stat()
+    sig = hashlib.sha256(
+        f"{peft_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{spec.lora_layers}|{spec.rank}".encode("utf-8")
+    ).hexdigest()[:16]
+    padded_dir = cache_dir / "padded_adapters"
+    padded_dir.mkdir(parents=True, exist_ok=True)
+    padded_path = padded_dir / f"{peft_path.stem}_{sig}_K{spec.num_lora_layers}.safetensors"
+    if padded_path.is_file():
+        return padded_path
+
+    tensors: dict[str, np.ndarray] = {}
+    with safe_open(str(peft_path), framework="numpy") as f:
+        for k in f.keys():
+            tensors[k] = f.get_tensor(k)
+
+    # Detect prefix convention used by source tensors (default PEFT `base_model.model.model.layers.`)
+    prefix_base = "base_model.model.model.layers."
+    for k in tensors.keys():
+        idx_l = k.find(".layers.")
+        if idx_l != -1:
+            prefix_base = k[: idx_l + len(".layers.")]
+            break
+
+    for l_idx in spec.lora_layers:
+        for proj, in_dim, out_dim in spec.projection_dims():
+            key_a = f"{prefix_base}{l_idx}.{proj}.lora_A.weight"
+            key_b = f"{prefix_base}{l_idx}.{proj}.lora_B.weight"
+            if key_a not in tensors:
+                tensors[key_a] = np.zeros((spec.rank, in_dim), dtype=np.float16)
+            if key_b not in tensors:
+                tensors[key_b] = np.zeros((out_dim, spec.rank), dtype=np.float16)
+
+    tmp_path = padded_path.with_suffix(".tmp.safetensors")
+    np_save_file(tensors, str(tmp_path))
+    tmp_path.replace(padded_path)
+    return padded_path
 
 
 def resolve_peft_lora_companion(resolved_sidecar_path: Path) -> Path | None:
@@ -191,6 +340,7 @@ class OpenVINOLoRARuntimeBridge:
         device: str = "NPU",
         placeholder_root: str | Path | None = None,
         rank: int = DEFAULT_LORA_RANK,
+        num_lora_layers: int = DEFAULT_LORA_LAYER_COUNT,
         use_voice_contract_hint: bool = False,
     ) -> None:
         import openvino_genai as ov_genai
@@ -199,6 +349,9 @@ class OpenVINOLoRARuntimeBridge:
         self.model_dir = Path(model_dir).resolve()
         self.device = str(device).upper()
         self.rank = int(rank)
+        self.num_lora_layers = int(num_lora_layers)
+        if self.device.startswith("NPU") and self.num_lora_layers > NPU_MAX_STATIC_LORA_LAYERS:
+            self.num_lora_layers = NPU_MAX_STATIC_LORA_LAYERS
         self.use_voice_contract_hint = bool(use_voice_contract_hint)
 
         ph_root = (
@@ -206,8 +359,9 @@ class OpenVINOLoRARuntimeBridge:
             if placeholder_root is not None
             else (self.model_dir.parent.parent / "ov_cache" / "lora_placeholders")
         )
+        self._placeholder_root = ph_root
         self.shape_spec, self._zero_a_path, self._zero_b_path = ensure_placeholder_zero_loras(
-            self.model_dir, ph_root, rank=self.rank
+            self.model_dir, ph_root, rank=self.rank, num_lora_layers=self.num_lora_layers
         )
         self._zero_a = ov_genai.Adapter(str(self._zero_a_path))
         self._zero_b = ov_genai.Adapter(str(self._zero_b_path))
@@ -251,8 +405,15 @@ class OpenVINOLoRARuntimeBridge:
     def native_enabled(self) -> bool:
         return self._native_enabled
 
+    def cache_dir_suffix(self) -> str:
+        """Return OpenVINO CACHE_DIR suffix isolated by LoRA layer count (`_lora2slot` for K=4, `_lora2slot_L8` for K=8)."""
+        if self.shape_spec.num_lora_layers == DEFAULT_LORA_LAYER_COUNT:
+            return "_lora2slot"
+        return f"_lora2slot_L{self.shape_spec.num_lora_layers}"
+
     def _load_adapter_cached(self, peft_path: Path) -> Any:
-        key = str(peft_path.resolve())
+        eff_path = ensure_layer_padded_peft_lora(peft_path, self.shape_spec, self._placeholder_root)
+        key = str(eff_path.resolve())
         ad = self._adapter_cache.get(key)
         if ad is None:
             ad = self._ov_genai.Adapter(key)
@@ -518,6 +679,8 @@ class OpenVINOLoRARuntimeBridge:
             "adapter_hw_mode": self.backend_mode_label,
             "device": self.device,
             "core_family": self.shape_spec.core_family,
+            "lora_num_layers": self.shape_spec.num_lora_layers,
+            "lora_layers": list(self.shape_spec.lora_layers),
             "native_lora_enabled": self._native_enabled,
             "fallback_reason": self._fallback_reason,
             "compile_count": self._compile_count,

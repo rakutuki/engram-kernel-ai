@@ -608,13 +608,6 @@ def compile_production_shelf(
                 "architecture_core_docs",
                 ("ArcHitecture", "ArcHitecture-core", "architec", "architec-ds4", "architec-m5"),
             ),
-            (
-                "Muvluv-Beyond_the_Dust",
-                "workspace.muvluv.docs",
-                "Muvluv Beyond the Dust Docs",
-                "muvluv_docs",
-                ("Muvluv-Beyond_the_Dust", "Muvluv"),
-            ),
         ]
         for sibling_dir_name, mod_id, disp, folder_slug, seed_kws in sibling_specs:
             sib_root = ws_parent / sibling_dir_name

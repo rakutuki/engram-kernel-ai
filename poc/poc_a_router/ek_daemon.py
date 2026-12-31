@@ -674,6 +674,16 @@ class ResidentKernelRuntime:
                 )
 
             self._activate_locked(self._profile_name, self._persona_id, tuple(mounted_ids))
+            # Stage-31: Prewarm pure-data JSON caches for any roleplay_world cartridge (zero .egm/.db I/O)
+            if self._mod_shelf is not None:
+                for _se in self._mod_shelf.catalog.entries.values():
+                    if is_roleplay_world_manifest(_se.manifest):
+                        self._roleplay_engine.prewarm_mod(_se.path, _se.manifest)
+            _registered_mods = getattr(self._loader, "_registered", {})
+            for _mid in mounted_ids:
+                _reg = _registered_mods.get(_mid)
+                if _reg is not None and is_roleplay_world_manifest(_reg.manifest):
+                    self._roleplay_engine.prewarm_mod(_reg.root_dir, _reg.manifest)
         except Exception:
             self._loader.close()
             raise
@@ -1099,6 +1109,7 @@ class ResidentKernelRuntime:
                 )
             )
             return {
+                "service_id": "engram-kernel-ai",
                 "status": "ok",
                 "ready": True,
                 "startup_phase": "ready",
@@ -1690,6 +1701,12 @@ class ResidentKernelRuntime:
             ek_meta_probe = {
                 "action": ActionType.ANSWER.value,
                 "gateway_route": GatewayRoute.ROLEPLAY_WORLD.value,
+                "rp_subroute": "connection_probe",
+                "dialogue_source": "bypass_route",
+                "matched_topic_id": None,
+                "bank_lookup_ms": 0.0,
+                "lora_active": False,
+                "lora_alpha": 0.0,
                 "upstream_called": False,
                 "upstream_error": None,
                 "degraded": False,
@@ -1812,6 +1829,8 @@ class ResidentKernelRuntime:
                                 dbs=self._fsm.readonly_l2_dbs,
                                 requested_temperature=float(req_temp) if req_temp is not None else None,
                                 requested_max_tokens=int(req_max_tok) if req_max_tok is not None else None,
+                                active_core_family=self._active_core_family,
+                                active_model_id=self._model_id,
                             )
                         finally:
                             if rp_lora_bound and lora_bridge is not None and hasattr(lora_bridge, "bind_slots"):
@@ -1839,10 +1858,44 @@ class ResidentKernelRuntime:
                             tokens_generated=rp_res.tokens_generated,
                         )
                         persona_meta = rp_res.persona.to_meta_dict() if rp_res.persona is not None else {}
-                        eff_lora_active = bool(rp_lora_active and (not rp_res.is_test_probe))
+                        # PII-free 1-line live roleplay diagnostic log for launcher console
+                        _p_diag = rp_res.persona
+                        if _p_diag is not None:
+                            from poc_a_router.dialogue_bank import derive_archetype_keys as _derive_arch
+
+                            _diag_arch = (_derive_arch(_p_diag) or ("none",))[0]
+                            _diag_cid = _p_diag.character_id or "none"
+                            _diag_name = _p_diag.character_name or "none"
+                            _diag_gender = _p_diag.gender or "none"
+                            _diag_role = _p_diag.role_label or "none"
+                        else:
+                            _diag_arch = "none"
+                            _diag_cid = "none"
+                            _diag_name = "none"
+                            _diag_gender = "none"
+                            _diag_role = "none"
+                        print(
+                            f"[ek_roleplay] route={getattr(rp_res, 'rp_subroute', 'roleplay_chat')} "
+                            f"char_id={_diag_cid} name={_diag_name} gender={_diag_gender} "
+                            f"role={_diag_role} arch={_diag_arch} "
+                            f"topic={getattr(rp_res, 'matched_topic_id', None) or 'none'} "
+                            f"src={getattr(rp_res, 'dialogue_source', 'llm_freeform')} "
+                            f"({round(float(rp_res.turn_wall_ms), 1)}ms)",
+                            flush=True,
+                        )
+                        eff_lora_active = bool(
+                            rp_lora_active
+                            and (not rp_res.is_test_probe)
+                            and (not getattr(rp_res, "lora_bypassed", False))
+                        )
                         ek_meta_rp = {
                             "action": ActionType.ANSWER.value,
                             "gateway_route": GatewayRoute.ROLEPLAY_WORLD.value,
+                            "rp_subroute": getattr(rp_res, "rp_subroute", "roleplay_chat"),
+                            "dialogue_source": getattr(rp_res, "dialogue_source", "llm_freeform"),
+                            "matched_topic_id": getattr(rp_res, "matched_topic_id", None),
+                            "bank_lookup_ms": round(float(getattr(rp_res, "bank_lookup_ms", 0.0)), 3),
+                            "utterance_bridge_hits": int(getattr(rp_res, "utterance_bridge_hits", 0)),
                             "upstream_called": False,
                             "upstream_error": None,
                             "degraded": False,
@@ -5038,11 +5091,15 @@ class ResidentMicroDaemonServer:
         initial_core_profile: str = "balanced",
         initial_startup_detail: str = "Loading OpenVINO core...",
         repo_root: str | Path | None = None,
+        startup_nonce: str | None = None,
     ) -> None:
         self.runtime: ResidentKernelRuntime | None = runtime
         self.host = str(host)
         self.requested_port = int(port)
         self.quiet = bool(quiet)
+        self._startup_nonce: str | None = (
+            str(startup_nonce).strip() or None if startup_nonce is not None else None
+        )
         self._repo_root = (
             Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
         )
@@ -5152,11 +5209,15 @@ class ResidentMicroDaemonServer:
             payload = dict(rt.get_status())
             payload["status"] = "ok"
             payload["ready"] = True
+            payload["service_id"] = "engram-kernel-ai"
+            payload["startup_nonce"] = self._startup_nonce
             payload["startup_phase"] = "ready"
             payload["startup_elapsed_ms"] = float(boot_ms)
             return payload
         if phase == "error":
             return {
+                "service_id": "engram-kernel-ai",
+                "startup_nonce": self._startup_nonce,
                 "status": "error",
                 "ready": False,
                 "startup_phase": "error",
@@ -5167,6 +5228,8 @@ class ResidentMicroDaemonServer:
                 "device": "error",
             }
         return {
+            "service_id": "engram-kernel-ai",
+            "startup_nonce": self._startup_nonce,
             "status": "starting",
             "ready": False,
             "startup_phase": phase,

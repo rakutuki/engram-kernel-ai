@@ -1,0 +1,48 @@
+# Python virtual environments & caches
+.venv/
+poc/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Model weights, checkpoints & compiled binary Mod artifacts
+runtime/*
+!runtime/gateway_config.example.json
+!runtime/models_manifest.json
+models/
+checkpoints/
+*.safetensors
+*.gguf
+*.onnx
+*.bin
+*.blob
+openvino_*.xml
+.cache/
+poc/.cache/
+ov_cache/
+*.pt
+*.pth
+*.egm
+*.db
+*.db-shm
+*.db-wal
+trigger.vec
+*.aimod/
+!05_poc_and_eval/canary_mods/
+
+# .NET / C# build artifacts
+**/bin/
+**/obj/
+*.dll
+*.pdb
+*.exe
+
+# Temporary logs & OS files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

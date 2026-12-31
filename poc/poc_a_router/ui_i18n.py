@@ -27,7 +27,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "ja": {
         # Window & header
         "app_title": "Engram Kernel Cockpit — ローカル NPU AI コントロール",
-        "brand_title": "engram-kernel-ai v0.10.6",
+        "brand_title": "engram-kernel-ai v0.12.0",
         "brand_subtitle": "ネイティブ常駐コックピット",
         "lang_toggle_btn": "日本語 | EN",
         "status_starting": "起動中 / LOADING",
@@ -173,7 +173,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "en": {
         # Window & header
         "app_title": "Engram Kernel Cockpit — Local NPU AI Control",
-        "brand_title": "engram-kernel-ai v0.10.6",
+        "brand_title": "engram-kernel-ai v0.12.0",
         "brand_subtitle": "Native Desktop Cockpit",
         "lang_toggle_btn": "EN | 日本語",
         "status_starting": "LOADING / 起動中",

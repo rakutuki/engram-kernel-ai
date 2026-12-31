@@ -165,6 +165,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port = int(sys.argv[1])
 device = sys.argv[2]
 core_profile = sys.argv[3]
+nonce = sys.argv[4] if len(sys.argv) > 4 else None
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -172,6 +173,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             body = json.dumps({
+                "service_id": "engram-kernel-ai",
+                "startup_nonce": nonce,
                 "status": "ok",
                 "ready": True,
                 "startup_phase": "ready",
@@ -216,7 +219,8 @@ srv.serve_forever()
             recorded_flags.append(int(kwargs.get("creationflags", 0)))
             dev = cmd[cmd.index("--ov-device") + 1]
             prof = cmd[cmd.index("--core-profile") + 1] if "--core-profile" in cmd else "balanced"
-            real_cmd = [sys.executable, str(mock_script), str(port), dev, prof]
+            nonce = cmd[cmd.index("--startup-nonce") + 1] if "--startup-nonce" in cmd else ""
+            real_cmd = [sys.executable, str(mock_script), str(port), dev, prof, nonce]
             proc = subprocess.Popen(real_cmd, **kwargs)
             spawned_procs.append(proc)
             return proc

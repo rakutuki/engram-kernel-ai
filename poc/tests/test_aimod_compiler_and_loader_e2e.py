@@ -130,8 +130,8 @@ def run_self_hosting_e2e() -> None:
         cs_sample = tmp_dir / "SampleSwarmRenderer.cs"
         cs_sample.write_text(
             """
-            namespace MuvluvSwarm {
-                public struct TsfTransformPacket {
+            namespace SampleSwarm {
+                public struct UnitTransformPacket {
                     public float PosX;
                 }
                 public class BetaMultiMeshBatcher {
