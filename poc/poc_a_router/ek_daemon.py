@@ -1775,6 +1775,13 @@ class ResidentKernelRuntime:
                         assert self._fsm is not None
                         req_temp = payload.get("temperature")
                         req_max_tok = payload.get("max_tokens")
+                        raw_bank_mode = payload.get("dialogue_bank_mode")
+                        req_bank_mode = (
+                            str(raw_bank_mode).strip().lower()
+                            if isinstance(raw_bank_mode, str)
+                            and str(raw_bank_mode).strip().lower() in ("auto", "hybrid_bank_first", "anchor_only", "off")
+                            else None
+                        )
                         lora_bridge = getattr(self._core, "lora_bridge", None)
                         rp_lora_bound = False
                         rp_lora_active = False
@@ -1831,6 +1838,7 @@ class ResidentKernelRuntime:
                                 requested_max_tokens=int(req_max_tok) if req_max_tok is not None else None,
                                 active_core_family=self._active_core_family,
                                 active_model_id=self._model_id,
+                                dialogue_bank_mode=req_bank_mode,
                             )
                         finally:
                             if rp_lora_bound and lora_bridge is not None and hasattr(lora_bridge, "bind_slots"):

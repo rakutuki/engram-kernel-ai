@@ -257,8 +257,8 @@ def _remove_dir_with_readonly_retry(target: Path) -> None:
 
 
 DEFAULT_COMMIT_MESSAGE = (
-    "engram-kernel-ai v0.12.1: Dictionary-Driven mission|comrade Smart Slot Routing, "
-    "Callsign-Line Override Resolution & 48-Char Stage-2 N-Gram Window"
+    "engram-kernel-ai v0.12.2: Priority-Ranked Stage-2 Topic Triggers, "
+    "Data-Driven Domain-Focus L2 Grounding & Intimate Romance Drift Suppression"
 )
 
 

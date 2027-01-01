@@ -605,8 +605,58 @@ def load_persona_rules(mod_dir: Path | str | None, manifest: Mapping[str, Any] |
 # ---------------------------------------------------------------------------
 
 
+_DEFAULT_ROMANCE_FOCUS_KEYWORDS: tuple[str, ...] = (
+    "愛して",
+    "好きだ",
+    "付き合",
+    "キス",
+    "抱きしめ",
+    "二人きり",
+    "消灯前",
+    "恋人",
+    "デート",
+    "結婚",
+    "手をつな",
+    "手を握",
+    "添い寝",
+)
+
+
+def is_domain_focused_query(user_query: str, rules: Mapping[str, Any] | None = None) -> bool:
+    """Data-driven check for domain/tactical questions using optional `persona_rules.json` keywords.
+
+    Returns True iff `user_query` matches any entry in `rules["domain_focus_keywords"]` AND does NOT
+    contain explicit romantic approach keywords (`_DEFAULT_ROMANCE_FOCUS_KEYWORDS` + optional
+    `rules["romance_focus_keywords"]`). 100% game-agnostic and IP-neutral.
+    """
+    q = str(user_query or "").strip().lower()
+    if not q or not isinstance(rules, (dict, Mapping)):
+        return False
+    raw_domain = rules.get("domain_focus_keywords")
+    if not isinstance(raw_domain, Sequence) or isinstance(raw_domain, (str, bytes)):
+        return False
+    domain_kws = [str(k).strip().lower() for k in raw_domain if str(k).strip()]
+    if not domain_kws:
+        return False
+    rom_kws: list[str] = [k.lower() for k in _DEFAULT_ROMANCE_FOCUS_KEYWORDS]
+    raw_rom = rules.get("romance_focus_keywords")
+    if isinstance(raw_rom, Sequence) and not isinstance(raw_rom, (str, bytes)):
+        for rk in raw_rom:
+            rks = str(rk).strip().lower()
+            if rks and rks not in rom_kws:
+                rom_kws.append(rks)
+    if any(rk in q for rk in rom_kws):
+        return False
+    return any(dk in q for dk in domain_kws)
+
+
 class PersonaBridge:
     """Fast (`< 0.5 ms`), data-driven 3-tier persona distiller for game roleplay."""
+
+    @staticmethod
+    def is_domain_focused_query(user_query: str, rules: Mapping[str, Any] | None = None) -> bool:
+        """Delegate to data-driven `is_domain_focused_query(user_query, rules)`."""
+        return is_domain_focused_query(user_query, rules)
 
     @staticmethod
     def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:

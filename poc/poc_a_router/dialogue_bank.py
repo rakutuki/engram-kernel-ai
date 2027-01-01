@@ -123,6 +123,12 @@ def is_small_tier_model(model_hint: str | None) -> bool:
     return True
 
 
+def is_small_core_family(active_core_family: str = "", active_model_id: str = "") -> bool:
+    """Return True if the active core belongs to the compact `<= 2B` tier."""
+    hint = f"{active_core_family} {active_model_id}".strip()
+    return is_small_tier_model(hint)
+
+
 def resolve_effective_bank_mode(
     configured_mode: str | None,
     *,
@@ -134,8 +140,7 @@ def resolve_effective_bank_mode(
     if raw in ("hybrid_bank_first", "anchor_only", "off"):
         return raw
     # `"auto"` (default): <= 2B -> hybrid_bank_first; >= 3B -> anchor_only
-    hint = f"{active_core_family} {active_model_id}".strip()
-    return "hybrid_bank_first" if is_small_tier_model(hint) else "anchor_only"
+    return "hybrid_bank_first" if is_small_core_family(active_core_family, active_model_id) else "anchor_only"
 
 
 _OFFICER_ROLE_HINTS: tuple[str, ...] = (
@@ -299,7 +304,16 @@ class DialogueBankLookupResult:
 
 
 class _CompiledTopicTrigger:
-    __slots__ = ("topic_id", "phrases_raw", "phrases_norm", "phrase_vecs", "keywords_norm", "exclude_keywords_norm", "min_ngram_sim")
+    __slots__ = (
+        "topic_id",
+        "phrases_raw",
+        "phrases_norm",
+        "phrase_vecs",
+        "keywords_norm",
+        "exclude_keywords_norm",
+        "min_ngram_sim",
+        "priority",
+    )
 
     def __init__(
         self,
@@ -309,6 +323,7 @@ class _CompiledTopicTrigger:
         keywords_norm: tuple[str, ...],
         exclude_keywords_norm: tuple[str, ...],
         min_ngram_sim: float,
+        priority: int = 0,
     ) -> None:
         self.topic_id = topic_id
         self.phrases_raw = phrases_raw
@@ -317,6 +332,7 @@ class _CompiledTopicTrigger:
         self.keywords_norm = keywords_norm
         self.exclude_keywords_norm = exclude_keywords_norm
         self.min_ngram_sim = min_ngram_sim
+        self.priority = int(priority)
 
 
 class DialogueBankRotationState:
@@ -350,6 +366,202 @@ class DialogueBankRotationState:
             del hist[: len(hist) - self._history_window]
         while len(self._state) > self._max_keys:
             self._state.popitem(last=False)
+
+
+_LORE_FACT_END_PUNCT_RE = re.compile(r"([。！？!?]+)$")
+_LORE_POLITE_VERB_MAP: tuple[tuple[str, str], ...] = (
+    ("必要がある", "必要があります"),
+    ("効果がある", "効果があります"),
+    ("ではない", "ではありません"),
+    ("とは限らない", "とは限りません"),
+    ("できない", "できません"),
+    ("通じない", "通じません"),
+    ("抜けない", "抜けません"),
+    ("届かない", "届きません"),
+    ("防げない", "防げません"),
+    ("効かない", "効きません"),
+    ("となっている", "となっています"),
+    ("ている", "ています"),
+    ("が必要だ", "が必要です"),
+    ("厳禁だ", "厳禁ですよ"),
+    ("である", "です"),
+    ("する", "します"),
+    ("できる", "できます"),
+    ("ある", "あります"),
+    ("いる", "います"),
+    ("なる", "なります"),
+    ("切る", "切ります"),
+    ("弾く", "弾きます"),
+    ("防ぐ", "防ぎます"),
+    ("狙う", "狙います"),
+    ("使う", "使います"),
+    ("進む", "進みます"),
+    ("潜り込む", "潜り込みます"),
+    ("滑り込む", "滑り込みます"),
+    ("叩き込む", "叩き込みます"),
+    ("回り込む", "回り込みます"),
+    ("通じる", "通じます"),
+    ("かわす", "かわします"),
+    ("倒す", "倒します"),
+    ("落とす", "落とします"),
+    ("避ける", "避けます"),
+    ("抜ける", "抜けます"),
+    ("抑える", "抑えます"),
+    ("保つ", "保ちます"),
+    ("待つ", "待ちます"),
+    ("持つ", "持ちます"),
+    ("立つ", "立ちます"),
+    ("撃つ", "撃ちます"),
+)
+_LORE_I_ADJ_END_RE = re.compile(
+    r"(?:少ない|危ない|低い|高い|弱い|強い|遅い|速い|厚い|薄い|硬い|柔らかい|重い|軽い|多い|狭い|広い)$"
+)
+_LORE_VERB_PLAIN_END_RE = re.compile(r"[るうくぐすつぬぶむ]$")
+
+
+def _classify_persona_tone_bucket(persona: DistilledPersona) -> str:
+    """Classify a persona into one of 5 IP-neutral Japanese spoken-tone buckets."""
+    reg = str(getattr(persona, "speech_register", "") or "").strip().lower()
+    if reg == "polite":
+        return "polite"
+    if persona.gender == "female":
+        sp = (persona.second_person or "").strip()
+        if sp == "お前" or (reg == "casual" and "指揮官" in (persona.role_label or "")):
+            return "female_stern"
+        if sp == "あんた":
+            return "female_lively"
+        return "female_soft"
+    if persona.gender == "male":
+        return "male_casual"
+    if reg == "casual":
+        return "male_casual"
+    return "polite"
+
+
+def _adapt_lore_fact_to_persona(fact: str, persona: DistilledPersona) -> str:
+    """Adapt an encyclopedic L2 fact sentence into natural persona-matched spoken Japanese."""
+    raw = str(fact or "").strip()
+    if not raw:
+        return ""
+    m_p = _LORE_FACT_END_PUNCT_RE.search(raw)
+    punct = m_p.group(1) if m_p else "。"
+    stem = raw[: m_p.start()].strip() if m_p else raw
+    if not stem:
+        return raw
+
+    bucket = _classify_persona_tone_bucket(persona)
+
+    if bucket == "polite":
+        m_rule = re.search(r"が(定石|鉄則|有効|基本)だ$", stem)
+        if m_rule:
+            stem = stem[: m_rule.start()] + f"が{m_rule.group(1)}ですよ"
+        else:
+            replaced = False
+            for old_s, new_s in _LORE_POLITE_VERB_MAP:
+                if stem.endswith(old_s):
+                    stem = stem[: -len(old_s)] + new_s
+                    replaced = True
+                    break
+            if not replaced:
+                if _LORE_I_ADJ_END_RE.search(stem):
+                    stem = stem + "です"
+                elif stem.endswith("ない"):
+                    stem = stem[:-2] + "ません"
+                elif stem.endswith("だ"):
+                    stem = stem[:-1] + "です"
+                elif not re.search(r"(?:です|ます|ません|ですよ|ますよ|ですね|ますね)$", stem):
+                    stem = stem + "です"
+        return stem + punct
+
+    if bucket == "female_stern":
+        if stem.endswith("である"):
+            stem = stem[:-3] + "だ"
+        elif stem.endswith("となっている"):
+            stem = stem[:-6] + "となっているぞ"
+        elif stem.endswith("が必要だ"):
+            stem = stem
+        return stem + punct
+
+    if bucket == "female_lively":
+        m_rule = re.search(r"が(定石|鉄則|有効|基本)だ$", stem)
+        if m_rule:
+            stem = stem[: m_rule.start()] + f"が{m_rule.group(1)}だからね"
+        elif stem.endswith("である"):
+            stem = stem[:-3] + "なんだよ"
+        elif stem.endswith("となっている"):
+            stem = stem[:-6] + "になってるんだよ"
+        elif stem.endswith("ている"):
+            stem = stem[:-3] + "てるんだよ"
+        elif stem.endswith("が必要だ"):
+            stem = stem[:-4] + "が必要なんだよ"
+        elif stem.endswith("厳禁だ"):
+            stem = stem[:-3] + "厳禁だよ"
+        elif stem.endswith("必要がある"):
+            stem = stem[:-5] + "必要があるんだよ"
+        elif stem.endswith("ない"):
+            stem = stem[:-2] + "ないんだよ"
+        elif stem.endswith("だ"):
+            stem = stem[:-1] + "だよ"
+        elif _LORE_VERB_PLAIN_END_RE.search(stem):
+            stem = stem + "んだよ"
+        return stem + punct
+
+    if bucket == "female_soft":
+        m_rule = re.search(r"が(定石|鉄則|有効|基本)だ$", stem)
+        if m_rule:
+            stem = stem[: m_rule.start()] + f"が{m_rule.group(1)}なのよ"
+        elif stem.endswith("である"):
+            stem = stem[:-3] + "なの"
+        elif stem.endswith("となっている"):
+            stem = stem[:-6] + "になっているわ"
+        elif stem.endswith("ている"):
+            stem = stem[:-3] + "ているわ"
+        elif stem.endswith("が必要だ"):
+            stem = stem[:-4] + "が必要よ"
+        elif stem.endswith("厳禁だ"):
+            stem = stem[:-3] + "厳禁よ"
+        elif stem.endswith("必要がある"):
+            stem = stem[:-5] + "必要があるわ"
+        elif stem.endswith("ない"):
+            stem = stem[:-2] + "ないわ"
+        elif stem.endswith("だ"):
+            stem = stem[:-1] + "よ"
+        elif _LORE_VERB_PLAIN_END_RE.search(stem):
+            stem = stem + "のよ"
+        return stem + punct
+
+    # male_casual
+    if stem.endswith("である"):
+        stem = stem[:-3] + "だ"
+    elif stem.endswith("となっている"):
+        stem = stem[:-6] + "になってるぞ"
+    elif stem.endswith("ている"):
+        stem = stem[:-3] + "てるぞ"
+    return stem + punct
+
+
+def _persona_domain_closer(persona: DistilledPersona) -> str:
+    """Return a natural, practical closing sentence matching the persona's spoken tone (no romance drift)."""
+    fp = persona.first_person or "私"
+    bucket = _classify_persona_tone_bucket(persona)
+    if bucket == "polite":
+        return "基本を押さえて冷静に対処しましょう。"
+    if bucket == "female_stern":
+        return "基本を徹底して確実に仕留めろ。"
+    if bucket == "female_lively":
+        return "息を合わせて上手く立ち回ろう！"
+    if bucket == "female_soft":
+        return f"{fp}も隣でしっかり援護するから、落ち着いて対処しようね。"
+    return f"{fp}もしっかり援護するから、落ち着いて動こうぜ。"
+
+
+def _pick_domain_mood_prefix(persona: DistilledPersona, fallback_prefix: str = "") -> str:
+    """Prefer `[serious] ` on domain-focused factual syntheses when allowed by persona mood settings."""
+    if persona.mood_tag_mode:
+        allowed = tuple(str(t).lower() for t in (persona.allowed_mood_tags or ()))
+        if not allowed or "serious" in allowed:
+            return "[serious] "
+    return fallback_prefix
 
 
 class DialogueBank:
@@ -437,6 +649,7 @@ class DialogueBank:
                     if len(_normalize_overlap(str(kw))) >= 2
                 )
                 min_sim = float(spec.get("min_ngram_sim", 0.74))
+                priority = int(spec.get("priority", 0))
                 self._topic_triggers.append(
                     _CompiledTopicTrigger(
                         topic_id=tid_s,
@@ -445,8 +658,10 @@ class DialogueBank:
                         keywords_norm=kws,
                         exclude_keywords_norm=ex_kws,
                         min_ngram_sim=min_sim,
+                        priority=priority,
                     )
                 )
+            self._topic_triggers.sort(key=lambda t: t.priority, reverse=True)
 
         # 5. Dialogue entries
         raw_entries = data.get("entries")
@@ -727,8 +942,12 @@ class DialogueBank:
         # Stage 2: High-confidence near-query match (typed Japanese/English intent -> bank)
         # 2-pass evaluation: run fast O(1) phrase/keyword scan across all triggers first, and only
         # invoke 256d char n-gram cosine similarity when no high-confidence lexical match (>= 0.82) hits.
+        # Candidates meeting threshold (>= 0.72) are ranked by `(priority, round(score, 4))` so
+        # domain-specific entity topics (e.g. `priority=10`) always beat generic emotion triggers (`priority=0`).
         best_topic: str | None = None
         best_score = 0.0
+        best_priority = -10**9
+        max_trigger_priority = self._topic_triggers[0].priority if self._topic_triggers else 0
         q_candidates = [q for q in (bridged_user_query, raw_user_query) if str(q or "").strip()]
         seen_norms: set[str] = set()
         for q_raw in q_candidates:
@@ -754,14 +973,16 @@ class DialogueBank:
                     if matched_kws:
                         max_kw = max(len(kw) for kw in matched_kws)
                         cov = max_kw / max(len(q_norm), 1)
-                        if cov >= 0.16 or max_kw >= 4 or len(matched_kws) >= 2:
+                        min_exact_kw = 3 if trig.priority > 0 else 4
+                        if cov >= 0.16 or max_kw >= min_exact_kw or len(matched_kws) >= 2:
                             score = max(score, 0.82)
-                if score > best_score:
+                if score >= 0.72 and (trig.priority, round(score, 4)) > (best_priority, round(best_score, 4)):
                     best_score = score
+                    best_priority = trig.priority
                     best_topic = trig.topic_id
-                    if best_score >= 1.0:
+                    if best_score >= 1.0 and best_priority >= max_trigger_priority:
                         break
-            if best_score >= 1.0:
+            if best_score >= 1.0 and best_priority >= max_trigger_priority:
                 break
             # Pass 2: 256d char n-gram cosine similarity only if Pass 1 did not reach >= 0.82
             if best_score < 0.82 and len(q_norm) <= 48:
@@ -777,8 +998,13 @@ class DialogueBank:
                     if q_vec is None:
                         q_vec = tuple(float(x) for x in self._encoder(q_raw[:48], q_raw))
                     max_sim = max(_vec_cosine(q_vec, pv) for pv in trig.phrase_vecs)
-                    if max_sim >= trig.min_ngram_sim and max_sim > best_score:
+                    if (
+                        max_sim >= trig.min_ngram_sim
+                        and max_sim >= 0.72
+                        and (trig.priority, round(max_sim, 4)) > (best_priority, round(best_score, 4))
+                    ):
                         best_score = max_sim
+                        best_priority = trig.priority
                         best_topic = trig.topic_id
 
         if best_topic is not None and best_score >= 0.72:
@@ -1051,6 +1277,7 @@ class DialogueBank:
         rotation: DialogueBankRotationState | None = None,
         mod_id: str = "",
         approach_multibeat: bool = False,
+        domain_focus: bool = False,
     ) -> str | None:
         """Select a safe, character-accurate contextual fallback line (optionally wrapping L2 lore)."""
         if approach_multibeat:
@@ -1107,23 +1334,34 @@ class DialogueBank:
         if rotation is not None:
             rotation.record(rot_key, chosen_id)
 
-        # If grounded L2 lore matched and character is not in high-intimacy romance, weave concise fact cleanly
-        if lore_snippets and persona.intimacy_stage <= 1:
+        # If grounded L2 lore matched and either domain-focused query or non-romance intimacy, weave concise fact cleanly
+        if lore_snippets and (domain_focus or persona.intimacy_stage <= 1):
             raw_lore = str(lore_snippets[0] or "").strip()
-            if ": " in raw_lore[:48]:
+            if ": " in raw_lore[:72]:
                 title_p, rest = raw_lore.split(": ", 1)
                 raw_lore = rest.strip()
-                if title_p and raw_lore.startswith(title_p):
-                    raw_lore = raw_lore[len(title_p) :].lstrip(" :：-—・\t")
-            m_sent = re.match(r"^([^。！？!?]{10,75}[。！？!?])", raw_lore)
-            fact = m_sent.group(1).strip() if m_sent else ""
+                t_short = title_p.split("::", 1)[-1].strip() if "::" in title_p else title_p.strip()
+                for pref in (title_p.strip(), t_short):
+                    if pref and raw_lore.startswith(pref):
+                        raw_lore = raw_lore[len(pref) :].lstrip(" :：-—・\t")
+            m_sent = re.match(r"^([^。！？!?]{10,160}[。！？!?])", raw_lore)
+            fact = m_sent.group(1).strip() if m_sent else (raw_lore[:120].rstrip("、, ") + "。" if len(raw_lore) >= 12 else "")
             if fact and not any(ft in fact.lower() for ft in forbidden_lows):
                 m_tag = _LEADING_TAG_RE.match(chosen_line)
                 tag_prefix = chosen_line[: m_tag.end()] if m_tag else ""
+                adapted_fact = _adapt_lore_fact_to_persona(fact, persona)
+                if domain_focus:
+                    dom_tag = _pick_domain_mood_prefix(persona, tag_prefix)
+                    closer = _persona_domain_closer(persona)
+                    if closer and len(adapted_fact) + len(closer) <= 185:
+                        return f"{dom_tag}{adapted_fact}{closer}"
+                    return f"{dom_tag}{adapted_fact}"
                 body = chosen_line[m_tag.end() :].strip() if m_tag else chosen_line
                 first_sent = re.split(r"(?<=[。！？!?])", body)[0].strip()
-                if first_sent and len(first_sent) + len(fact) <= 135:
-                    return f"{tag_prefix}{fact}{first_sent}"
+                if first_sent and len(first_sent) + len(adapted_fact) <= 165:
+                    return f"{tag_prefix}{adapted_fact}{first_sent}"
+                if len(adapted_fact) <= 155:
+                    return f"{tag_prefix}{adapted_fact}"
 
         return chosen_line
 

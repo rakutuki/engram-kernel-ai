@@ -30,6 +30,10 @@ from poc_a_router.cjk_purity_gate import audit_cjk_purity
 from poc_a_router.dialogue_bank import (
     DialogueBank,
     DialogueBankRotationState,
+    _adapt_lore_fact_to_persona,
+    _persona_domain_closer,
+    _pick_domain_mood_prefix,
+    is_small_core_family,
     load_dialogue_bank,
     resolve_dialogue_bank_spec,
 )
@@ -654,24 +658,26 @@ def _synthesize_grounded_fallback(
     persona: DistilledPersona,
     user_query: str,
     lore_snippets: Sequence[str],
+    *,
+    domain_focus: bool = False,
 ) -> str:
     """Synthesize a natural in-character reply grounded in `lore_snippets[0]` when tactical lore matched."""
     fp = persona.first_person or "私"
-    if lore_snippets and persona.intimacy_stage <= 1:
-        raw = str(lore_snippets[0] or "").strip()
-        if ": " in raw[:48]:
-            title_part, rest = raw.split(": ", 1)
-            raw = rest.strip()
-            if title_part and raw.startswith(title_part):
-                raw = raw[len(title_part) :].lstrip(" :：-—・\t")
-        m_sent = re.match(r"^([^。！？!?]{10,85}[。！？!?])", raw)
-        fact = m_sent.group(1).strip() if m_sent else (raw[:72].rstrip("、, ") + "。" if len(raw) >= 12 else "")
+    if lore_snippets and (domain_focus or persona.intimacy_stage <= 1):
+        raw = _strip_lore_title_prefix(lore_snippets[0])
+        m_sent = re.match(r"^([^。！？!?]{10,160}[。！？!?])", raw)
+        fact = m_sent.group(1).strip() if m_sent else (raw[:120].rstrip("、, ") + "。" if len(raw) >= 12 else "")
         if fact and "儂" not in fact and not (persona.gender == "female" and _FEMALE_ORE_RE.search(fact)):
+            adapted = _adapt_lore_fact_to_persona(fact, persona)
+            if domain_focus:
+                tag_prefix = _pick_domain_mood_prefix(persona)
+                closer = _persona_domain_closer(persona)
+                return f"{tag_prefix}{adapted}{closer}"
             if persona.gender == "male":
-                return f"ああ、{fp}もそう思う。{fact}基本を忘れずに動こうぜ。"
+                return f"ああ、{fp}もそう思う。{adapted}基本を忘れずに動こうぜ。"
             if persona.gender == "female":
-                return f"うん、{fp}もそう意識してるよ。{fact}お互い油断しないでいこうね。"
-            return f"はい、{fp}もその点を意識しています。{fact}基本を徹底して動きましょう。"
+                return f"うん、{fp}もそう意識してるよ。{adapted}お互い油断しないでいこうね。"
+            return f"はい、{fp}もその点を意識しています。{adapted}基本を徹底して動きましょう。"
     return _persona_japanese_fallback(persona, user_query)
 
 
@@ -776,7 +782,9 @@ _STRAY_EN_PROSE_FALLBACK: dict[str, str] = {
     "thanks": "ありがとう",
 }
 _POLITE_DRIFT_RE = re.compile(
-    r"(?:ごめんなさい|申し訳ありません|ございます|しなければなりません|なりません|ましょう[。！？!?]?$|しなさい[。！？!?]?$|でしょう[。！？!?]?$|ましたね[。！？!?]?$|ますね[。！？!?]?$|ですね[。！？!?]?$|ですよ[。！？!?]?$|ものです[。！？!?]?$|願いです[。！？!?]?$|今宵)"
+    r"(?:ごめんなさい|申し訳ありません|ございます|しなければなりません|なりません|今宵"
+    r"|(?:しなさい|ものです|願いです)(?:[。！？!?]|$)"
+    r"|(?:です|ます|ました|ません|ございます|ましょう|でしょう)(?:よ|ね|よね|わ|か|な|とも)?(?:[。！？!?]|$))"
 )
 _MALE_FEMININE_END_RE = re.compile(
     r"(?:ないわ|だわ|あるわ|するわ|いるわ|かしら|なのよ|わよ|わね|なの|のよ|だもん|ちゃうわ)[。！？!?]?$"
@@ -784,13 +792,148 @@ _MALE_FEMININE_END_RE = re.compile(
 _STERN_COMMANDER_SOFT_FEM_END_RE = re.compile(
     r"(?:なの|だわ|わよ|わね|かしら|なのよ|だもん|ちゃうわ|てるの|いいんだよ|同じだね)[。！？!?]?$"
 )
+_SOFT_FEMALE_MASCULINE_DRIFT_RE = re.compile(
+    r"(?:なんだが|だろう|だぜ|だぞ|だな|しろよ|すんな|ねえぞ|じゃねえ|ちまうぞ)(?:[。！？!?、]|$)"
+)
 _HALLUCINATION_AND_COINAGE_RE = re.compile(
     r"(?:もう生きていない|生きていないんだ|生き残らないぞ|亡くなることを願|命を取ったら|命を取られるなら|"
     r"誰よりも早く死ぬ|不分か|空砕|後哨点|お前はお前だ|そばかす|そば下|さすがにんびん|さすがにん|"
     r"この機械は機転|話せたい|話せるたい|思えたい|見えたい|知れたい|行けたい|できたい|"
     r"伝わりない|分かれない|わかりない|心が転んで|おまけで壊れて|足が冷えて|一か二本立てて|"
-    r"訊[ばびぶべぼ]|問[ばびぶべぼ]|答[ばびぶべぼ]|聞こえてくるな|残された悪臭)"
+    r"訊[ばびぶべぼ]|問[ばびぶべぼ]|答[ばびぶべぼ]|聞こえてくるな|残された悪臭|"
+    r"そばを握|ただいまさらになら|ただいまさらに|地球を飲み干|世界を飲み干)"
 )
+_DOMAIN_EVASION_RE = re.compile(
+    r"(?:よく分か(?:ら|ん)ないけど|よくわか(?:ら|ん)ないけど|分か(?:ら|ん)ないけど|"
+    r"わか(?:ら|ん)ないけど|そんなことより|詳しいことは分か|よく知らないけど)"
+)
+_DOMAIN_NUMERIC_UNIT_RE = re.compile(
+    r"(?:[0-9０-９]+(?:\.[0-9０-９]+)?|[一二三四五六七八九十百]+)"
+    r"(?:分間|分|秒間|秒|時間|km/h|km|mm|cm|m|発|門|機|倍|割|%|度)"
+)
+_DOMAIN_NUMERIC_IDIOMS = frozenset({"十分", "半分", "一度", "二度", "三度", "一割"})
+_FW_DIGITS_TRANS = str.maketrans("０１２３４５６７８９．％", "0123456789.%")
+_KANJI_NUM_MAP: dict[str, str] = {
+    "一": "1", "二": "2", "三": "3", "四": "4", "五": "5",
+    "六": "6", "七": "7", "八": "8", "九": "9", "十": "10", "百": "100",
+}
+_ARABIC_TO_KANJI_MAP: dict[str, str] = {v: k for k, v in _KANJI_NUM_MAP.items()}
+_LORE_BLOCK_NEGATION_RE = re.compile(r"(?:弾く|弾かれ|無効|通じない|貫通しない|防ぐ)")
+_REPLY_AFFIRM_PENETRATE_RE = re.compile(r"(?:通り抜ける|貫通する)")
+_LORE_ANCHOR_TOK_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[A-Za-z%]+|[分秒時m個発体割回基度]+)|[一-龥]{2,}|[ァ-ヶー]{3,}|[A-Z][A-Z0-9\-]{2,}")
+_LORE_ANCHOR_STOPWORDS = frozenset(
+    {
+        "こと", "もの", "ため", "場合", "必要", "重要", "基本", "定石", "鉄則", "厳禁",
+        "可能", "状態", "状況", "方法", "対象", "全体", "周囲", "直後", "同時", "一方",
+        "最初", "最後", "普段", "普段は", "通常", "十分", "完全", "絶対", "確実", "無理",
+    }
+)
+
+
+def _numeric_expr_variants(expr: str) -> set[str]:
+    """Generate normalized variants (full/half-width, kanji/arabic, 分間<->分) for numeric grounding check."""
+    base = expr.translate(_FW_DIGITS_TRANS).lower()
+    variants: set[str] = {base}
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?|[一二三四五六七八九十百]+)(.+)$", base)
+    if m:
+        num_s, unit_s = m.group(1), m.group(2)
+        num_forms = {num_s}
+        if num_s in _KANJI_NUM_MAP:
+            num_forms.add(_KANJI_NUM_MAP[num_s])
+        if num_s in _ARABIC_TO_KANJI_MAP:
+            num_forms.add(_ARABIC_TO_KANJI_MAP[num_s])
+        unit_forms = {unit_s}
+        if unit_s == "分間":
+            unit_forms.add("分")
+        elif unit_s == "分":
+            unit_forms.add("分間")
+        elif unit_s == "秒間":
+            unit_forms.add("秒")
+        elif unit_s == "秒":
+            unit_forms.add("秒間")
+        for nf in num_forms:
+            for uf in unit_forms:
+                variants.add(nf + uf)
+    return variants
+
+
+def _has_ungrounded_domain_numeric(text: str, user_query: str, lore_snippets: Sequence[str]) -> bool:
+    """Return True if `text` introduces an explicit numeric+unit value absent from query and L2 lore."""
+    matches = _DOMAIN_NUMERIC_UNIT_RE.findall(text)
+    if not matches:
+        return False
+    ref_norm = (str(user_query or "") + " " + " ".join(str(s or "") for s in lore_snippets)).translate(_FW_DIGITS_TRANS).lower()
+    for expr in matches:
+        if expr in _DOMAIN_NUMERIC_IDIOMS:
+            continue
+        variants = _numeric_expr_variants(expr)
+        if not any(v in ref_norm for v in variants):
+            return True
+    return False
+
+
+def _format_lore_snippet(title: str, content: str, max_piece_chars: int = 210) -> str:
+    """Format an L2 chunk cleanly: strip markdown heading lines & `doc::` prefix, skip heading-only stubs."""
+    t_raw = str(title or "").strip()
+    t_short = t_raw.split("::", 1)[-1].strip() if "::" in t_raw else t_raw
+    raw_lines = [ln.strip() for ln in str(content or "").splitlines() if ln.strip()]
+    body_lines = [ln for ln in raw_lines if not re.match(r"^#+\s*", ln)]
+    if not body_lines:
+        return ""
+    body = re.sub(r"\s+", " ", " ".join(body_lines)).strip()
+    for pref in (t_raw, t_short):
+        if pref and body.startswith(pref):
+            body = body[len(pref) :].lstrip(" :：-—・\t")
+    if len(body) < 12:
+        return ""
+    compact = f"{t_short}: {body}" if t_short else body
+    if len(compact) <= max_piece_chars:
+        return compact
+    cut = compact[:max_piece_chars]
+    last_end = max(cut.rfind("。"), cut.rfind("！"), cut.rfind("？"))
+    if last_end >= len(t_short) + 18:
+        return cut[: last_end + 1].strip()
+    return cut.rstrip()
+
+
+def _strip_lore_title_prefix(raw_snippet: str) -> str:
+    raw = str(raw_snippet or "").strip()
+    if ": " in raw[:72]:
+        title_p, rest = raw.split(": ", 1)
+        raw = rest.strip()
+        t_short = title_p.split("::", 1)[-1].strip() if "::" in title_p else title_p.strip()
+        for pref in (title_p.strip(), t_short):
+            if pref and raw.startswith(pref):
+                raw = raw[len(pref) :].lstrip(" :：-—・\t")
+    return raw
+
+
+def _extract_primary_lore_fact_and_anchors(
+    lore_snippets: Sequence[str],
+    user_query: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Extract the leading factual sentence from `lore_snippets[0]` and novel anchors from `lore_snippets[:2]`."""
+    if not lore_snippets:
+        return "", ()
+    raw0 = _strip_lore_title_prefix(lore_snippets[0])
+    m_sent = re.match(r"^([^。！？!?]{10,160}[。！？!?])", raw0)
+    fact = m_sent.group(1).strip() if m_sent else raw0[:120].strip()
+    anchor_sources = [fact]
+    if len(lore_snippets) >= 2:
+        raw1 = _strip_lore_title_prefix(lore_snippets[1])
+        m_s1 = re.match(r"^([^。！？!?]{10,160}[。！？!?])", raw1)
+        anchor_sources.append(m_s1.group(1).strip() if m_s1 else raw1[:120].strip())
+    q_low = str(user_query or "").lower()
+    novel: list[str] = []
+    seen_low: set[str] = set()
+    for src_text in anchor_sources:
+        for tok in _LORE_ANCHOR_TOK_RE.findall(src_text):
+            tl = tok.lower()
+            if tok in _LORE_ANCHOR_STOPWORDS or tl in q_low or tl in seen_low:
+                continue
+            seen_low.add(tl)
+            novel.append(tok)
+    return fact, tuple(novel[:10])
 _DIALECT_AND_TRANSLATION_DRIFT_RE = re.compile(
     r"(?:(?:なんよ|なんや|やねん|やで|やんけ)(?:[。！？!?、]|$)|国際空間)"
 )
@@ -866,6 +1009,10 @@ def _needs_quality_retry(
     user_query: str,
     persona: DistilledPersona,
     prev_assistant_replies: Sequence[str] = (),
+    *,
+    domain_focus: bool = False,
+    has_lore: bool = False,
+    lore_snippets: Sequence[str] = (),
 ) -> tuple[bool, str]:
     """Detect self-repetition loops, parroting, stray English, register drift, pronoun contamination, or stubs."""
     text = _LEADING_TAG_RE.sub("", str(body or "")).strip()
@@ -934,6 +1081,14 @@ def _needs_quality_retry(
         and _STERN_COMMANDER_SOFT_FEM_END_RE.search(text)
     ):
         return True, "register_drift:soft_feminine_on_stern"
+    # 0.75 Rough masculine drift on soft casual female speaker (second_person not お前/あんた)
+    if (
+        persona.gender == "female"
+        and _is_casual_register_persona(persona)
+        and persona.second_person not in ("お前", "あんた")
+        and _SOFT_FEMALE_MASCULINE_DRIFT_RE.search(text)
+    ):
+        return True, "register_drift:masculine_on_soft_female"
 
     # 0.8 Stage-31 Hallucination, death-wish drift, & known coinage gate
     if _HALLUCINATION_AND_COINAGE_RE.search(text):
@@ -941,6 +1096,22 @@ def _needs_quality_retry(
     # 0.85 Stage-31.3 Unnatural dialectal sentence-ending or literal-translation drift gate
     if _DIALECT_AND_TRANSLATION_DRIFT_RE.search(text):
         return True, "dialect_or_translation_drift"
+    # 0.88 Stage-32/32.1 Domain-focused factual evasion, numeric hallucination, inversion & anchor density guard
+    if domain_focus and has_lore:
+        if _DOMAIN_EVASION_RE.search(text):
+            return True, "domain_evasion"
+        if lore_snippets:
+            if _has_ungrounded_domain_numeric(text, user_query, lore_snippets):
+                return True, "domain_numeric_hallucination"
+            if _LORE_BLOCK_NEGATION_RE.search(str(lore_snippets[0] or "")) and _REPLY_AFFIRM_PENETRATE_RE.search(text):
+                return True, "domain_ungrounded"
+            _fact, novel_anchors = _extract_primary_lore_fact_and_anchors(lore_snippets, user_query)
+            if len(novel_anchors) >= 2:
+                txt_low = text.lower()
+                min_hits = 2 if len(novel_anchors) >= 3 else 1
+                hit_cnt = sum(1 for anc in novel_anchors if anc.lower() in txt_low)
+                if hit_cnt < min_hits:
+                    return True, "domain_ungrounded"
 
     # 1. Prompt-tail / substring parroting
     norm_query = _normalize_for_overlap(query)
@@ -984,7 +1155,12 @@ def _needs_quality_retry(
     return False, ""
 
 
-def _build_quality_retry_hint(reason: str, persona: DistilledPersona, user_query: str = "") -> str:
+def _build_quality_retry_hint(
+    reason: str,
+    persona: DistilledPersona,
+    user_query: str = "",
+    lore_snippets: Sequence[str] = (),
+) -> str:
     fp = persona.first_person or "私"
     sp = persona.second_person or "あなた"
     q_snip = str(user_query or "").strip()[:50]
@@ -1027,6 +1203,32 @@ def _build_quality_retry_hint(reason: str, persona: DistilledPersona, user_query
             f"\n【再生成指示】不自然な方言語尾（〜なんよ／〜なんや等）や直訳調の表現を一切使わず、"
             f"相手の質問「{q_snip}」に正面から答える自然で落ち着いた標準的な日本語セリフを"
             f"一人称「{fp}」・呼称「{sp}」で1〜2文（30〜95字）だけ返せ。"
+        )
+    if reason == "domain_evasion":
+        return (
+            f"\n【再生成指示】『よく分からない』『そんなことより』等とはぐらかしたり甘えて話を逸らしたりせず、"
+            f"上の【質問に対する確定知識】の事実を必ず踏まえて、相手の質問「{q_snip}」に対し"
+            f"一人称「{fp}」・呼称「{sp}」の自然な話し言葉で1〜2文（30〜100字）で的確に答えろ。"
+        )
+    if reason == "register_drift:masculine_on_soft_female":
+        return (
+            f"\n【再生成指示】『なんだが』『だろう』『だぜ』『だぞ』等の粗野な男言葉は禁止。"
+            f"必ず一人称「{fp}」・呼称「{sp}」の柔らかく自然な女性口調（『〜よ』『〜わ』『〜ね』）で、"
+            f"「{q_snip}」に1〜2文（30〜100字）で答えろ。"
+        )
+    if reason == "domain_numeric_hallucination":
+        fact, _ancs = _extract_primary_lore_fact_and_anchors(lore_snippets, user_query)
+        fact_clause = f"確定事実「{fact}」以外の勝手な数値や時間を捏造せず、" if fact else "勝手な数値や時間を捏造せず、"
+        return (
+            f"\n【再生成指示】{fact_clause}"
+            f"一人称「{fp}」・呼称「{sp}」の自然な話し言葉で1〜2文（35〜110字）で的確に答えろ。"
+        )
+    if reason == "domain_ungrounded":
+        fact, _ancs = _extract_primary_lore_fact_and_anchors(lore_snippets, user_query)
+        fact_clause = f"確定事実「{fact}」の要点を必ずそのまま盛り込み、" if fact else "上の【質問に対する確定知識】の要点を必ず盛り込み、"
+        return (
+            f"\n【再生成指示】勝手な創作や逆の事実を書くな。{fact_clause}"
+            f"一人称「{fp}」・呼称「{sp}」の自然な話し言葉で1〜2文（35〜110字）で的確に答えろ。"
         )
     if reason == "second_person_mix":
         return (
@@ -1454,15 +1656,12 @@ class RoleplayWorldEngine:
                         for cid, title, content in rows:
                             if cid not in seen_ids:
                                 seen_ids.add(cid)
-                                t_str = str(title or "").strip()
-                                b_str = re.sub(r"#+\s*", "", re.sub(r"\s+", " ", str(content or "")).strip())
-                                if t_str and b_str.startswith(t_str):
-                                    b_str = b_str[len(t_str) :].lstrip(" :：-—・\t")
-                                compact = f"{t_str}: {b_str}" if t_str else b_str
                                 rem = max_chars - used_chars
                                 if rem < 40:
                                     break
-                                piece = compact[: min(160, rem)].rstrip()
+                                piece = _format_lore_snippet(title, content, max_piece_chars=min(210, rem))
+                                if not piece:
+                                    continue
                                 snippets.append(piece)
                                 chunk_ids.append(str(cid))
                                 used_chars += len(piece)
@@ -1474,29 +1673,70 @@ class RoleplayWorldEngine:
                         break
                 continue
 
-            for hit in hits:
+            scored_hits: list[tuple[int, int, Any]] = []
+            for rank_idx, hit in enumerate(hits):
                 if hit.chunk_id in seen_ids:
                     continue
-                hay_low = f"{hit.title or ''} {hit.content or ''}".lower()
-                if not any(tok in hay_low for tok in q_tokens):
+                t_low = str(hit.title or "").lower()
+                b_low = str(hit.content or "").lower()
+                title_hits = sum(1 for tok in q_tokens if tok in t_low)
+                body_hits = sum(1 for tok in q_tokens if tok in b_low)
+                if title_hits == 0 and body_hits == 0:
+                    continue
+                scored_hits.append((title_hits * 3 + body_hits, -rank_idx, hit))
+            scored_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _sc, _neg_idx, hit in scored_hits:
+                if hit.chunk_id in seen_ids:
                     continue
                 seen_ids.add(hit.chunk_id)
-                title = str(hit.title or "").strip()
-                body = re.sub(r"\s+", " ", str(hit.content or "")).strip()
-                # Strip markdown headings & duplicated leading title inside snippet
-                body = re.sub(r"#+\s*", "", body)
-                if title and body.startswith(title):
-                    body = body[len(title) :].lstrip(" :：-—・\t")
-                compact = f"{title}: {body}" if title else body
                 rem = max_chars - used_chars
                 if rem < 40:
                     break
-                piece = compact[: min(160, rem)].rstrip()
+                piece = _format_lore_snippet(hit.title, hit.content, max_piece_chars=min(210, rem))
+                if not piece:
+                    continue
                 snippets.append(piece)
                 chunk_ids.append(str(hit.chunk_id))
                 used_chars += len(piece)
                 if len(snippets) >= max_chunks or used_chars >= max_chars:
                     break
+            # Fallback LIKE scan if hybrid search returned hits that all failed token-overlap filtering
+            # or missed a direct title match for the query's primary tokens
+            has_title_hit = bool(scored_hits and scored_hits[0][0] >= 3)
+            if (len(snippets) < max_chunks or not has_title_hit) and used_chars < max_chars - 40 and q_tokens:
+                for tok in q_tokens[:4]:
+                    try:
+                        rows = db.conn.execute(
+                            "SELECT chunk_id, title, content FROM chunks "
+                            "WHERE title LIKE ? OR content LIKE ? "
+                            "ORDER BY CASE WHEN title LIKE ? THEN 0 ELSE 1 END LIMIT 2",
+                            (f"%{tok}%", f"%{tok}%", f"%{tok}%"),
+                        ).fetchall()
+                        for cid, title, content in rows:
+                            if cid in seen_ids:
+                                continue
+                            seen_ids.add(cid)
+                            t_str = str(title or "").strip()
+                            rem = max_chars - used_chars
+                            if rem < 40:
+                                break
+                            piece = _format_lore_snippet(t_str, content, max_piece_chars=min(210, rem))
+                            if not piece:
+                                continue
+                            if t_str and any(qt in t_str.lower() for qt in q_tokens) and not has_title_hit:
+                                snippets.insert(0, piece)
+                                chunk_ids.insert(0, str(cid))
+                                has_title_hit = True
+                            else:
+                                snippets.append(piece)
+                                chunk_ids.append(str(cid))
+                            used_chars += len(piece)
+                            if len(snippets) >= max_chunks or used_chars >= max_chars:
+                                break
+                    except Exception:
+                        continue
+                    if len(snippets) >= max_chunks or used_chars >= max_chars:
+                        break
             if len(snippets) >= max_chunks or used_chars >= max_chars:
                 break
 
@@ -1905,15 +2145,19 @@ class RoleplayWorldEngine:
                 bank_lookup_ms=bank_res.lookup_ms,
             )
 
-        # 3. Silent background lore retrieval (< 2 ms, top 2 concise chunks, <= 240 chars)
-        #    Filter out any lore snippet containing a conditional forbidden term for this turn
+        # 3. Silent background lore retrieval (< 2 ms)
+        #    Stage-32: Data-driven domain/tactical query detection expands L2 lore budget and
+        #    suppresses proactive romance drift so intimate partners answer domain questions accurately.
+        is_domain_focus = PersonaBridge.is_domain_focused_query(
+            last_user, rules
+        ) or PersonaBridge.is_domain_focused_query(raw_last_user, rules)
         lore_snippets, lore_ids, lore_ms = self.retrieve_background_lore(
             user_query=last_user,
             persona=persona,
             dbs=dbs,
             target_mod_id=active_mod_id,
-            max_chunks=2,
-            max_chars=240,
+            max_chunks=3 if is_domain_focus else 2,
+            max_chars=340 if is_domain_focus else 240,
         )
         if persona.forbidden_terms and lore_snippets:
             f_lows = tuple(ft.lower() for ft in persona.forbidden_terms if ft)
@@ -1926,6 +2170,15 @@ class RoleplayWorldEngine:
             lore_snippets, lore_ids = filt_snips, filt_ids
 
         sys_prompt = persona.distilled_system_ja
+        if is_domain_focus:
+            domain_override = (
+                "【専門質問応答優先】相手とは親密な間柄であっても、今の専門・実務の質問に対しては"
+                "甘えてはぐらかしたり話を逸らしたりせず、頼れる仲間・専門家として普段の一人称・口調で的確に答えること。"
+            )
+            if persona.intimacy_stage >= 2 and persona.romance_directive and persona.romance_directive in sys_prompt:
+                sys_prompt = sys_prompt.replace(persona.romance_directive, domain_override, 1)
+            else:
+                sys_prompt += "\n" + domain_override
         if bank_res.style_anchors:
             anchor_block = "\n".join(f"- {a}" for a in bank_res.style_anchors[:2])
             sys_prompt += (
@@ -1934,10 +2187,17 @@ class RoleplayWorldEngine:
             )
         if lore_snippets:
             lore_block = "\n".join(f"- {s}" for s in lore_snippets)
-            sys_prompt += (
-                "\n【前提常識（会話に関係ある場合のみ自然に活かすこと）】\n"
-                + lore_block
-            )
+            if is_domain_focus:
+                sys_prompt += (
+                    "\n【質問に対する確定知識（最優先：甘えてはぐらかしたり「よく分からない」と逃げたりせず、"
+                    "必ずこの事実を踏まえて普段の一人称・口調で1〜2文で的確に答えること）】\n"
+                    + lore_block
+                )
+            else:
+                sys_prompt += (
+                    "\n【前提常識（会話に関係ある場合のみ自然に活かすこと）】\n"
+                    + lore_block
+                )
 
         # 4. Assemble compact message list
         dialog_window = self._build_conversation_window(bridged_messages, max_turns=4, max_total_chars=420)
@@ -1979,6 +2239,9 @@ class RoleplayWorldEngine:
             last_user,
             persona,
             prev_assistant_replies=prev_assistant_replies,
+            domain_focus=is_domain_focus,
+            has_lore=bool(lore_snippets),
+            lore_snippets=lore_snippets,
         )
         purity_reason = ""
         if s_meta.get("english_drift_detected"):
@@ -1990,42 +2253,14 @@ class RoleplayWorldEngine:
         retry_reason = q_reason or purity_reason
 
         if retry_reason:
-            retry_sys = sys_prompt + _build_quality_retry_hint(retry_reason, persona, user_query=last_user)
-            retry_msgs = [
-                {"role": "system", "content": retry_sys},
-                {"role": "user", "content": last_user or "こんにちは"},
-            ]
-            gen2 = self._invoke_core(
-                core_adapter,
-                messages=retry_msgs,
-                max_new_tokens=min(128, max(eff_max_tok, 96)),
-                temperature=0.32,
-                token_callback=token_callback,
-                persona=persona,
-                lore_snippets=lore_snippets,
-                user_query=last_user,
+            use_fast_grounded_fb = bool(
+                is_domain_focus
+                and lore_snippets
+                and (not is_multibeat)
+                and is_small_core_family(active_core_family, active_model_id)
             )
-            retried = True
-            reply2, s_meta2 = sanitize_roleplay_reply(
-                str(gen2.get("text", "") or ""),
-                persona=persona,
-                user_query=last_user,
-                approach_multibeat=is_multibeat,
-            )
-            check_text2 = " ".join(_LEADING_TAG_RE.sub("", ln).strip() for ln in reply2.splitlines()) if is_multibeat else reply2
-            still_q_bad, _still_q_reason = _needs_quality_retry(
-                check_text2,
-                last_user,
-                persona,
-                prev_assistant_replies=prev_assistant_replies,
-            )
-            still_bad = bool(
-                s_meta2.get("english_drift_detected")
-                or s_meta2.get("fourth_wall_stripped")
-                or s_meta2.get("repetition_loop_detected")
-                or still_q_bad
-            )
-            if still_bad:
+            if use_fast_grounded_fb:
+                retried = True
                 bank_fb = (
                     d_bank.build_contextual_fallback(
                         persona=persona,
@@ -2035,11 +2270,14 @@ class RoleplayWorldEngine:
                         rotation=self._bank_rotation,
                         mod_id=active_mod_id,
                         approach_multibeat=is_multibeat,
+                        domain_focus=is_domain_focus,
                     )
                     if not d_bank.is_empty
                     else None
                 )
-                fb = bank_fb or _synthesize_grounded_fallback(persona, last_user, lore_snippets)
+                fb = bank_fb or _synthesize_grounded_fallback(
+                    persona, last_user, lore_snippets, domain_focus=is_domain_focus
+                )
                 reply_text, s_meta = sanitize_roleplay_reply(
                     fb,
                     persona=persona,
@@ -2047,20 +2285,98 @@ class RoleplayWorldEngine:
                     approach_multibeat=is_multibeat,
                 )
                 s_meta["quality_fallback_used"] = True
+                s_meta["small_core_fast_grounded_fallback"] = True
                 dialogue_source = "bank_fallback"
+                s_meta["rp_subroute"] = subroute
+                s_meta["utterance_bridge_hits"] = bridge_hits
+                s_meta["quality_retry_reason"] = retry_reason
+                s_meta["quality_retry_recovered"] = True
+                if purity_reason == "english_drift":
+                    s_meta["english_drift_recovered"] = True
             else:
-                reply_text, s_meta = reply2, s_meta2
-            s_meta["rp_subroute"] = subroute
-            s_meta["utterance_bridge_hits"] = bridge_hits
-            s_meta["quality_retry_reason"] = retry_reason
-            s_meta["quality_retry_recovered"] = True
-            if purity_reason == "english_drift":
-                s_meta["english_drift_recovered"] = True
-            gen["tokens_generated"] = int(gen.get("tokens_generated", 0)) + int(gen2.get("tokens_generated", 0))
+                retry_sys = sys_prompt + _build_quality_retry_hint(
+                    retry_reason,
+                    persona,
+                    user_query=last_user,
+                    lore_snippets=lore_snippets,
+                )
+                retry_msgs = [
+                    {"role": "system", "content": retry_sys},
+                    {"role": "user", "content": last_user or "こんにちは"},
+                ]
+                gen2 = self._invoke_core(
+                    core_adapter,
+                    messages=retry_msgs,
+                    max_new_tokens=min(128, max(eff_max_tok, 96)),
+                    temperature=0.32,
+                    token_callback=token_callback,
+                    persona=persona,
+                    lore_snippets=lore_snippets,
+                    user_query=last_user,
+                )
+                retried = True
+                reply2, s_meta2 = sanitize_roleplay_reply(
+                    str(gen2.get("text", "") or ""),
+                    persona=persona,
+                    user_query=last_user,
+                    approach_multibeat=is_multibeat,
+                )
+                check_text2 = " ".join(_LEADING_TAG_RE.sub("", ln).strip() for ln in reply2.splitlines()) if is_multibeat else reply2
+                still_q_bad, _still_q_reason = _needs_quality_retry(
+                    check_text2,
+                    last_user,
+                    persona,
+                    prev_assistant_replies=prev_assistant_replies,
+                    domain_focus=is_domain_focus,
+                    has_lore=bool(lore_snippets),
+                    lore_snippets=lore_snippets,
+                )
+                still_bad = bool(
+                    s_meta2.get("english_drift_detected")
+                    or s_meta2.get("fourth_wall_stripped")
+                    or s_meta2.get("repetition_loop_detected")
+                    or still_q_bad
+                )
+                if still_bad:
+                    bank_fb = (
+                        d_bank.build_contextual_fallback(
+                            persona=persona,
+                            user_query=last_user,
+                            lore_snippets=lore_snippets,
+                            prev_assistant_replies=prev_assistant_replies,
+                            rotation=self._bank_rotation,
+                            mod_id=active_mod_id,
+                            approach_multibeat=is_multibeat,
+                            domain_focus=is_domain_focus,
+                        )
+                        if not d_bank.is_empty
+                        else None
+                    )
+                    fb = bank_fb or _synthesize_grounded_fallback(
+                        persona, last_user, lore_snippets, domain_focus=is_domain_focus
+                    )
+                    reply_text, s_meta = sanitize_roleplay_reply(
+                        fb,
+                        persona=persona,
+                        user_query=last_user,
+                        approach_multibeat=is_multibeat,
+                    )
+                    s_meta["quality_fallback_used"] = True
+                    dialogue_source = "bank_fallback"
+                else:
+                    reply_text, s_meta = reply2, s_meta2
+                s_meta["rp_subroute"] = subroute
+                s_meta["utterance_bridge_hits"] = bridge_hits
+                s_meta["quality_retry_reason"] = retry_reason
+                s_meta["quality_retry_recovered"] = True
+                if purity_reason == "english_drift":
+                    s_meta["english_drift_recovered"] = True
+                gen["tokens_generated"] = int(gen.get("tokens_generated", 0)) + int(gen2.get("tokens_generated", 0))
 
         s_meta["dialogue_source"] = dialogue_source
         s_meta["matched_topic_id"] = bank_res.topic_id
         s_meta["bank_effective_mode"] = bank_res.effective_mode
+        s_meta["domain_focus"] = is_domain_focus
         wall_ms = (time.perf_counter() - t0) * 1000.0
         return RoleplayTurnResult(
             reply_text=reply_text,
