@@ -1,6 +1,6 @@
 [English](./README.md) | [日本語](./README.ja.md)
 
-# engram-kernel-ai (`v0.12.2` Public Beta)
+# engram-kernel-ai (`v1.0.0` GA — Production-Ready Microkernel Modding AI)
 
 **Minimal Core, Maximal Moddability.** — *Decouple reasoning from monolithic weights: run a sub-1GB microkernel on your laptop NPU (with automatic GPU/CPU fallback) and hot-swap pure-data `.aimod` cartridges for domain knowledge, live OCR/translation, and agent triage in `0.013 ms`.*
 
@@ -20,7 +20,7 @@ Monolithic LLMs bake fragile facts, languages, and personas into a single heavy 
 - **Pure-Data Security Boundary (`0` Executables)**: `AimodLoader.verify_pure_data_safety` strictly rejects executables/scripts (`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`), preventing code execution inside community mods.
 - **`0%` 3D-GPU NPU Residency**: Runs on the Intel AI Boost (48 TOPS) NPU while leaving your `Arc 140V` / dGPU completely free for games, video calls, or creative rendering.
 - **Automatic `NPU → GPU → CPU` Fallback**: No Copilot+ NPU? `SETUP-ENGRAM.bat` silently probes your hardware and automatically falls back from `NPU` to `GPU` to `CPU` on standard Windows PCs.
-- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.8.0`, `v0.9.0`, `v0.10.0`–`v0.12.2`).
+- **Zero-Bloat Layer-0 Core**: `poc/ek_core/` stays pure Python stdlib + `numpy` + `xxhash` (`0 bytes` modified from `v0.2.0` through `v0.8.0`, `v0.9.0`, `v0.10.0`–`v0.15.0`, and `v1.0.0` GA).
 
 ---
 
@@ -48,12 +48,16 @@ Monolithic LLMs bake fragile facts, languages, and personas into a single heavy 
 
 ---
 
-## Verified Benchmarks (Lunar Lake / Intel AI Boost 48 TOPS NPU)
+## Verified Benchmarks (Lunar Lake / Intel AI Boost 48 TOPS NPU & Arc 140V GPU)
 
-All numbers below are directly measured on real hardware across Stage 1–26 audits (see [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) for full methodology and raw audit links).
+All numbers below are directly measured on real hardware across Stage 1–36 GA certification audits (see [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) for full methodology and raw audit links).
 
 | Capability | Verified Result | Notes |
 | --- | --- | --- |
+| **`v1.0.0` ABI/API Freeze, `EK-Bench-v1.0` (400Q) & 10K-Turn Soak (`v1.0.0` GA)** | **`400/400` 7-Axis PASS · `10,000` turns `0` leaks · `60/60` suites** | Frozen `.egm` ABI v1.0 (bit-exact with `v0.1`), Forward-Tolerant `.aimod` Schema v1.0, 61 HTTP/SSE routes, 11 MCP tools, 3-language SDK v1; live NPU (`3/3` fictional block, `2/2` counterfactual replace, `0.388 ms` unmount) + Arc 140V `tier-m-4b` (`anchor_only` promotion, SHA-256 identical `.aimod`); 10K-turn soak (`-61.22 MB` WS drift, `0` GDI/USER/handle/thread leaks, `0` exceptions/deadlocks) |
+| **Track C Async Dual-Brain & Zero-Dep 3-Language SDK v1 (`v0.15.0`)** | **`11.7 ms` ack (`< 650 ms`) · `0 ms` progress block · C#/Py/TS SDKs** | `/v1/jobs/*` background ticket orchestration with `TurnTakingGate` (`0` VAD/TTS/`strict_silence` collisions), 11 MCP tools, and symmetric 17-method zero-dependency C# (`.NET 8`), Python, and TypeScript SDKs |
+| **Auto-Forge Studio v3 & 8-Gate `lint-mod` (`v0.14.0`)** | **4 Pack Types · 8/8 Quarantine Gates · SHA-256 Manifest** | Turnkey CLI/API forging for `knowledge`, `roleplay_world`, `persona_skill`, and `model_roster` packs (`manifest_version: "1.0"`), 8-gate static/probe linter (`ek_cli.py lint-mod`), and 1-click crystallized knowledge promotion |
+| **`Tier-M` (`4B–8B` GPU) Parity & VRAM-Pinned Engram (`v0.13.0`)** | **Same SHA-256 `.aimod` · `16K` ctx · STFQ NPC Multiplexer** | Official `tier-m-4b` / `tier-m-8b` GPU profiles with `pin_engram_to_device()`, automatic `anchor_only` DialogueBank promotion on `>=3B`, cross-tier LoRA isolation, and multi-tier adapter forging |
 | **Hybrid Tier-Aware `DialogueBank`, `UtteranceBridge` & 5-Subroute RP (`v0.12.2`)** | **`11–14 ms` avg instant RP · `mode="auto"` (`<=2B` / `>=3B`)** | Tier-aware `DialogueBank` (`hybrid_bank_first` on `<=2B`, automatic `anchor_only` switch on `>=3B`, `priority`-ranked Stage-2 triggers), deterministic `UtteranceBridge` (`< 0.2 ms`), 5-subroute `RoleplayWorldEngine` with data-driven domain-focus L2 grounding & romance-drift suppression, multilingual `PersonaBridge` section markers & canonical alias lookup, multi-layer OpenVINO `Sidecar LoRA`, and `:18088` port isolation with `--startup-nonce` |
 | **Native Beginner Game Launcher GUI & Dialogue Quality Hardening (`v0.10.6`)** | **`ek_cli.py game-gui` · Anti-Loop RP · Tone-Locked 1.7B** | High-DPI dark `tkinter` launcher with foreground surfacing, small NPU (`arch < 4000`) auto-avoidance, opening-line Japanese tone/gender inference for generated NPCs, unquoted narration/stray-English/register-drift filters, per-turn randomized `rng_seed` + self-repetition guard, `jinja2` + pure-Python Qwen3 ChatML fallback, pure-ASCII CRLF `.bat`, `py -0p` Python `3.11–3.13` discovery, and PEP 562 lazy imports |
 | **Game Roleplay World Engine & Coexistence (`v0.10.0`)** | **`mod_kind: "roleplay_world"` · `0` VRAM** | Data-driven 3-tier `PersonaBridge` (`persona_rules.json`), tolerant Custom OpenAI-compatible path/key + `READY` probe fast-path, `--game-safe` / `START-ENGRAM-GAME.bat` (`NPU 28L -> Intel GPU 28L -> CPU 28L 4-6T BelowNormal`) |
@@ -91,10 +95,13 @@ All numbers below are directly measured on real hardware across Stage 1–26 aud
 ## Ecosystem & Documentation
 
 - **Companion App — `reverie-core`** (2.5D Resident Companion): Pairs over `/v1/hud/events` SSE and `/v1/voice/*` for real-time lip-syncing avatar companionship and background task delegation.
-- **Game & App C# SDK (`.NET 8`)**: [C# SDK Directory](./sdk/godot_csharp/) — Single-file, zero-NuGet async C# client for non-blocking game NPC dialogue and `< 5 ms` scene-driven mod swaps.
-- **Zero-Dependency MCP Server**: Run `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` to expose `stdio` JSON-RPC 2.0 tools (including `ek_triage_query`) to IDEs and coding agents.
+- **Game & App Multi-Language SDK v1 (Zero Dependencies)**: [C# (`.NET 8`)](./sdk/godot_csharp/) · [Python](./sdk/python/engram_kernel_client.py) · [TypeScript](./sdk/typescript/engram_kernel_client.ts) — Single-file, zero-external-dependency clients for non-blocking chat, `< 5 ms` scene-driven mod swaps, 50 Hz HUD SSE, and Track C `/v1/jobs/*`.
+- **v1.0 GA Handbook & ABI Compatibility Reference (JA/EN)**: [`./08_manuals/07_V1_0_GA_HANDBOOK_AND_ABI_COMPATIBILITY_JA_EN.md`](./08_manuals/07_V1_0_GA_HANDBOOK_AND_ABI_COMPATIBILITY_JA_EN.md) — SemVer `v1.x` compatibility contract, Forward-Tolerant loader rules, Studio v3 / `lint-mod` commands, and certification guide.
+- **v1.0 ABI/Schema/API Freeze Specification (JA)**: [`./docs/STAGE36_V1_0_ABI_AND_API_FREEZE_SPEC_JA.md`](./docs/STAGE36_V1_0_ABI_AND_API_FREEZE_SPEC_JA.md) — Formal SemVer `v1.x` binary/schema/HTTP/SSE/MCP/SDK freeze specification and CI breaking-change guard.
+- **Zero-Dependency MCP Server (`v1.0.0`, 11 Tools)**: Run `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` to expose `stdio` JSON-RPC 2.0 tools (`ek_status`, `ek_ask`, `ek_mount_mod`, `ek_switch_profile`, `ek_compile_mod`, `ek_triage_query`, `ek_submit_job`, `ek_job_status`, `ek_cancel_job`, `ek_ready_notifications`, `ek_introspect_mods`) to IDEs and coding agents.
 - **Developer Authoring & Ops Manual**: [`./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md`](./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md) — Cartridge authoring, tuning, dual-core hot-swap, translation, OCR HUD, streaming voice, and preemption operations.
-- **Full Research Chronology & Stage 1–26 Audits (JA)**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Complete verbatim engineering log, architecture specs, and hardware audit links from Stage 1 through Stage 26.
+- **Full Research Chronology & Stage 1–36 Audits (JA)**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Complete verbatim engineering log, architecture specs, and hardware audit links from Stage 1 through Stage 36 (`v1.0.0` GA).
+- **v1.0 Release Roadmap & ABI Freeze Plan (JA)**: [`./docs/V1_0_ROADMAP_JA.md`](./docs/V1_0_ROADMAP_JA.md) — `Tier-M` GPU parity, turnkey `.aimod` Studio v3, async dual-brain SDK v1, and quantitative `v1.0.0` Go/No-Go exit gates.
 - **Clean Public Export Tool**: [`./poc/scripts/export_public_repo.py`](./poc/scripts/export_public_repo.py) — Non-destructive standalone Git exporter and 5-gate leak/size/artifact auditor.
 
 ---

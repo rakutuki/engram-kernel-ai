@@ -98,12 +98,17 @@ public partial class TacticalNpcBridge : Node
 }
 ```
 
-## 4. 提供 API 一覧
+## 4. 提供 API 一覧（`v0.15.0` SDK v1 拡張・後方互換維持）
 
 | メソッド | HTTP エンドポイント | 主な用途 |
 | :--- | :--- | :--- |
+| `GetHealthAsync(ct)` / `VerifyStartupNonceAsync(nonce, ct)` | `GET /health` | `:18080` / `:18088` 起動オーナー確認（`service_id` & `--startup-nonce` ハンドシェイク） |
 | `GetStatusAsync(ct)` | `GET /v1/status` | NPU デバイス名・装着中 Mod・プロファイル・RAM・累計ターン数取得 |
-| `ChatAsync(userPrompt, persona, profile, systemPrompt, ct)` | `POST /v1/chat/completions` | OpenAI 互換チャット＋`ek_meta`（`Action`, `FsmSteps`, `L1EngramHits`, `TtftMs`, `ThroughputTokS` 等）取得 |
+| `ChatAsync(userPrompt, ...)` / `ChatAsync(KernelChatOptions, ct)` | `POST /v1/chat/completions` | OpenAI 互換チャット＋`X-Engram-Priority`/`X-Engram-NPC-ID`・`roleplay_world` メタデータ（`MoodTag`, `DialogueSource`, `DialogueBankMode`）・Track C 非同期投入 |
+| `StreamHudEventsAsync(replay, maxEvents, timeoutSec, ct)` | `GET /v1/hud/events` | 50 Hz 口パク SSE（`rms_envelope_50hz`, `viseme_peaks`）＆ Track C ジョブカード購読 |
+| `SubmitJobAsync` / `ListJobsAsync` / `GetJobAsync` / `CancelJobAsync` / `WaitForJobAsync` | `/v1/jobs/*` | Track C 非同期デュアルブレイン・ジョブチケット管理 |
+| `UpdateTurnTakingStateAsync` / `GetReadyNotificationsAsync` | `/v1/jobs/turn_taking`, `/v1/jobs/ready_notifications` | VAD / TTS / `strict_silence` Turn-Taking Gate 制御＆完了通知取得 |
 | `SwitchProfileAsync(profile, persona, loadOrder, ct)` | `POST /v1/mods/profile` | `< 5 ms` プロファイル・口調・Mod ロードオーダー切替 |
 | `MountModAsync(modPath, activate, ct)` | `POST /v1/mods/mount` | `.aimod` 動的マウント（不正バイナリ混入時は `EngramKernelApiException` HTTP `403`） |
 | `UnmountModAsync(modId, ct)` | `POST /v1/mods/unmount` | 指定 Mod または全 Mod（`"*"`）の動的アンマウント |
+| `IntrospectModsAsync(modId, includeShelf, ct)` | `GET /v1/mods/introspect` | 純粋データ `.aimod` カートリッジ構造・コンポーネント内省 |

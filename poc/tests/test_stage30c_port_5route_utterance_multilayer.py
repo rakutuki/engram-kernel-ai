@@ -422,3 +422,9 @@ def test_workstream_c_multilayer_lora_padding_and_invariants() -> None:
                 assert not re.search(r"\b" + tok + r"\b", txt, re.IGNORECASE), f"Forbidden token in {rel}"
             else:
                 assert tok.lower() not in txt.lower(), f"Forbidden token in {rel}"
+
+
+if __name__ == "__main__":
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-q"]))

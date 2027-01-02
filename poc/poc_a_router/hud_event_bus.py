@@ -18,7 +18,25 @@ import time
 from collections import deque
 from typing import Any, Mapping, Sequence
 
+from poc_a_router.pii_scrubber import Tier3PIIScrubber
 from poc_a_router.setup_doctor import scrub_pii_obj
+
+_HUD_TIER3_SCRUBBER = Tier3PIIScrubber(path_placeholder_prefix="LOCAL_PATH")
+
+
+def _scrub_hud_obj(obj: Any) -> Any:
+    """Apply scrub_pii_obj first (<USER_HOME>/<LAN_HOST>), then Tier3PIIScrubber (secrets/Unix paths/Tailscale/email)."""
+    if isinstance(obj, str):
+        base = scrub_pii_obj(obj)
+        t3, _ = _HUD_TIER3_SCRUBBER.scrub_text(str(base))
+        return t3
+    if isinstance(obj, dict):
+        return {str(k): _scrub_hud_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_hud_obj(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_scrub_hud_obj(v) for v in obj]
+    return obj
 
 VALID_EMOTION_HINTS: tuple[str, ...] = ("neutral", "warm", "alert", "thinking")
 
@@ -119,6 +137,8 @@ class HudEventBus:
         utterance_id: str | None = None,
         chunk_index: int | None = None,
         is_final_chunk: bool | None = None,
+        job_id: str | None = None,
+        job_meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build, PII-scrub, buffer, and broadcast a standardized `HudOverlayEvent`."""
         bbox = _normalize_bbox(source_bbox)
@@ -169,7 +189,7 @@ class HudEventBus:
                     if k in ("rms_envelope_50hz", "viseme_peaks"):
                         am_clean[k] = v
                     else:
-                        am_clean[k] = scrub_pii_obj(v)
+                        am_clean[k] = _scrub_hud_obj(v)
                 raw_event["audio_meta"] = am_clean
             if utterance_id is not None and str(utterance_id).strip():
                 raw_event["utterance_id"] = str(utterance_id).strip()
@@ -177,8 +197,12 @@ class HudEventBus:
                 raw_event["chunk_index"] = int(chunk_index)
             if is_final_chunk is not None:
                 raw_event["is_final_chunk"] = bool(is_final_chunk)
+            if job_id is not None and str(job_id).strip():
+                raw_event["job_id"] = str(job_id).strip()
+            if isinstance(job_meta, Mapping):
+                raw_event["job_meta"] = dict(job_meta)
             audio_meta_fast = raw_event.pop("audio_meta", None)
-            event: dict[str, Any] = scrub_pii_obj(raw_event)
+            event: dict[str, Any] = _scrub_hud_obj(raw_event)
             if audio_meta_fast is not None:
                 event["audio_meta"] = audio_meta_fast
             if event["event_type"] != "clear":
@@ -222,6 +246,8 @@ class HudEventBus:
             emotion_hint=body.get("emotion_hint"),
             ttl_ms=ttl_val,
             audio_meta=body.get("audio_meta") if isinstance(body.get("audio_meta"), Mapping) else None,
+            job_id=str(body["job_id"]) if body.get("job_id") is not None else None,
+            job_meta=body.get("job_meta") if isinstance(body.get("job_meta"), Mapping) else None,
         )
 
     def clear(self, *, clear_history: bool = True) -> dict[str, Any]:

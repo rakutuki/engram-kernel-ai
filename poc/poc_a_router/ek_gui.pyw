@@ -1,6 +1,6 @@
 """Zero-Dependency Dark-Slate Native Desktop Cockpit GUI (`ek_gui.pyw`).
 
-Stage-23–26 (`v0.8.0`) On-Demand Desktop UI Process:
+Stage-23–36 (`v1.0.0` GA) On-Demand Desktop UI Process:
 - 100% Python stdlib (`tkinter`, `tkinter.ttk`, `tkinter.filedialog`, `ctypes`, `urllib.request`,
   `threading`, `queue`, `json`, `base64`, `subprocess`, `socket`, `webbrowser`). Zero extra pip packages.
 - Memory model: ~18-25 MB while open, 100% (0 MB) released immediately when closed (`[x]`),
@@ -31,6 +31,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -81,6 +82,7 @@ PALETTE: dict[str, str] = {
     "muted": "#94A3B8",
     "sky": "#38BDF8",
     "emerald": "#34D399",
+    "violet": "#A78BFA",
     "amber": "#FBBF24",
     "red": "#F87171",
     "btn_hover": "#1E2D45",
@@ -463,6 +465,15 @@ class EngramNativeCockpitApp:
         )
         style.map("Emerald.TButton", background=[("active", "#10B981")])
         style.configure(
+            "Violet.TButton",
+            background="#7C3AED",
+            foreground="#F8FAFC",
+            bordercolor=PALETTE["violet"],
+            padding=(10, 6),
+            font=(font_family, 9, "bold"),
+        )
+        style.map("Violet.TButton", background=[("active", "#8B5CF6")])
+        style.configure(
             "Lang.TButton",
             background="#1E293B",
             foreground=PALETTE["sky"],
@@ -626,18 +637,21 @@ class EngramNativeCockpitApp:
         self.tab_vault = ttk.Frame(self.notebook, padding=10)
         self.tab_translate = ttk.Frame(self.notebook, padding=10)
         self.tab_doctor = ttk.Frame(self.notebook, padding=10)
+        self.tab_jobs = ttk.Frame(self.notebook, padding=10)
 
         self.notebook.add(self.tab_overview, text="")
         self.notebook.add(self.tab_mods, text="")
         self.notebook.add(self.tab_vault, text="")
         self.notebook.add(self.tab_translate, text="")
         self.notebook.add(self.tab_doctor, text="")
+        self.notebook.add(self.tab_jobs, text="")
 
         self._build_tab_overview()
         self._build_tab_mods()
         self._build_tab_vault()
         self._build_tab_translate()
         self._build_tab_doctor()
+        self._build_tab_jobs()
 
     def _build_tab_overview(self) -> None:
         # Core Profile Card
@@ -646,22 +660,39 @@ class EngramNativeCockpitApp:
         self.lbl_sec_core = ttk.Label(core_card, style="Section.TLabel")
         self.lbl_sec_core.pack(anchor="w")
 
-        btn_row = ttk.Frame(core_card, style="Card.TFrame")
-        btn_row.pack(fill="x", pady=(8, 6))
+        btn_row_s = ttk.Frame(core_card, style="Card.TFrame")
+        btn_row_s.pack(fill="x", pady=(8, 4))
         self.btn_core_bal = ttk.Button(
-            btn_row,
+            btn_row_s,
             style="Accent.TButton",
             command=lambda: self._on_switch_core("balanced"),
         )
-        self.btn_core_bal.pack(side="left", padx=(0, 8))
+        self.btn_core_bal.pack(side="left", padx=(0, 6))
         self.btn_core_slim = ttk.Button(
-            btn_row,
+            btn_row_s,
             style="Emerald.TButton",
             command=lambda: self._on_switch_core("ultra-slim"),
         )
         self.btn_core_slim.pack(side="left")
+
+        btn_row_m = ttk.Frame(core_card, style="Card.TFrame")
+        btn_row_m.pack(fill="x", pady=(0, 4))
+        self.btn_core_tier_m_4b = ttk.Button(
+            btn_row_m,
+            style="Violet.TButton",
+            command=lambda: self._on_switch_core("tier-m-4b"),
+        )
+        self.btn_core_tier_m_4b.pack(side="left", padx=(0, 6))
+        self.btn_core_tier_m_8b = ttk.Button(
+            btn_row_m,
+            style="Violet.TButton",
+            command=lambda: self._on_switch_core("tier-m-8b"),
+        )
+        self.btn_core_tier_m_8b.pack(side="left")
         self.lbl_core_meta = ttk.Label(core_card, style="CardMuted.TLabel")
         self.lbl_core_meta.pack(anchor="w")
+        self.lbl_v1_telemetry = ttk.Label(core_card, style="CardMuted.TLabel")
+        self.lbl_v1_telemetry.pack(anchor="w", pady=(2, 0))
 
         # Runtime Toggles Card
         tog_card = ttk.Frame(self.tab_overview, style="Card.TFrame", padding=12)
@@ -831,6 +862,8 @@ class EngramNativeCockpitApp:
         self.btn_mod_unmount.pack(side="left", padx=(0, 6))
         self.btn_mod_refresh = ttk.Button(mod_btns, style="Dark.TButton", command=self._refresh_shelf_async)
         self.btn_mod_refresh.pack(side="left", padx=(0, 6))
+        self.btn_mod_lint = ttk.Button(mod_btns, style="Violet.TButton", command=self._on_lint_selected_mod)
+        self.btn_mod_lint.pack(side="left", padx=(0, 6))
         self.btn_mod_import = ttk.Button(mod_btns, style="Emerald.TButton", command=self._on_import_zip)
         self.btn_mod_import.pack(side="right")
 
@@ -1042,11 +1075,55 @@ class EngramNativeCockpitApp:
         act_row.pack(fill="x")
         self.btn_vault_export = ttk.Button(act_row, style="Accent.TButton", command=self._on_vault_export)
         self.btn_vault_export.pack(side="left", padx=(0, 8))
+        self.btn_vault_promote = ttk.Button(act_row, style="Emerald.TButton", command=self._on_vault_promote)
+        self.btn_vault_promote.pack(side="left", padx=(0, 8))
         self.btn_vault_forget = ttk.Button(act_row, command=self._on_vault_forget)
         self.btn_vault_forget.pack(side="left", padx=(0, 8))
         self.lbl_vault_feedback = ttk.Label(act_row, style="CardMuted.TLabel")
         self.lbl_vault_feedback.pack(side="left", padx=(8, 0))
         self._last_vault_status: dict[str, Any] = {}
+
+    def _build_tab_jobs(self) -> None:
+        jobs_card = ttk.Frame(self.tab_jobs, style="Card.TFrame", padding=12)
+        jobs_card.pack(fill="both", expand=True)
+
+        hdr = ttk.Frame(jobs_card, style="Card.TFrame")
+        hdr.pack(fill="x", pady=(0, 6))
+        self.lbl_sec_jobs = ttk.Label(hdr, style="Section.TLabel")
+        self.lbl_sec_jobs.pack(side="left")
+        self.lbl_jobs_feedback = ttk.Label(hdr, style="CardMuted.TLabel")
+        self.lbl_jobs_feedback.pack(side="right")
+
+        self.lbl_turn_taking = ttk.Label(jobs_card, style="CardMuted.TLabel")
+        self.lbl_turn_taking.pack(anchor="w", pady=(0, 8))
+
+        act_row = ttk.Frame(jobs_card, style="Card.TFrame")
+        act_row.pack(side="bottom", fill="x", pady=(8, 0))
+        self.btn_jobs_refresh = ttk.Button(act_row, style="Accent.TButton", command=self._refresh_jobs_async)
+        self.btn_jobs_refresh.pack(side="left", padx=(0, 8))
+        self.btn_job_cancel = ttk.Button(act_row, style="Dark.TButton", command=self._on_cancel_selected_job)
+        self.btn_job_cancel.pack(side="left", padx=(0, 8))
+        self.btn_jobs_flush = ttk.Button(act_row, style="Emerald.TButton", command=self._on_flush_job_notifications)
+        self.btn_jobs_flush.pack(side="left")
+
+        tree_wrap = ttk.Frame(jobs_card, style="Card.TFrame")
+        tree_wrap.pack(side="top", fill="both", expand=True)
+        self.tree_jobs = ttk.Treeview(
+            tree_wrap,
+            columns=("job_id", "state", "lane", "progress"),
+            show="headings",
+            style="Dark.Treeview",
+            height=10,
+        )
+        self.tree_jobs.column("job_id", width=165, anchor="w")
+        self.tree_jobs.column("state", width=110, anchor="center")
+        self.tree_jobs.column("lane", width=120, anchor="center")
+        self.tree_jobs.column("progress", width=340, anchor="w")
+        jobs_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree_jobs.yview)
+        self.tree_jobs.configure(yscrollcommand=jobs_scroll.set)
+        jobs_scroll.pack(side="right", fill="y")
+        self.tree_jobs.pack(side="left", fill="both", expand=True)
+        self._last_turn_taking: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Live Bilingual Language Switching (`ja` <-> `en`)
@@ -1088,11 +1165,14 @@ class EngramNativeCockpitApp:
         self.notebook.tab(2, text=t("tab_vault", L))
         self.notebook.tab(3, text=t("tab_translate", L))
         self.notebook.tab(4, text=t("tab_doctor", L))
+        self.notebook.tab(5, text=t("tab_jobs", L))
 
         # Tab 1
         self.lbl_sec_core.configure(text=t("sec_core_profile", L))
         self.btn_core_bal.configure(text=t("btn_core_balanced", L))
         self.btn_core_slim.configure(text=t("btn_core_ultraslim", L))
+        self.btn_core_tier_m_4b.configure(text=t("btn_core_tier_m_4b", L))
+        self.btn_core_tier_m_8b.configure(text=t("btn_core_tier_m_8b", L))
         self.lbl_sec_toggles.configure(text=t("sec_runtime_toggles", L))
         self.chk_auto_game.configure(text=t("chk_auto_game", L))
         self.chk_turbo.configure(text=t("chk_turbo", L))
@@ -1115,6 +1195,7 @@ class EngramNativeCockpitApp:
         self.btn_mod_mount.configure(text=t("btn_mod_mount", L))
         self.btn_mod_unmount.configure(text=t("btn_mod_unmount", L))
         self.btn_mod_refresh.configure(text=t("btn_mod_refresh", L))
+        self.btn_mod_lint.configure(text=t("btn_mod_lint", L))
         self.btn_mod_import.configure(text=t("btn_mod_import", L))
         self.lbl_sec_mixer.configure(text=t("sec_lora_mixer", L))
         self.btn_apply_mixer.configure(text=t("btn_apply_mixer", L))
@@ -1161,8 +1242,20 @@ class EngramNativeCockpitApp:
         self.tree_vault_topics.heading("chunks", text=t("col_vault_chunks", L))
         self.tree_vault_topics.heading("preview", text=t("col_vault_preview", L))
         self.btn_vault_export.configure(text=t("btn_vault_export", L))
+        self.btn_vault_promote.configure(text=t("btn_vault_promote", L))
         self.btn_vault_forget.configure(text=t("btn_vault_forget", L))
         self._render_vault_status_badges(self._last_vault_status)
+
+        # Track C Jobs Tab
+        self.lbl_sec_jobs.configure(text=t("sec_jobs_status", L))
+        self.btn_jobs_refresh.configure(text=t("btn_jobs_refresh", L))
+        self.btn_job_cancel.configure(text=t("btn_job_cancel", L))
+        self.btn_jobs_flush.configure(text=t("btn_jobs_flush", L))
+        self.tree_jobs.heading("job_id", text=t("col_job_id", L))
+        self.tree_jobs.heading("state", text=t("col_job_state", L))
+        self.tree_jobs.heading("lane", text=t("col_job_lane", L))
+        self.tree_jobs.heading("progress", text=t("col_job_progress", L))
+        self._render_turn_taking_label(self._last_turn_taking)
 
     # ------------------------------------------------------------------
     # Background Polling & Non-Blocking Worker Queue
@@ -1265,6 +1358,7 @@ class EngramNativeCockpitApp:
             self._refresh_vault_topics_async()
             self._refresh_glossary_async()
             self._refresh_doctor_async()
+            self._refresh_jobs_async()
 
     def _render_header_and_boot_banner(self) -> None:
         L = self.lang
@@ -1272,7 +1366,16 @@ class EngramNativeCockpitApp:
 
         if self._status_state == "online":
             c_prof = str(st.get("core_profile") or "balanced").lower()
-            prof_txt = "Ultra-Slim 24L" if c_prof == "ultra-slim" else "Balanced 28L"
+            if c_prof == "ultra-slim":
+                prof_txt = "Ultra-Slim 24L"
+            elif c_prof == "tier-m-4b":
+                prof_txt = "Tier-M 4B 36L"
+            elif c_prof == "tier-m-8b":
+                prof_txt = "Tier-M 8B 36L"
+            elif c_prof == "balanced":
+                prof_txt = "Balanced 28L"
+            else:
+                prof_txt = c_prof
             dev_info = st.get("device_info") or {}
             dev_txt = str(st.get("device") or dev_info.get("device_full_name") or "NPU")[:28]
             fallback = bool(dev_info.get("fallback_active", False))
@@ -1280,6 +1383,8 @@ class EngramNativeCockpitApp:
                 pill_bg, pill_fg = "#3B2F12", PALETTE["amber"]
             elif c_prof == "ultra-slim":
                 pill_bg, pill_fg = "#0D3326", PALETTE["emerald"]
+            elif c_prof.startswith("tier-m"):
+                pill_bg, pill_fg = "#2A1F47", PALETTE["violet"]
             else:
                 pill_bg, pill_fg = "#0C2D42", PALETTE["sky"]
             pill_text = f"● {t('status_online', L)} · {dev_txt} · {prof_txt} (:{self.port})"
@@ -1367,6 +1472,46 @@ class EngramNativeCockpitApp:
             self.lbl_core_meta.configure(
                 text=t("lbl_core_active", self.lang, profile=c_prof, device=dev, ram_mb=float(mem), mods=mods_n)
             )
+            abi_v = str(st.get("egm_abi_version") or "1.0")
+            schema_v = str(st.get("aimod_schema_version") or "1.0")
+            er = st.get("engram_residency") or {}
+            er_mode = str(er.get("mode") or "dram_prefetch")
+            er_pinned = int(er.get("pinned_total_bytes", 0) or 0)
+            er_txt = f"{er_mode} ({er_pinned / 1024.0:.1f} KB)" if er_pinned > 0 else er_mode
+            aj = st.get("async_jobs") or {}
+            aj_active = int(aj.get("active_jobs", aj.get("active_count", 0)) or 0)
+            aj_pending = int(aj.get("held_notifications", aj.get("pending_notifications", 0)) or 0)
+            self.lbl_v1_telemetry.configure(
+                text=t(
+                    "lbl_v1_telemetry",
+                    self.lang,
+                    abi=abi_v,
+                    schema=schema_v,
+                    engram=er_txt,
+                    active=aj_active,
+                    pending=aj_pending,
+                )
+            )
+            sw_supported = bool(st.get("core_switch_supported", True))
+            avail_list = st.get("available_core_profiles") or []
+            avail_map = {
+                str(p.get("profile_name") or "").lower(): bool(p.get("model_exists", False))
+                for p in avail_list
+                if isinstance(p, dict)
+            }
+            for pname, btn in (
+                ("balanced", self.btn_core_bal),
+                ("ultra-slim", self.btn_core_slim),
+                ("tier-m-4b", self.btn_core_tier_m_4b),
+                ("tier-m-8b", self.btn_core_tier_m_8b),
+            ):
+                if not sw_supported:
+                    enabled = False
+                elif avail_map:
+                    enabled = avail_map.get(pname, False)
+                else:
+                    enabled = not pname.startswith("tier-m")
+                btn.configure(state=("normal" if enabled else "disabled"))
             ag = st.get("auto_game") or {}
             tb = st.get("turbo_status") or {}
             vc = st.get("voice") or {}
@@ -1451,8 +1596,11 @@ class EngramNativeCockpitApp:
         )
 
     def _refresh_vault_topics_async(self) -> None:
-        def _done(data: Any, err: Exception | None) -> None:
-            if err is not None or not isinstance(data, dict):
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not isinstance(res, tuple):
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
                 return
             for iid in self.tree_vault_topics.get_children():
                 self.tree_vault_topics.delete(iid)
@@ -1463,16 +1611,23 @@ class EngramNativeCockpitApp:
                 prev = str(item.get("preview") or "")
                 self.tree_vault_topics.insert("", "end", values=(slug, title, cnt, prev))
 
-        self._run_async(lambda: self.http.request_json("GET", "/v1/vault/topics", timeout=3.0), _done)
+        self._run_async(lambda: self.http.request_json("/v1/vault/topics", method="GET", timeout_sec=3.0), _done)
 
     def _on_vault_evict(self) -> None:
-        def _done(_res: Any, err: Exception | None) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
             if err is not None:
                 self.lbl_vault_feedback.configure(text=str(err))
                 return
+            code, data = res
+            if code != 200:
+                self.lbl_vault_feedback.configure(text=str(data.get("message") or f"HTTP {code}"))
+                return
             self.lbl_vault_feedback.configure(text=t("msg_vault_evicted", self.lang))
 
-        self._run_async(lambda: self.http.request_json("POST", "/v1/vault/evict", {}, timeout=5.0), _done)
+        self._run_async(
+            lambda: self.http.request_json("/v1/vault/evict", method="POST", payload={}, timeout_sec=5.0),
+            _done,
+        )
 
     def _selected_vault_slug(self) -> str:
         sel = self.tree_vault_topics.selection()
@@ -1491,12 +1646,47 @@ class EngramNativeCockpitApp:
             if err is not None:
                 self.lbl_vault_feedback.configure(text=str(err))
                 return
-            mod_id = str((res or {}).get("mod_id") or f"user.vault.{slug}")
+            code, data = res
+            if code != 200:
+                self.lbl_vault_feedback.configure(text=str(data.get("message") or f"HTTP {code}"))
+                return
+            mod_id = str((data or {}).get("mod_id") or f"user.vault.{slug}")
             self.lbl_vault_feedback.configure(text=t("msg_vault_exported", self.lang, mod_id=mod_id))
             self._refresh_shelf_async()
 
         self._run_async(
-            lambda: self.http.request_json("POST", "/v1/vault/export_aimod", {"topic_slug": slug}, timeout=15.0),
+            lambda: self.http.request_json(
+                "/v1/vault/export_aimod", method="POST", payload={"topic_slug": slug}, timeout_sec=15.0
+            ),
+            _done,
+        )
+
+    def _on_vault_promote(self) -> None:
+        slug = self._selected_vault_slug()
+        payload: dict[str, Any] = {
+            "topics": [slug] if slug else "*",
+            "register_to_shelf": True,
+            "export_zip": False,
+        }
+        if slug:
+            payload["mod_id"] = f"user.promoted.{slug}"
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_vault_feedback.configure(text=str(err))
+                return
+            code, data = res
+            if code != 200:
+                self.lbl_vault_feedback.configure(text=str(data.get("message") or f"HTTP {code}"))
+                return
+            mod_id = str((data or {}).get("mod_id") or payload.get("mod_id") or "promoted.aimod")
+            self.lbl_vault_feedback.configure(text=t("msg_vault_promoted", self.lang, mod_id=mod_id))
+            self._refresh_shelf_async()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/crystallized/promote", method="POST", payload=payload, timeout_sec=20.0
+            ),
             _done,
         )
 
@@ -1506,15 +1696,137 @@ class EngramNativeCockpitApp:
             self.lbl_vault_feedback.configure(text=t("msg_vault_select_topic", self.lang))
             return
 
-        def _done(_res: Any, err: Exception | None) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
             if err is not None:
                 self.lbl_vault_feedback.configure(text=str(err))
+                return
+            code, data = res
+            if code != 200:
+                self.lbl_vault_feedback.configure(text=str(data.get("message") or f"HTTP {code}"))
                 return
             self.lbl_vault_feedback.configure(text=t("msg_vault_forgotten", self.lang, slug=slug))
             self._refresh_vault_topics_async()
 
         self._run_async(
-            lambda: self.http.request_json("POST", "/v1/vault/forget", {"topic_slug": slug}, timeout=5.0),
+            lambda: self.http.request_json(
+                "/v1/vault/forget", method="POST", payload={"topic_slug": slug}, timeout_sec=5.0
+            ),
+            _done,
+        )
+
+    # ------------------------------------------------------------------
+    # Tab 6 Actions (Track C Async Dual-Brain Jobs & Turn-Taking Gate)
+    # ------------------------------------------------------------------
+
+    def _render_turn_taking_label(self, tt: dict[str, Any], *, pending_override: int | None = None) -> None:
+        gate = tt.get("turn_taking_gate") if isinstance(tt.get("turn_taking_gate"), dict) else tt
+        mode = str(gate.get("presence_mode") or "active")
+        vad = "ON" if gate.get("vad_speaking") else "OFF"
+        tts = "ON" if gate.get("tts_playing") else "OFF"
+        if pending_override is not None:
+            pending = int(pending_override)
+        else:
+            pending = int(
+                tt.get("pending_notifications", gate.get("held_notifications", gate.get("pending_count", 0))) or 0
+            )
+        self.lbl_turn_taking.configure(
+            text=t("lbl_turn_taking", self.lang, mode=mode, vad=vad, tts=tts, pending=pending)
+        )
+
+    def _refresh_jobs_async(self) -> None:
+        def _work() -> tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]:
+            r_jobs = self.http.request_json("/v1/jobs?limit=50", method="GET", timeout_sec=3.0)
+            r_tt = self.http.request_json("/v1/jobs/turn_taking", method="GET", timeout_sec=3.0)
+            return r_jobs, r_tt
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not isinstance(res, tuple):
+                return
+            (c_j, d_j), (c_t, d_t) = res
+            pending_from_jobs: int | None = None
+            if c_j == 200 and isinstance(d_j, dict):
+                if "pending_notifications" in d_j:
+                    pending_from_jobs = int(d_j.get("pending_notifications") or 0)
+                for iid in self.tree_jobs.get_children():
+                    self.tree_jobs.delete(iid)
+                for j in d_j.get("jobs") or []:
+                    if not isinstance(j, dict):
+                        continue
+                    jid = str(j.get("job_id") or "")
+                    if not jid:
+                        continue
+                    res_sum = str(j.get("result_summary") or "").strip()
+                    err_msg = str(j.get("error_message") or "").strip()
+                    cur_step = str(j.get("current_step") or "").strip()
+                    pct = float(j.get("progress_pct", 0.0) or 0.0)
+                    title = str(j.get("title") or "").strip()
+                    if res_sum:
+                        prog_txt = res_sum
+                    elif err_msg:
+                        prog_txt = f"ERROR: {err_msg}"
+                    elif cur_step:
+                        prog_txt = f"{pct:.0f}% · {cur_step}"
+                    else:
+                        prog_txt = str(j.get("progress_summary") or j.get("summary") or title)
+                    self.tree_jobs.insert(
+                        "",
+                        "end",
+                        iid=jid,
+                        values=(
+                            jid,
+                            str(j.get("state") or ""),
+                            str(j.get("worker_lane") or ""),
+                            prog_txt[:90],
+                        ),
+                    )
+            if c_t == 200 and isinstance(d_t, dict):
+                merged_tt = dict(d_t)
+                if pending_from_jobs is not None:
+                    merged_tt["pending_notifications"] = pending_from_jobs
+                self._last_turn_taking = merged_tt
+                self._render_turn_taking_label(merged_tt, pending_override=pending_from_jobs)
+
+        self._run_async(_work, _done)
+
+    def _on_cancel_selected_job(self) -> None:
+        sel = self.tree_jobs.selection()
+        if not sel:
+            self.lbl_jobs_feedback.configure(text=t("msg_select_job", self.lang))
+            return
+        jid = sel[0]
+        safe_jid = urllib.parse.quote(str(jid), safe="")
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_jobs_feedback.configure(text=str(err))
+                return
+            code, data = res
+            if code == 200:
+                self.lbl_jobs_feedback.configure(text=t("msg_job_cancelled", self.lang, job_id=jid))
+                self._refresh_jobs_async()
+            else:
+                self.lbl_jobs_feedback.configure(text=str(data.get("message") or f"HTTP {code}"))
+
+        self._run_async(
+            lambda: self.http.request_json(f"/v1/jobs/{safe_jid}/cancel", method="POST", payload={}, timeout_sec=5.0),
+            _done,
+        )
+
+    def _on_flush_job_notifications(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_jobs_feedback.configure(text=str(err))
+                return
+            code, data = res
+            if code == 200 and isinstance(data, dict):
+                cnt = len(data.get("notifications") or [])
+                self.lbl_jobs_feedback.configure(text=t("msg_jobs_flushed", self.lang, count=cnt))
+                self._refresh_jobs_async()
+            else:
+                self.lbl_jobs_feedback.configure(text=str((data or {}).get("message") or f"HTTP {code}"))
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/jobs/ready_notifications?flush=1&consume=0", method="GET", timeout_sec=5.0),
             _done,
         )
 
@@ -1759,6 +2071,48 @@ class EngramNativeCockpitApp:
 
         self._run_async(
             lambda: self.http.request_json("/v1/mods/unmount", method="POST", payload={"mod_id": mid}),
+            _done,
+        )
+
+    def _on_lint_selected_mod(self) -> None:
+        sel = self.tree_mods.selection()
+        if not sel:
+            self.lbl_mod_feedback.configure(text=t("msg_select_mod", self.lang))
+            return
+        mid = sel[0]
+        info = self._shelf_items_by_id.get(mid) or {}
+        payload: dict[str, Any] = {"mod_id": mid, "target_lang": self.lang}
+        mpath = info.get("path") or info.get("mod_dir")
+        if mpath:
+            payload["path"] = str(mpath)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.lbl_mod_feedback.configure(text=str(err))
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
+                self.lbl_mod_feedback.configure(text=str((data or {}).get("message") or f"HTTP {code}"))
+                return
+            passed = int(data.get("gates_passed", data.get("passed_gates", 0)) or 0)
+            total = int(data.get("gates_total", data.get("total_gates", 8)) or 8)
+            if data.get("passed"):
+                self.lbl_mod_feedback.configure(
+                    text=t("msg_lint_pass", self.lang, passed=passed, total=total, mod_id=mid)
+                )
+            else:
+                failed_list = [
+                    f"G{g.get('gate_id')}:{g.get('name')}"
+                    for g in (data.get("gates") or [])
+                    if isinstance(g, dict) and not g.get("passed", True)
+                ] or [str(x) for x in (data.get("failed_gates") or [])]
+                failed = ",".join(failed_list[:4]) or "error"
+                self.lbl_mod_feedback.configure(
+                    text=t("msg_lint_fail", self.lang, passed=passed, total=total, failed=failed)
+                )
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/mods/lint", method="POST", payload=payload, timeout_sec=15.0),
             _done,
         )
 
@@ -2092,11 +2446,24 @@ def run_headless_self_check() -> dict[str, Any]:
                         {
                             "status": "ok",
                             "ready": True,
+                            "version": "1.0.0",
+                            "api_version": "1.0",
+                            "egm_abi_version": "1.0",
+                            "aimod_schema_version": "1.0",
                             "startup_phase": "ready",
                             "startup_elapsed_ms": 310.0,
                             "core_profile": "balanced",
                             "device": "Intel(R) AI Boost",
                             "device_info": {"resolved_device": "NPU", "fallback_active": False},
+                            "engram_residency": {"mode": "dram_prefetch", "pinned_total_bytes": 0},
+                            "async_jobs": {"active_jobs": 0, "held_notifications": 0},
+                            "core_switch_supported": True,
+                            "available_core_profiles": [
+                                {"profile_name": "balanced", "tier": "S", "model_exists": True},
+                                {"profile_name": "ultra-slim", "tier": "S", "model_exists": True},
+                                {"profile_name": "tier-m-4b", "tier": "M", "model_exists": False},
+                                {"profile_name": "tier-m-8b", "tier": "M", "model_exists": False},
+                            ],
                             "mods": ["demo.mod"],
                             "memory_mb": {"working_set_mb": 1450.0},
                             "auto_game": {"enabled": False},
@@ -2147,6 +2514,22 @@ def run_headless_self_check() -> dict[str, Any]:
                 return
             if self.path.startswith("/v1/system/doctor"):
                 self._send(200, {"checks": {"npu_silicon": {"status": "ok", "summary": "Mock NPU OK"}}})
+                return
+            if self.path.startswith("/v1/jobs/turn_taking"):
+                self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "turn_taking_gate": {
+                            "presence_mode": "active",
+                            "vad_speaking": False,
+                            "tts_playing": False,
+                        },
+                    },
+                )
+                return
+            if self.path.startswith("/v1/jobs"):
+                self._send(200, {"status": "ok", "jobs": [], "count": 0, "pending_notifications": 0})
                 return
             self._send(200, {"status": "ok"})
 

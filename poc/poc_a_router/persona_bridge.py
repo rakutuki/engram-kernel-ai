@@ -17,9 +17,11 @@ Hard Invariants:
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -401,7 +403,7 @@ _MEMORY_NOISE_PATTERNS: tuple[str, ...] = (
 
 _MEMORY_EVENT_HINT_RE = re.compile(
     r"(?:\b(?:died|killed|kia|fell\s+on|lost\s+on|wall\s+of\s+names|sortie|operation|"
-    r"mission|gids|believing\s+they\s+died|memorial|casualt(?:y|ies)|survivor'?s?\s+guilt|"
+    r"mission|believing\s+they\s+died|memorial|casualt(?:y|ies)|survivor'?s?\s+guilt|"
     r"horde|evac|ambush|fallen|locker)\b|戦死|追悼|出撃|作戦|帰らなかっ)",
     re.IGNORECASE,
 )
@@ -493,6 +495,260 @@ _QUOTED_DIALOGUE_RE = re.compile(r"\"[^\"]{0,240}\"")
 _JA_FP_FEMALE_RE = re.compile(r"一人称\s*[:：]\s*(?:あたし|あたい)")
 _JA_FP_MALE_RE = re.compile(r"一人称\s*[:：]\s*(?:俺|僕|わし)")
 
+# ---------------------------------------------------------------------------
+# Stage-33 Generic Context Extractors & Dossier Digest Cache (100% IP-Neutral)
+# ---------------------------------------------------------------------------
+
+_GENERIC_PLAYER_HANDLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bcall\s+(?:them|the\s+pilot|the\s+player)\s+['\"`]?([A-Za-z0-9ぁ-んァ-ヶ一-龥'\-]{2,20})['\"`]?", re.IGNORECASE),
+    re.compile(r"\b(?:player|pilot)(?:'s)?\s+(?:callsign|name|handle)\s*(?:is|[:=])\s*['\"`]?([A-Za-z0-9ぁ-んァ-ヶ一-龥'\-]{2,20})['\"`]?", re.IGNORECASE),
+    re.compile(r"\btalking\s+to\s+(?:pilot|cadet|officer|lt\.?|capt\.?)?\s*['\"`]?([A-Za-z0-9ぁ-んァ-ヶ一-龥'\-]{2,20})['\"`]?", re.IGNORECASE),
+    re.compile(r"(?:相手|プレイヤー)の(?:コールサイン|呼び名|名前)は[「『]?([^」』、。\s\n]{1,20})[」』]?"),
+    re.compile(r"短縮呼び[：:]\s*[「『]?([^」』、。\s\n]{1,20})[」』]?"),
+)
+
+_GENERIC_TIME_OF_DAY_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:late\s+at\s+night|late\s+night|past\s+midnight|after\s+lights\s+out)\b|深夜|消灯後", re.IGNORECASE), "時間帯=深夜"),
+    (re.compile(r"\b(?:at\s+dawn|early\s+dawn|daybreak|first\s+light)\b|夜明け|明け方", re.IGNORECASE), "時間帯=夜明け"),
+    (re.compile(r"\b(?:in\s+the\s+morning|early\s+morning|morning\s+light)\b|時間帯[：:=]朝|朝のラウンジ", re.IGNORECASE), "時間帯=朝"),
+    (re.compile(r"\b(?:in\s+the\s+afternoon|midday|noon)\b|時間帯[：:=]昼|昼下がり", re.IGNORECASE), "時間帯=昼"),
+    (re.compile(r"\b(?:in\s+the\s+evening|dusk|sunset|sundown)\b|時間帯[：:=]夕方|夕暮れ", re.IGNORECASE), "時間帯=夕方"),
+    (re.compile(r"\b(?:at\s+night|tonight|nighttime)\b|時間帯[：:=]夜", re.IGNORECASE), "時間帯=夜"),
+)
+
+_GENERIC_MOOD_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*grieving\b|\bis\s+grieving\b|深い悲嘆", re.IGNORECASE), "気分=深い悲嘆"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*subdued\b|\bsubdued\s+mood\b|沈鬱", re.IGNORECASE), "気分=沈鬱"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*haunted\b|トラウマ|引きずって", re.IGNORECASE), "気分=苦い記憶を引きずっている"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*shaken\b|\bshaken\s+from\b|動揺している", re.IGNORECASE), "気分=戦闘の衝撃で動揺"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*hurt\b|\bheartbreak\b|傷心", re.IGNORECASE), "気分=傷心"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*buoyant\b|高揚している", re.IGNORECASE), "気分=勝利後の高揚"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*happy\b|\bin\s+a\s+good\s+mood\b|上機嫌", re.IGNORECASE), "気分=上機嫌"),
+    (re.compile(r"\b(?:mood|feeling)\s*[:=]\s*sad\b", re.IGNORECASE), "気分=悲しみ"),
+)
+
+_GENERIC_TRAIT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsurvivors?_guilt\b|\bsurvivor'?s\s+guilt\b|生存者バイアス|生き残った罪悪感", re.IGNORECASE), "生存者の罪悪感"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\breckless\b|獲得特性[^\n]{0,40}無謀", re.IGNORECASE), "無謀"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bdevoted\b|獲得特性[^\n]{0,40}献身", re.IGNORECASE), "献身"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bprotective\b|獲得特性[^\n]{0,40}庇護", re.IGNORECASE), "仲間思い・庇護欲"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bhardened\b|獲得特性[^\n]{0,40}歴戦", re.IGNORECASE), "歴戦で肝が据わった"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bwithdrawn\b|獲得特性[^\n]{0,40}閉じこも", re.IGNORECASE), "寡黙・内向化"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bbitter\b|獲得特性[^\n]{0,40}皮肉", re.IGNORECASE), "苦味・皮肉"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bsombr?e\b|獲得特性[^\n]{0,40}厳粛", re.IGNORECASE), "厳粛"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bwarmed\b|獲得特性[^\n]{0,40}心を開", re.IGNORECASE), "打ち解け"),
+    (re.compile(r"\btraits?\b[^\n]{0,80}\bhopeful\b|獲得特性[^\n]{0,40}希望", re.IGNORECASE), "前向き"),
+)
+
+_GENERIC_STAT_PATTERNS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
+    ("sorties_together", re.compile(r"(?:sorties_together|sorties\s+together|flown\s+together|flew\s+together)\s*[:=]?\s*(\d+)", re.IGNORECASE), "共闘出撃", "回"),
+    ("came_home_together", re.compile(r"(?:came_home_together|came\s+home\s+together|survived\s+together)\s*[:=]?\s*(\d+)", re.IGNORECASE), "共に生還", "回"),
+    ("their_kills_with_you", re.compile(r"(?:their_kills_with_you|their\s+kills\s+with\s+you|your\s+partner'?s?\s+kills)\s*[:=]?\s*(\d+)", re.IGNORECASE), "自身の同行撃破", "体"),
+    ("your_kills_with_them", re.compile(r"(?:your_kills_with_them|your\s+kills\s+with\s+them|player\s+kills\s+together)\s*[:=]?\s*(\d+)", re.IGNORECASE), "相手の同行撃破", "体"),
+    ("you_covered_them", re.compile(r"(?:you_covered_them|covered\s+(?:them|you)|assisted\s+times?)\s*[:=]?\s*(\d+)", re.IGNORECASE), "援護", "回"),
+    ("wingmates_lost_together", re.compile(r"(?:wingmates_lost_together|lost\s+together)\s*[:=]?\s*(\d+)", re.IGNORECASE), "喪失僚機", "名"),
+    ("conversations", re.compile(r"(?:conversations|chats\s+together)\s*[:=]?\s*(\d+)", re.IGNORECASE), "会話", "回"),
+    ("completed_sorties", re.compile(r"completed\s+(\d+)\s+sorties", re.IGNORECASE), "出撃歴", "回"),
+    ("total_kills", re.compile(r"killed\s+(\d+)\s+[A-Za-z0-9\-]+", re.IGNORECASE), "累計撃破", "体"),
+)
+
+_RECENT_OPENINGS_BLOCK_RE = re.compile(
+    r"(?:recent_openings|recent\s+openings|don't\s+start\s+with|avoid\s+repeating\s+(?:these\s+)?(?:recent\s+)?openings|"
+    r"最近の書き出し|直近の切り出し|直近の冒頭)\s*[:：]?\s*([^\n]*(?:\n(?:\s*[-*•\"「].+)){0,6})",
+    re.IGNORECASE,
+)
+_EXPLICIT_LENGTH_CAP_RE = re.compile(
+    r"(?:\b(?:under|max(?:imum)?|no\s+more\s+than)\s+(?:[12]?\d|3[0-5])\s+words\b"
+    r"|\b(?:one|1)\s+sentence\s+only\b"
+    r"|\bmax(?:imum)?\s+(?:[1-9]\d|1[0-4]\d)\s+char(?:acter)?s\b"
+    r"|(?:[1-9]\d|1[0-2]\d)文字以内"
+    r"|1文(?:のみ|以内))",
+    re.IGNORECASE,
+)
+
+_DOSSIER_BLOCK_CUSTOM_RE = re.compile(
+    r"(?:WHO\s+YOU\s+ARE\.\s*This\s+decides\s+who\s+you\s+are[^\n]*\n<<<\n([\s\S]{15,3500}?)\n>>>"
+    r"|(?:^|\n)(?:BACKGROUND|背景設定)\s*[:：]\s*([^\n][\s\S]{12,3200}?)(?:(?=\n\s*(?:HOW\s+YOU\s+TALK|REMEMBER\s+WHO\s+YOU\s+ARE|LAST\s+TIME|SAID\s+BEFORE|EARLIER\s+CONVERSATIONS|SCENE\s+DIRECTION|COMMON\s+RULES|OUTPUT\s+RULES|RULES\s*:|The\s+\[word\]\s+at\s+the\s+start))|\Z))",
+    re.IGNORECASE,
+)
+_DOSSIER_BLOCK_STANDARD_RE = re.compile(
+    r"(?:WHO\s+YOU\s+ARE\s*\([^)\n]{5,360}\)\s*[:：]\s*\n?([\s\S]{30,5200}?)"
+    r"|あなたの人物(?:情報|設定)[^\n:：]{0,200}[:：]\s*\n?([\s\S]{30,5200}?))"
+    r"(?:(?=\n\s*(?:HOW\s+YOU\s+TALK|LAST\s+TIME|SAID\s+BEFORE|EARLIER\s+CONVERSATIONS|SCENE\s+DIRECTION|COMMON\s+RULES|OUTPUT\s+RULES|RULES\s*:|The\s+\[word\]\s+at\s+the\s+start|前回[（(]|以前の会話[（(]))|\Z)",
+    re.IGNORECASE,
+)
+_DOSSIER_STOP_HEADINGS_RE = re.compile(
+    r"\n\s*(?:HOW\s+YOU\s+TALK|REMEMBER\s+WHO\s+YOU\s+ARE|LAST\s+TIME|SAID\s+BEFORE|"
+    r"EARLIER\s+CONVERSATIONS|SCENE\s+DIRECTION|COMMON\s+RULES|OUTPUT\s+RULES|RULES\s*:|"
+    r"The\s+\[word\]\s+at\s+the\s+start|前回[（(]|以前の会話[（(]|シーン指示)",
+    re.IGNORECASE,
+)
+
+_DOSSIER_AGE_RE = re.compile(r"\b(\d{2})\s*(?:years?\s+old|-year-old)\b|(\d{2})歳", re.IGNORECASE)
+_DOSSIER_ORIGIN_RE = re.compile(
+    r"\b(?:from|born\s+in|grew\s+up\s+in|hometown\s*(?:is|[:=]))\s+([A-Z][A-Za-z'\-]{2,22}(?:\s+[A-Z][A-Za-z'\-]{2,18})?)\b"
+    r"|([ぁ-んァ-ヶ一-龥A-Za-z]{2,14})出身",
+    re.IGNORECASE,
+)
+_GENERIC_DOSSIER_MOTIFS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:farmer|farming|farmhouse|orchard|rice\s+field)\b|農家", re.IGNORECASE), "農家出身で粘り強い"),
+    (re.compile(r"\b(?:swordsman|fencer|kendo|blade|melee|close[- ]range|close\s+quarters)\b|剣士|剣術|近接戦|白兵", re.IGNORECASE), "近接・白兵戦を得意とする"),
+    (re.compile(r"\b(?:sniper|marksman|long[- ]range|sharpshooter|precision\s+fire)\b|狙撃|遠距離", re.IGNORECASE), "中〜遠距離の精密射撃が得意"),
+    (re.compile(r"\b(?:mechanic|engineer|engines?|thrust|wrench|tinker)\b|整備|機械いじり|エンジン", re.IGNORECASE), "機体整備や機構に詳しい"),
+    (re.compile(r"\b(?:notebook|diagrams?|sketches?|notes|manual|archive)\b|図解|ノート|教範", re.IGNORECASE), "記録・図解ノートを重視する研究熱心な一面"),
+    (re.compile(r"\b(?:cook|cooking|ramen|rice\s+ball|bakery|chef|hungry|food)\b|料理|食堂|食べ", re.IGNORECASE), "料理や食事を大切にする"),
+    (re.compile(r"\b(?:hates?\s+coffee|dislikes?\s+coffee)\b|コーヒーが嫌い", re.IGNORECASE), "コーヒーが苦手"),
+    (re.compile(r"\b(?:loves?\s+tea|green\s+tea|tea\s+drinker)\b|お茶好き|緑茶", re.IGNORECASE), "お茶を好む"),
+    (re.compile(r"\b(?:coffee|espresso|caffeine)\b|コーヒー好き", re.IGNORECASE), "コーヒーを好む"),
+    (re.compile(r"\b(?:older\s+brother|elder\s+brother|sister|sibling|family\s+business)\b|兄|姉|弟|妹|家族", re.IGNORECASE), "家族への強い想いを抱えている"),
+    (re.compile(r"\b(?:military\s+family|officer'?s\s+daughter|officer'?s\s+son)\b|軍人家系|士官の娘", re.IGNORECASE), "軍人家系出身で規律意識が高い"),
+    (re.compile(r"\b(?:music|guitar|piano|record|song|sing)\b|音楽|歌", re.IGNORECASE), "音楽を好む"),
+    (re.compile(r"\b(?:book|books|reading|novel|poetry|library)\b|読書|本好き", re.IGNORECASE), "読書好き"),
+    (re.compile(r"\b(?:quiet|soft[- ]spoken|talks?\s+slowly|speaks?\s+slowly|few\s+words)\b|ゆっくりと話す|寡黙", re.IGNORECASE), "落ち着いた穏やかな話し方"),
+    (re.compile(r"\b(?:veteran|survivor|frontline|scarred|hardened)\b|歴戦|古参", re.IGNORECASE), "過酷な前線を生き抜いた経験を持つ"),
+    (re.compile(r"\b(?:story\s+for\s+everything|anecdote|old\s+stories)\b|逸話|昔話", re.IGNORECASE), "経験に裏打ちされた逸話が多い"),
+)
+
+
+class DossierDigestCache:
+    """Deterministic SHA-256[:16] LRU cache turning long EN/JA dossiers into compact JA digests (`< 0.1 ms` hit)."""
+
+    def __init__(self, max_entries: int = 256) -> None:
+        self._max_entries = max(32, int(max_entries))
+        self._cache: OrderedDict[str, str] = OrderedDict()
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+    def get_or_build(
+        self,
+        dossier_text: str,
+        *,
+        rules: Mapping[str, Any] | None = None,
+        no_romance: bool = False,
+    ) -> tuple[str, str, bool]:
+        """Return `(digest_ja, sha256_prefix_16, cache_hit)`."""
+        raw = str(dossier_text or "").strip()
+        if len(raw) < 15:
+            return "", "", False
+        vocab = (rules or {}).get("dossier_digest_vocab") if isinstance(rules, (dict, Mapping)) else None
+        vocab_sig = str(id(vocab)) if isinstance(vocab, Mapping) else "0"
+        d_hash = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        ckey = f"{d_hash}:{vocab_sig}:{int(no_romance)}"
+        cached = self._cache.get(ckey)
+        if cached is not None:
+            self._cache.move_to_end(ckey)
+            return cached, d_hash, True
+
+        digest = self._build_digest_ja(raw, vocab=vocab if isinstance(vocab, Mapping) else None, no_romance=no_romance)
+        self._cache[ckey] = digest
+        while len(self._cache) > self._max_entries:
+            self._cache.popitem(last=False)
+        return digest, d_hash, False
+
+    @staticmethod
+    def _build_digest_ja(
+        raw_text: str,
+        *,
+        vocab: Mapping[str, Any] | None = None,
+        no_romance: bool = False,
+    ) -> str:
+        low = raw_text.lower()
+        parts: list[str] = []
+
+        # 1. Age
+        m_age = _DOSSIER_AGE_RE.search(raw_text)
+        if m_age:
+            age_s = m_age.group(1) or m_age.group(2)
+            if age_s:
+                parts.append(f"年齢{age_s}歳")
+
+        # 2. Origin / hometown (mapped via vocab["origins"] when provided)
+        origins_map = vocab.get("origins") if isinstance(vocab, Mapping) and isinstance(vocab.get("origins"), Mapping) else {}
+        origin_ja = ""
+        for k_orig, v_orig in origins_map.items():
+            kl = str(k_orig).strip().lower()
+            if kl and kl in low:
+                if not kl.isascii() or _compile_alnum_boundary_lower(kl).search(low):
+                    origin_ja = str(v_orig).strip()
+                    break
+        if not origin_ja:
+            m_orig = _DOSSIER_ORIGIN_RE.search(raw_text)
+            if m_orig:
+                cand_o = (m_orig.group(1) or m_orig.group(2) or "").strip()
+                if cand_o and cand_o.lower() not in _NON_NAME_STOPWORDS:
+                    origin_ja = str(origins_map.get(cand_o.lower(), cand_o))
+        if origin_ja:
+            parts.append(f"出身={origin_ja}")
+
+        # 3. Rule-driven motifs / specialties / traits
+        features: list[str] = []
+        if isinstance(vocab, Mapping):
+            for section_key in ("specialties", "motifs", "traits"):
+                sec = vocab.get(section_key)
+                if isinstance(sec, Sequence) and not isinstance(sec, (str, bytes)):
+                    for item in sec:
+                        if not isinstance(item, Mapping):
+                            continue
+                        pat_s = str(item.get("pattern") or "").strip()
+                        lbl_s = str(item.get("label_ja") or "").strip()
+                        if not pat_s or not lbl_s or lbl_s in features:
+                            continue
+                        pc = _compile_icase(pat_s)
+                        if pc is not None and pc.search(raw_text):
+                            features.append(lbl_s)
+                        if len(features) >= 6:
+                            break
+                elif isinstance(sec, Mapping):
+                    for pat_s, lbl_s in sec.items():
+                        pl = str(pat_s).strip().lower()
+                        ls = str(lbl_s).strip()
+                        if pl and ls and ls not in features and pl in low:
+                            if not pl.isascii() or _compile_alnum_boundary_lower(pl).search(low):
+                                features.append(ls)
+                        if len(features) >= 6:
+                            break
+
+        # 4. Generic built-in EN/JA motif extraction
+        for pat_c, lbl in _GENERIC_DOSSIER_MOTIFS:
+            if len(features) >= 7:
+                break
+            if lbl not in features and pat_c.search(raw_text):
+                features.append(lbl)
+
+        if features:
+            parts.append("経歴・特徴=" + "、".join(features[:6]))
+
+        # 5. If text already contains concise Japanese background prose, preserve a clean excerpt
+        ja_chars = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]", raw_text))
+        if ja_chars >= 12:
+            ja_lines = [
+                re.sub(r"\s+", " ", ln).strip()
+                for ln in raw_text.splitlines()
+                if len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]", ln)) >= 8
+                and not PersonaBridge._is_memory_noise_line(ln.strip(), ln.strip().lower())
+            ]
+            if ja_lines:
+                ja_snip = " ".join(ja_lines)[:150].rstrip("、, ")
+                parts.append(f"背景メモ={ja_snip}")
+        elif not features and len(raw_text) <= 450:
+            # Compact English custom background without known motifs: keep brief sanitized hint
+            clean_en = re.sub(r"\s+", " ", raw_text).strip()[:140]
+            parts.append(f"設定要点={clean_en}")
+
+        if no_romance:
+            parts.append("関係制約=戦友関係のみ（恋愛禁止）")
+
+        if not parts:
+            return ""
+        out = "。".join(parts) + "。"
+        if len(out) > 350:
+            out = out[:349].rstrip("、。 ") + "。"
+        return out
+
+
+_DOSSIER_DIGEST_CACHE = DossierDigestCache(max_entries=256)
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses & Rules Loader
@@ -537,6 +793,19 @@ class DistilledPersona:
     rejected_reason: str = ""
     character_id: str = ""
     is_trainee: bool = False
+    player_handle: str = ""
+    world_state_ja: str = ""
+    mood_and_traits_ja: str = ""
+    relationship_stats_ja: str = ""
+    relationship_stats: tuple[tuple[str, str], ...] = ()
+    episodic_recall_ja: str = ""
+    recent_openings: tuple[str, ...] = ()
+    dossier_digest_ja: str = ""
+    dossier_hash: str = ""
+    dossier_cache_hit: bool = False
+    explicit_length_cap: bool = False
+    has_custom_background: bool = False
+    active_story_locks: tuple[str, ...] = ()
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {
@@ -557,6 +826,17 @@ class DistilledPersona:
             "approach_multibeat": self.approach_multibeat,
             "forbidden_terms_count": len(self.forbidden_terms),
             "has_rejected_draft": bool(self.rejected_draft),
+            "player_handle": self.player_handle,
+            "has_world_state": bool(self.world_state_ja),
+            "has_mood_traits": bool(self.mood_and_traits_ja),
+            "has_relationship_stats": bool(self.relationship_stats_ja),
+            "has_episodic_recall": bool(self.episodic_recall_ja),
+            "recent_openings_count": len(self.recent_openings),
+            "dossier_digest_chars": len(self.dossier_digest_ja),
+            "dossier_cache_hit": self.dossier_cache_hit,
+            "active_story_locks": list(self.active_story_locks),
+            "explicit_length_cap": self.explicit_length_cap,
+            "has_custom_background": self.has_custom_background,
             "source_chars": self.source_chars,
             "distilled_chars": len(self.distilled_system_ja),
             "persona_bridge_ms": round(self.elapsed_ms, 3),
@@ -650,13 +930,112 @@ def is_domain_focused_query(user_query: str, rules: Mapping[str, Any] | None = N
     return any(dk in q for dk in domain_kws)
 
 
+_DEFAULT_MECHANICS_META_PATTERNS: tuple[str, ...] = (
+    "どのキー",
+    "何キー",
+    "何のキー",
+    "キー操作",
+    "キー押し",
+    "キーを押し",
+    "ボタン操作",
+    "コマンド入力",
+    "操作方法",
+    "操作手順",
+    "押し方",
+    "入力する",
+    "入力の仕方",
+    "番号って",
+    "番号は",
+    "システム仕様",
+    "仕様では",
+    "仕様って",
+    "どういう仕様",
+    "仕組みって",
+    "仕組みは",
+    "どうやって解放",
+    "先に開け",
+    "先に解放",
+    "パーマデス",
+    "セーブ",
+    "マルチプレイ",
+    "co-op",
+    "coop",
+    "カスタムキャラ",
+    "カスタムパイロット",
+    "keybind",
+)
+
+_MECHANICS_ROMANCE_SYSTEM_RE = re.compile(
+    r"(?:好感度|恋愛|交際|破局|形見)[^\n]{0,12}(?:仕様|仕組み|条件|方法|ルール|クールダウン)",
+    re.IGNORECASE,
+)
+
+
+def is_mechanics_meta_query(user_query: str, rules: Mapping[str, Any] | None = None) -> bool:
+    """Data-driven check for controls/system-mechanics meta questions (100% IP-neutral)."""
+    q = str(user_query or "").strip().lower()
+    if not q:
+        return False
+    # Allow explicit system questions about romance/affection mechanics even if they contain romance words
+    if _MECHANICS_ROMANCE_SYSTEM_RE.search(q):
+        return True
+    rom_kws: list[str] = [k.lower() for k in _DEFAULT_ROMANCE_FOCUS_KEYWORDS]
+    if isinstance(rules, (dict, Mapping)):
+        raw_rom = rules.get("romance_focus_keywords")
+        if isinstance(raw_rom, Sequence) and not isinstance(raw_rom, (str, bytes)):
+            for rk in raw_rom:
+                rks = str(rk).strip().lower()
+                if rks and rks not in rom_kws:
+                    rom_kws.append(rks)
+    if any(rk in q for rk in rom_kws):
+        return False
+    if any(pat in q for pat in _DEFAULT_MECHANICS_META_PATTERNS):
+        return True
+    if isinstance(rules, (dict, Mapping)):
+        raw_meta = rules.get("mechanics_meta_keywords")
+        if isinstance(raw_meta, Sequence) and not isinstance(raw_meta, (str, bytes)):
+            for mk in raw_meta:
+                mks = str(mk).strip().lower()
+                if mks and mks in q:
+                    return True
+    return False
+
+
+_EPISODIC_PERSONAL_RECALL_CUES: tuple[str, ...] = (
+    "昨日", "前回", "さっき", "この前", "覚えてる", "覚えている",
+    "何機", "何回", "何戦", "落としたんだっけ", "撃墜数", "援護してくれ", "助けてくれた",
+)
+
+
+def classify_query_focus(user_query: str, rules: Mapping[str, Any] | None = None) -> str:
+    """Classify query focus into `'mechanics_meta'`, `'domain_lore'`, or `'none'`."""
+    if is_mechanics_meta_query(user_query, rules):
+        return "mechanics_meta"
+    q_low = str(user_query or "").strip().lower()
+    if any(cue in q_low for cue in _EPISODIC_PERSONAL_RECALL_CUES):
+        return "none"
+    if is_domain_focused_query(user_query, rules):
+        return "domain_lore"
+    return "none"
+
+
 class PersonaBridge:
-    """Fast (`< 0.5 ms`), data-driven 3-tier persona distiller for game roleplay."""
+    """Fast (`< 8 ms`), data-driven PersonaBridge 2.0 distiller for game roleplay."""
 
     @staticmethod
     def is_domain_focused_query(user_query: str, rules: Mapping[str, Any] | None = None) -> bool:
         """Delegate to data-driven `is_domain_focused_query(user_query, rules)`."""
         return is_domain_focused_query(user_query, rules)
+
+    @staticmethod
+    def is_mechanics_meta_query(user_query: str, rules: Mapping[str, Any] | None = None) -> bool:
+        """Delegate to data-driven `is_mechanics_meta_query(user_query, rules)`."""
+        return is_mechanics_meta_query(user_query, rules)
+
+    @staticmethod
+    def classify_query_focus(user_query: str, rules: Mapping[str, Any] | None = None) -> str:
+        """Delegate to 3-way focus classifier (`'mechanics_meta' | 'domain_lore' | 'none'`)."""
+        return classify_query_focus(user_query, rules)
 
     @staticmethod
     def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -2086,6 +2465,457 @@ class PersonaBridge:
         speech_reg = "casual" if (has_casual and not has_polite) else ("polite" if has_polite and not has_casual else "")
         return inferred_gender, inferred_pk, inferred_pl, speech_reg
 
+    @staticmethod
+    def _extract_player_handle(system_text: str, rules: Mapping[str, Any] | None = None) -> str:
+        """Extract player's callsign/handle using declarative `context_extractors` + generic patterns."""
+        if not system_text:
+            return ""
+        ce = (rules or {}).get("context_extractors") if isinstance(rules, (dict, Mapping)) else None
+        patterns: list[re.Pattern[str]] = []
+        if isinstance(ce, Mapping):
+            raw_pats = ce.get("player_handle_patterns")
+            if isinstance(raw_pats, Sequence) and not isinstance(raw_pats, (str, bytes)):
+                for p in raw_pats:
+                    pc = _compile_icase(str(p))
+                    if pc is not None:
+                        patterns.append(pc)
+        patterns.extend(_GENERIC_PLAYER_HANDLE_PATTERNS)
+        for pat in patterns:
+            m = pat.search(system_text)
+            if not m or not m.groups():
+                continue
+            cand = str(m.group(1) or "").strip(" \t\r\n\"'.,:;()[]「」『』")
+            if 1 <= len(cand) <= 20 and cand.lower() not in _NON_NAME_STOPWORDS:
+                return cand
+        return ""
+
+    @staticmethod
+    def _extract_world_state(system_text: str, rules: Mapping[str, Any] | None = None) -> str:
+        """Extract time of day, progression locks, special states, and secondary-unit updates into concise JA."""
+        if not system_text:
+            return ""
+        items: list[str] = []
+        seen: set[str] = set()
+        ce = (rules or {}).get("context_extractors") if isinstance(rules, (dict, Mapping)) else None
+
+        def _add(lbl: str) -> None:
+            s = lbl.strip()
+            if s and s not in seen:
+                seen.add(s)
+                items.append(s)
+
+        if isinstance(ce, Mapping):
+            ws_rules = ce.get("world_state_rules")
+            if isinstance(ws_rules, Sequence) and not isinstance(ws_rules, (str, bytes)):
+                for rule in ws_rules:
+                    if not isinstance(rule, Mapping):
+                        continue
+                    pat_s = str(rule.get("pattern") or "").strip()
+                    lbl_t = str(rule.get("label_ja") or "").strip()
+                    if not pat_s or not lbl_t:
+                        continue
+                    pc = _compile_icase(pat_s)
+                    if pc is None:
+                        continue
+                    m = pc.search(system_text)
+                    if m:
+                        try:
+                            formatted = lbl_t.format(*[g or "" for g in m.groups()]) if ("{" in lbl_t and m.groups()) else lbl_t
+                        except Exception:
+                            formatted = lbl_t
+                        _add(formatted)
+                        if len(items) >= 5:
+                            break
+
+        if not any("時間帯=" in x for x in items):
+            for pat_c, lbl in _GENERIC_TIME_OF_DAY_RULES:
+                if pat_c.search(system_text):
+                    _add(lbl)
+                    break
+
+        return " / ".join(items[:5])[:260]
+
+    @staticmethod
+    def resolve_story_lock_specs(rules: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], ...]:
+        """Collect declarative `story_locks` definitions from top-level or `context_extractors` (100% IP-neutral)."""
+        if not isinstance(rules, (dict, Mapping)):
+            return ()
+        specs: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        sources: list[Any] = [rules.get("story_locks")]
+        ce = rules.get("context_extractors")
+        if isinstance(ce, Mapping):
+            sources.append(ce.get("story_locks"))
+        for raw_list in sources:
+            if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
+                continue
+            for item in raw_list:
+                if not isinstance(item, Mapping):
+                    continue
+                lid = str(item.get("lock_id") or "").strip()
+                if not lid or lid in seen_ids:
+                    continue
+                seen_ids.add(lid)
+                specs.append(
+                    {
+                        "lock_id": lid,
+                        "system_patterns": tuple(
+                            str(p).strip() for p in (item.get("system_patterns") or ()) if str(p).strip()
+                        ),
+                        "unoccurred_query_keywords": tuple(
+                            str(k).strip() for k in (item.get("unoccurred_query_keywords") or ()) if str(k).strip()
+                        ),
+                        "fallback_topic_id": str(item.get("fallback_topic_id") or "").strip(),
+                        "forbidden_reply_patterns": tuple(
+                            str(p).strip() for p in (item.get("forbidden_reply_patterns") or ()) if str(p).strip()
+                        ),
+                    }
+                )
+        return tuple(specs)
+
+    @staticmethod
+    def _extract_active_story_locks(
+        system_text: str,
+        rules: Mapping[str, Any] | None = None,
+    ) -> tuple[str, ...]:
+        """Evaluate declarative `story_locks` against `system_text` and return active `lock_id`s."""
+        if not system_text:
+            return ()
+        specs = PersonaBridge.resolve_story_lock_specs(rules)
+        if not specs:
+            return ()
+        active: list[str] = []
+        for spec in specs:
+            for pat_s in spec["system_patterns"]:
+                pc = _compile_icase(pat_s)
+                if pc is not None and pc.search(system_text):
+                    active.append(spec["lock_id"])
+                    break
+        return tuple(active)
+
+    @staticmethod
+    def _extract_mood_and_traits(system_text: str, rules: Mapping[str, Any] | None = None) -> str:
+        """Extract current mood (+ reason) and earned personality traits into concise JA."""
+        if not system_text:
+            return ""
+        moods: list[str] = []
+        traits: list[str] = []
+        ce = (rules or {}).get("context_extractors") if isinstance(rules, (dict, Mapping)) else None
+
+        if isinstance(ce, Mapping):
+            for key, dst, limit in (("mood_patterns", moods, 2), ("trait_patterns", traits, 3)):
+                raw_list = ce.get(key)
+                if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                    for item in raw_list:
+                        if not isinstance(item, Mapping):
+                            continue
+                        pat_s = str(item.get("pattern") or "").strip()
+                        lbl_t = str(item.get("label_ja") or "").strip()
+                        if not pat_s or not lbl_t:
+                            continue
+                        pc = _compile_icase(pat_s)
+                        if pc is None:
+                            continue
+                        m = pc.search(system_text)
+                        if m:
+                            try:
+                                val = lbl_t.format(*[g or "" for g in m.groups()]) if ("{" in lbl_t and m.groups()) else lbl_t
+                            except Exception:
+                                val = lbl_t
+                            if val and val not in dst:
+                                dst.append(val)
+                        if len(dst) >= limit:
+                            break
+
+        if not moods:
+            for pat_c, lbl in _GENERIC_MOOD_PATTERNS:
+                if pat_c.search(system_text):
+                    moods.append(lbl)
+                    break
+        if len(traits) < 3:
+            for pat_c, lbl in _GENERIC_TRAIT_PATTERNS:
+                if lbl not in traits and pat_c.search(system_text):
+                    traits.append(lbl)
+                if len(traits) >= 3:
+                    break
+
+        parts: list[str] = []
+        if moods:
+            parts.append("・".join(moods[:2]))
+        if traits:
+            parts.append("獲得特性=" + "・".join(traits[:3]))
+        return " / ".join(parts)[:180]
+
+    @staticmethod
+    def _extract_relationship_stats(
+        system_text: str,
+        rules: Mapping[str, Any] | None = None,
+    ) -> tuple[str, tuple[tuple[str, str], ...]]:
+        """Extract shared-history numeric counters via declarative `stat_patterns` + generic defaults."""
+        if not system_text:
+            return "", ()
+        found: dict[str, tuple[str, str, str]] = {}  # key -> (val, label_ja, unit_ja)
+        ce = (rules or {}).get("context_extractors") if isinstance(rules, (dict, Mapping)) else None
+        if isinstance(ce, Mapping):
+            raw_stats = ce.get("stat_patterns")
+            if isinstance(raw_stats, Sequence) and not isinstance(raw_stats, (str, bytes)):
+                for item in raw_stats:
+                    if not isinstance(item, Mapping):
+                        continue
+                    sk = str(item.get("key") or "").strip()
+                    pat_s = str(item.get("pattern") or "").strip()
+                    lbl = str(item.get("label_ja") or sk).strip()
+                    unit = str(item.get("unit_ja") or "").strip()
+                    if not sk or not pat_s or sk in found:
+                        continue
+                    pc = _compile_icase(pat_s)
+                    if pc is None:
+                        continue
+                    m = pc.search(system_text)
+                    if m and m.groups():
+                        val = str(m.group(1) or "").strip()
+                        if val:
+                            found[sk] = (val, lbl, unit)
+
+        for sk, pat_c, lbl, unit in _GENERIC_STAT_PATTERNS:
+            if sk in found:
+                continue
+            m = pat_c.search(system_text)
+            if m and m.groups():
+                val = str(m.group(1) or "").strip()
+                if val:
+                    found[sk] = (val, lbl, unit)
+
+        if not found:
+            return "", ()
+        summary = "・".join(f"{lbl}{val}{unit}" for _k, (val, lbl, unit) in found.items())
+        pairs = tuple((k, val) for k, (val, _l, _u) in found.items())
+        return summary[:180], pairs
+
+    @staticmethod
+    def _extract_recent_openings(
+        system_text: str,
+        rules: Mapping[str, Any] | None = None,
+        *,
+        _sys_low: str | None = None,
+    ) -> tuple[str, ...]:
+        """Extract prior opening-line avoidance entries (`recent_openings`) in `< 0.2 ms`."""
+        if not system_text:
+            return ()
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        # Fast O(N) substring pre-check before touching regex
+        if not any(
+            mk in low
+            for mk in ("recent_openings", "recent openings", "don't start with", "avoid repeating", "最近の書き出し", "直近の切り出し", "直近の冒頭")
+        ):
+            ce = (rules or {}).get("context_extractors") if isinstance(rules, (dict, Mapping)) else None
+            if not (isinstance(ce, Mapping) and ce.get("recent_openings_patterns")):
+                return ()
+        openings: list[str] = []
+        seen: set[str] = set()
+        patterns: list[re.Pattern[str]] = []
+        ce = (rules or {}).get("context_extractors") if isinstance(rules, (dict, Mapping)) else None
+        if isinstance(ce, Mapping):
+            raw_pats = ce.get("recent_openings_patterns")
+            if isinstance(raw_pats, Sequence) and not isinstance(raw_pats, (str, bytes)):
+                for p in raw_pats:
+                    pc = _compile_icase(str(p))
+                    if pc is not None:
+                        patterns.append(pc)
+        patterns.append(_RECENT_OPENINGS_BLOCK_RE)
+
+        for pat in patterns:
+            for m in pat.finditer(system_text):
+                raw_block = str(m.group(1) if m.groups() else m.group(0) or "").strip()
+                if not raw_block:
+                    continue
+                if raw_block.startswith("[") and "]" in raw_block:
+                    arr_part = raw_block[: raw_block.find("]") + 1]
+                    try:
+                        parsed = json.loads(arr_part)
+                        if isinstance(parsed, list):
+                            for elem in parsed:
+                                s = str(elem or "").strip(" \t\"'「」『』")
+                                if len(s) >= 4 and s.lower() not in seen:
+                                    seen.add(s.lower())
+                                    openings.append(s[:80])
+                            continue
+                    except Exception:
+                        pass
+                quoted = re.findall(r"[\"「『]([^\"」』\n]{4,80})[\"」』]", raw_block)
+                cands = quoted if quoted else re.split(r"[\n;|/]+", raw_block)
+                for cand in cands:
+                    s = cand.strip(" \t\r\n-*•\"'「」『』[]")
+                    s = re.sub(r"^\s*\[[a-z]{3,14}\]\s*", "", s, flags=re.IGNORECASE).strip()
+                    if len(s) >= 4 and s.lower() not in seen:
+                        seen.add(s.lower())
+                        openings.append(s[:80])
+                    if len(openings) >= 8:
+                        return tuple(openings)
+        return tuple(openings[:8])
+
+    @staticmethod
+    def _extract_episodic_recall(
+        system_text: str,
+        recent_user_text: str = "",
+        rules: Mapping[str, Any] | None = None,
+        *,
+        _sys_low: str | None = None,
+    ) -> str:
+        """Fast `O(N)` `LAST TIME` / `SAID BEFORE` / `summary` / `events` extractor (`< 0.5 ms`, `<= 280` chars)."""
+        if not system_text:
+            return ""
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        sections: list[str] = []
+        seen: set[str] = set()
+
+        stop_markers = (
+            "\nlast time", "\nsaid before", "\nearlier conversations", "\nscene direction",
+            "\nfor this reply", "\ncommon rules", "\noutput rules", "\nrules:",
+            "\nrecent_openings", "\nrecent openings", "\n前回（", "\n前回(",
+            "\n以前の会話", "\n直前の発言に近い過去の発言", "\n最近の書き出し", "\nthe [word]",
+        )
+
+        def _slice_after(markers: tuple[str, ...], prefix_ja: str, max_len: int = 110) -> None:
+            pos = -1
+            for mk in markers:
+                p = low.find(mk)
+                if p != -1:
+                    pos = p
+                    break
+            if pos == -1:
+                return
+            colon_idx = system_text.find(":", pos, pos + 120)
+            if colon_idx == -1:
+                colon_idx = system_text.find("：", pos, pos + 120)
+            if colon_idx == -1:
+                return
+            start = colon_idx + 1
+            chunk = system_text[start : start + 480]
+            chunk_low = low[start : start + 480]
+            end = len(chunk)
+            for sm in stop_markers:
+                sp = chunk_low.find(sm)
+                if sp != -1 and sp < end:
+                    end = sp
+            body = chunk[:end].strip()
+            lines_clean: list[str] = []
+            for ln in body.splitlines():
+                s = re.sub(r"\s+", " ", ln).strip(" \t\r\n-*•—–")
+                if not s or PersonaBridge._is_memory_noise_line(s, s.lower()):
+                    continue
+                lines_clean.append(s)
+                if sum(len(x) for x in lines_clean) >= max_len:
+                    break
+            if not lines_clean:
+                return
+            joined = " ".join(lines_clean)
+            if len(joined) > max_len:
+                joined = joined[: max_len - 1].rstrip("、, ") + "…"
+            if joined.lower() not in seen:
+                seen.add(joined.lower())
+                sections.append(f"{prefix_ja}{joined}")
+
+        _slice_after(("said before", "直前の発言に近い過去の発言"), "過去類似発言: ", max_len=115)
+        _slice_after(("last time", "前回（", "前回("), "前回会話: ", max_len=105)
+        _slice_after(("\nmemory summary", "\nsummary:", "\n要約:", "\n要約："), "要約: ", max_len=95)
+        _slice_after(("\nrecent events", "\nevents:", "\n主要イベント:", "\n主要イベント："), "出来事: ", max_len=95)
+
+        if not sections:
+            mh = PersonaBridge._extract_memory_hint(
+                system_text, recent_user_text=recent_user_text, rules=rules, _sys_low=low
+            )
+            return mh[:280]
+
+        out = " / ".join(sections)
+        if len(out) > 280:
+            out = out[:279].rstrip("、,/ ") + "…"
+        return out
+
+    @staticmethod
+    def _extract_dossier_digest(
+        system_text: str,
+        rules: Mapping[str, Any] | None = None,
+        *,
+        no_romance: bool = False,
+        _sys_low: str | None = None,
+    ) -> tuple[str, str, bool, bool]:
+        """Fast `O(N)` `str.find()` dossier / custom `background` extractor + SHA-256[:16] cache (`< 0.3 ms`)."""
+        if not system_text:
+            return "", "", False, False
+        low = _sys_low if _sys_low is not None else system_text.lower()
+        body = ""
+        is_custom_bg = False
+
+        # 1A. Explicit custom background wrapper (`WHO YOU ARE. This decides...\n<<<\n...\n>>>` or JA `あなたの人物設定...\n<<<\n...\n>>>`)
+        for wrap_mk in ("who you are. this decides", "あなたの人物設定"):
+            idx_c = low.find(wrap_mk)
+            if idx_c != -1:
+                s_tok = system_text.find("<<<", idx_c, idx_c + 240)
+                if s_tok != -1:
+                    e_tok = system_text.find(">>>", s_tok + 3, s_tok + 3600)
+                    if e_tok != -1:
+                        body = system_text[s_tok + 3 : e_tok].strip()
+                        is_custom_bg = bool(body)
+                        break
+
+        # 2. Standard dossier (`WHO YOU ARE (...):` or `あなたの人物情報...：`) — checked BEFORE
+        #    bare `\nBACKGROUND:` so an internal `Background:` sub-heading inside a standard dossier
+        #    never misclassifies a built-in character as a custom-background pilot.
+        if not body:
+            for std_mk in ("who you are (", "あなたの人物情報", "あなたの人物設定"):
+                p = low.find(std_mk)
+                if p != -1:
+                    c_en = system_text.find(":", p, p + 380)
+                    c_ja = system_text.find("：", p, p + 380)
+                    cands = [x for x in (c_en, c_ja) if x != -1]
+                    if cands:
+                        # For `WHO YOU ARE (your own dossier: ...):`, take the colon AFTER `)` if present
+                        close_p = system_text.find(")", p, p + 380)
+                        if close_p == -1:
+                            close_p = system_text.find("）", p, p + 380)
+                        if close_p != -1:
+                            after_p = [x for x in (system_text.find(":", close_p, close_p + 12), system_text.find("：", close_p, close_p + 12)) if x != -1]
+                            start = (min(after_p) + 1) if after_p else (min(cands) + 1)
+                        else:
+                            start = min(cands) + 1
+                        body = system_text[start : start + 5200].strip()
+                        break
+
+        # 1B. Standalone custom background (`BACKGROUND:` / `背景設定:`) when no standard dossier header exists
+        if not body:
+            for bg_mk in ("\nbackground:", "\n背景設定:", "\n背景設定："):
+                p = low.find(bg_mk)
+                if p != -1:
+                    body = system_text[p + len(bg_mk) : p + len(bg_mk) + 3200].strip()
+                    is_custom_bg = bool(body)
+                    break
+            if not body and (low.startswith("background:") or system_text.startswith(("背景設定:", "背景設定："))):
+                colon = system_text.find(":") if ":" in system_text[:10] else system_text.find("：")
+                if colon != -1:
+                    body = system_text[colon + 1 : colon + 3201].strip()
+                    is_custom_bg = bool(body)
+
+        if not body:
+            return "", "", False, False
+        m_stop = _DOSSIER_STOP_HEADINGS_RE.search(body)
+        if m_stop:
+            body = body[: m_stop.start()].strip()
+        if len(body) < 15:
+            return "", "", False, False
+        dig, h16, hit = _DOSSIER_DIGEST_CACHE.get_or_build(body, rules=rules, no_romance=no_romance)
+        return dig, h16, hit, is_custom_bg
+
+    @staticmethod
+    def _detect_explicit_length_cap(system_text: str, *, approach_multibeat: bool = False) -> bool:
+        """Return True iff the game's system prompt explicitly requests a tight short-reply cap."""
+        if approach_multibeat:
+            return True
+        if not system_text:
+            return False
+        # Ignore SCENE DIRECTION clause if not in multibeat mode
+        return bool(_EXPLICIT_LENGTH_CAP_RE.search(system_text))
+
     def distill(
         self,
         system_text: str,
@@ -2094,7 +2924,7 @@ class PersonaBridge:
         rules: Mapping[str, Any] | None = None,
         approach_multibeat: bool = False,
     ) -> DistilledPersona:
-        """Distill arbitrary-length multilingual game system prompts into a crisp Japanese RP card."""
+        """Distill arbitrary-length multilingual game system prompts into a rich Japanese RP card (`< 8 ms`)."""
         t0 = time.perf_counter()
         raw_sys = str(system_text or "")
         raw_sys_low = raw_sys.lower()
@@ -2147,6 +2977,37 @@ class PersonaBridge:
         forbidden_terms = self._resolve_conditional_forbidden_terms(raw_sys, rules, _sys_low=raw_sys_low)
         rejected_draft, rejected_reason = self._extract_censor_retry_directive(raw_sys, rules=rules, _sys_low=raw_sys_low)
 
+        # Stage-33 PersonaBridge 2.0 declarative context & dossier digest extraction (< 3 ms on 40K prompts)
+        # Scan compact dynamic tail (excluding leading world primer & middle dossier prose) for state/mood/stats
+        dyn_scope = raw_sys if len(raw_sys) <= 3600 else f"{raw_sys[:600]}\n{raw_sys[-2600:]}"
+        no_romance_active = ("comrades" in raw_sys_low or "戦友" in raw_sys or "恋愛" in raw_sys) and bool(_NO_ROMANCE_DIRECTIVE_RE.search(dyn_scope))
+        player_handle = self._extract_player_handle(dyn_scope, rules=rules)
+        world_state_ja = self._extract_world_state(dyn_scope, rules=rules)
+        active_story_locks = self._extract_active_story_locks(dyn_scope, rules=rules)
+        if not active_story_locks and len(raw_sys) > len(dyn_scope):
+            active_story_locks = self._extract_active_story_locks(raw_sys, rules=rules)
+        mood_and_traits_ja = self._extract_mood_and_traits(dyn_scope, rules=rules)
+        rel_stats_ja, rel_stats_pairs = self._extract_relationship_stats(dyn_scope, rules=rules)
+        episodic_recall_ja = self._extract_episodic_recall(
+            raw_sys, recent_user_text=recent_user_text, rules=rules, _sys_low=raw_sys_low
+        )
+        recent_openings = self._extract_recent_openings(dyn_scope, rules=rules)
+        dossier_digest_ja, dossier_hash, dossier_cache_hit, has_custom_bg = self._extract_dossier_digest(
+            raw_sys, rules=rules, no_romance=no_romance_active, _sys_low=raw_sys_low
+        )
+        # Named built-in characters in `character_overrides` never trigger custom-background bank bypass
+        # unless an explicit custom-background `<<<...>>>` wrapper (EN or JA) is present.
+        has_explicit_custom_wrapper = (
+            ("who you are. this decides" in raw_sys_low)
+            or (
+                "あなたの人物設定" in raw_sys
+                and raw_sys.find("<<<", raw_sys.find("あなたの人物設定"), raw_sys.find("あなたの人物設定") + 240) != -1
+            )
+        )
+        if has_custom_bg and ov_key and not has_explicit_custom_wrapper:
+            has_custom_bg = False
+        explicit_length_cap = self._detect_explicit_length_cap(dyn_scope, approach_multibeat=approach_multibeat)
+
         fp, sp, tone_dir, rom_dir, override_role_lbl, override_speech_reg = self._resolve_voice_card_details(
             gender=gres.gender,
             personality_key=pers_key,
@@ -2160,10 +3021,7 @@ class PersonaBridge:
             role_lbl = override_role_lbl
         is_trainee = self._is_explicit_trainee_role(role_lbl, ov_entry)
 
-        # Determine final speech_register (gender-agnostic):
-        # 1. Explicit `character_overrides` / `voice_profiles` `speech_register`
-        # 2. Opening assistant line inference
-        # 3. Temperament fallback (hothead/joker/grim -> casual; nervous -> polite)
+        # Determine final speech_register (gender-agnostic)
         if override_speech_reg in ("casual", "polite"):
             speech_reg = override_speech_reg
         elif op_speech_reg in ("casual", "polite"):
@@ -2180,7 +3038,7 @@ class PersonaBridge:
 
         lines: list[str] = ["【キャラクター・ロールプレイ指示（必ず自然な日本語の話し言葉のみで返答）】"]
         if world_brief:
-            lines.append(f"舞台: {world_brief[:120]}")
+            lines.append(f"舞台: {world_brief[:140]}")
         id_parts: list[str] = []
         if cname:
             id_parts.append(f"名前={cname}")
@@ -2189,7 +3047,8 @@ class PersonaBridge:
             id_parts.append(f"立場={role_lbl}")
         id_parts.append(f"性格={pers_lbl}")
         lines.append("人物: " + " / ".join(id_parts))
-        lines.append(f"一人称: 「{fp}」 / 相手の呼び方: 「{sp}」 / 口調: {tone_dir}")
+        call_note = f"（相手のコールサイン: {player_handle}）" if player_handle else ""
+        lines.append(f"一人称: 「{fp}」 / 相手の呼び方: 「{sp}」{call_note} / 口調: {tone_dir}")
         if speech_reg == "casual":
             lines.append(
                 f"口調厳守: 敬語（です・ます・願います等）は禁止。一人称「{fp}」・呼称「{sp}」の自然なタメ口で短く話すこと。"
@@ -2197,7 +3056,19 @@ class PersonaBridge:
         lines.append(f"関係性: {int_lbl}")
         if sits:
             lines.append("今の状況: " + "・".join(sits))
-        if mem_hint:
+        if world_state_ja:
+            lines.append(f"【現在の状況・世界状態】{world_state_ja}")
+        if mood_and_traits_ja:
+            lines.append(f"【気分・獲得特性】{mood_and_traits_ja}")
+        if rel_stats_ja:
+            lines.append(f"【二人の戦歴】{rel_stats_ja}")
+        if dossier_digest_ja:
+            lines.append(
+                f"【自分の経歴・好み・得意分野（相手からこれに該当する役割や好みを尋ねられたら、疑ったり否定したりせず自信を持って肯定し自分の口調で答えること）】{dossier_digest_ja}"
+            )
+        if episodic_recall_ja:
+            lines.append(f"【直近の記憶・戦友・作戦メモ】{episodic_recall_ja}")
+        elif mem_hint:
             lines.append(f"直近の記憶・戦友・作戦メモ: {mem_hint}")
         if rom_dir:
             lines.append(rom_dir)
@@ -2226,10 +3097,10 @@ class PersonaBridge:
             )
         else:
             style_rules = (
-                f"出力規則: 相手の言葉をオウム返しせず、相手の最新の質問・話題に逃げず具体的に1〜2文（30〜100字）で答えること。"
+                f"出力規則: 相手の言葉をオウム返しせず、相手の最新の質問・話題に逃げず具体的に1〜3文（30〜150字）で答えること。"
                 f"言い淀み（『えっと…』『あ、その…』）だけで終わらせたり、直前の自分のセリフを繰り返したりせず、"
                 f"一人称「{fp}」・呼称「{sp}」の自然な話し言葉だけで返答する。"
-                "【前提常識】の事実（危険性・戦術）に矛盾させないこと。"
+                "【前提常識】【二人の戦歴】【人物背景ダイジェスト】の事実に矛盾させないこと。"
                 "地の文・三人称ト書き・英語・簡体字・箇条書き・AIメタ発言・棄権は禁止。"
             )
             lines.append(style_rules)
@@ -2238,6 +3109,8 @@ class PersonaBridge:
                 lines.append(f"表情タグ: セリフの先頭に英語の表情タグ1つ（{tags_str}）を付け、直後に日本語のセリフを続けること。")
 
         distilled_ja = "\n".join(lines)
+        if len(distilled_ja) > 2100:
+            distilled_ja = distilled_ja[:2099].rstrip()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return DistilledPersona(
             character_name=cname,
@@ -2268,4 +3141,17 @@ class PersonaBridge:
             rejected_reason=rejected_reason,
             character_id=char_id,
             is_trainee=is_trainee,
+            player_handle=player_handle,
+            world_state_ja=world_state_ja,
+            mood_and_traits_ja=mood_and_traits_ja,
+            relationship_stats_ja=rel_stats_ja,
+            relationship_stats=rel_stats_pairs,
+            episodic_recall_ja=episodic_recall_ja,
+            recent_openings=recent_openings,
+            dossier_digest_ja=dossier_digest_ja,
+            dossier_hash=dossier_hash,
+            dossier_cache_hit=dossier_cache_hit,
+            explicit_length_cap=explicit_length_cap,
+            has_custom_background=has_custom_bg,
+            active_story_locks=active_story_locks,
         )

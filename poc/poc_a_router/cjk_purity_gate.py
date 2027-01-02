@@ -118,6 +118,47 @@ _RAW_SIMPLIFIED_CN_CODEPOINTS: tuple[str, ...] = (
     "\u7f13",  # huan
     "\u50a8",  # chu
     "\u5185",  # nei (NOTE: checked below against CP932 filter!)
+    # Additional high-frequency conversational Simplified-CN codepoints absent from JIS X 0208
+    "\u8bdd",  # hua
+    "\u8c22",  # xie
+    "\u95f4",  # jian
+    "\u5f00",  # kai
+    "\u8fde",  # lian
+    "\u9009",  # xuan
+    "\u6218",  # zhan
+    "\u89c9",  # jue
+    "\u6837",  # yang
+    "\u867d",  # sui
+    "\u70b9",  # dian
+    "\u5934",  # tou
+    "\u5b66",  # xue
+    "\u957f",  # chang
+    "\u95e8",  # men
+    "\u98de",  # fei
+    "\u6765",  # lai
+    "\u542c",  # ting
+    "\u89c1",  # jian
+    "\u88c5",  # zhuang
+    "\u51fb",  # ji
+    "\u7ea7",  # ji
+    "\u7ec4",  # zu
+    "\u8bad",  # xun
+    "\u7ec3",  # lian
+    "\u8ba1",  # ji
+    "\u6761",  # tiao
+    "\u79cd",  # zhong
+    "\u7c7b",  # lei
+    "\u5f39",  # dan
+    "\u836f",  # yao
+    "\u80dc",  # sheng
+    "\u7b80",  # jian
+    "\u5355",  # dan
+    "\u590d",  # fu
+    "\u8f7b",  # qing
+    "\u8fdc",  # yuan
+    "\u96be",  # nan
+    "\u65e0",  # wu
+    "\u51c6",  # zhun
 )
 
 
@@ -129,10 +170,24 @@ def _is_in_cp932(ch: str) -> bool:
         return False
 
 
+def _is_in_gb2312(ch: str) -> bool:
+    try:
+        ch.encode("gb2312")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 # Guarantee 100% JIS X 0208 / CP932 Japanese Kanji whitelist safety at import time:
-# no valid Japanese Kanji can ever enter SIMPLIFIED_CN_EXCLUSIVE_CHARS.
+# includes all non-CP932 GB2312 Simplified-CN CJK Unified Ideographs (~3,385 chars) plus
+# explicit non-CP932 entries, so no valid JIS X 0208 Japanese Kanji can ever be flagged.
 SIMPLIFIED_CN_EXCLUSIVE_CHARS: frozenset[str] = frozenset(
-    ch for ch in _RAW_SIMPLIFIED_CN_CODEPOINTS if not _is_in_cp932(ch)
+    {ch for ch in _RAW_SIMPLIFIED_CN_CODEPOINTS if not _is_in_cp932(ch)}
+    | {
+        chr(cp)
+        for cp in range(0x4E00, 0xA000)
+        if (not _is_in_cp932(chr(cp))) and _is_in_gb2312(chr(cp))
+    }
 )
 PURE_SIMPLIFIED_CN_CHARS: frozenset[str] = SIMPLIFIED_CN_EXCLUSIVE_CHARS
 
@@ -169,6 +224,49 @@ CHINESE_CALQUE_PHRASES: tuple[str, ...] = (
     "\u51fd\u6570",  # hanshu
     "\u914d\u7f6e\u6587\u4ef6",  # peizhi wenjian
     "\u5982\u679c\u9700\u8981",  # ruguo xuyao
+    # High-frequency Chinese conversational syntax & function-word calques (zero valid JA overlap)
+    "\u7684\u8bdd",  # de hua
+    "\u6ca1\u6709",  # mei you
+    "\u600e\u4e48",  # zen me
+    "\u4ec0\u4e48",  # shen me
+    "\u8fd9\u6837",  # zhe yang
+    "\u90a3\u6837",  # na yang
+    "\u8fd9\u91cc",  # zhe li
+    "\u90a3\u91cc",  # na li
+    "\u5982\u679c",  # ru guo
+    "\u5c31\u662f",  # jiu shi
+    "\u867d\u7136",  # sui ran
+    "\u4f46\u662f",  # dan shi
+    "\u56e0\u4e3a",  # yin wei
+    "\u6211\u89c9\u5f97",  # wo juede
+    "\u4e0d\u9519",  # bu cuo
+    "\u4e0d\u4f1a",  # bu hui
+    "\u8fd8\u662f",  # hai shi
+    "\u5e94\u8be5",  # ying gai
+    "\u5176\u5b9e",  # qi shi
+    # Simplified-CN `机` (U+673A) compound calques whose individual chars are CP932 but never form JA words
+    "\u673a\u5185",  # ji nei (機内)
+    "\u673a\u4f53",  # ji ti (機体)
+    "\u673a\u5668",  # ji qi (機器)
+    "\u673a\u4f1a",  # ji hui (機会)
+    "\u673a\u80fd",  # ji neng (機能)
+)
+
+# Context-guarded Chinese calque bigrams whose individual Kanji all exist in CP932/JIS X 0208.
+# Negative lookbehind/lookahead prevents false positives on valid Japanese compounds
+# such as 政治的話題 / 日常的話題 / 歴史的話題 / 許可以外 / 認可以降.
+CHINESE_CALQUE_CONTEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "\u7684\u8a71",  # 的話 (not 的話題 / 的話法 / 的話者 / 的話系 / 的話術)
+        re.compile(r"\u7684\u8a71(?![\u984c\u6cd5\u8005\u7cfb\u8853])"),
+    ),
+    (
+        "\u53ef\u4ee5",  # 可以 (valid only inside [許認採賛裁]可以[上下内外前後降来], e.g. 許可以外 / 不許可以外 / 認可以降)
+        re.compile(
+            r"(?:(?<![\u8a31\u8a8d\u63a1\u8cdb\u88c1])\u53ef\u4ee5"
+            r"|\u53ef\u4ee5(?![\u4e0a\u4e0b\u5185\u5916\u524d\u5f8c\u964d\u6765]))"
+        ),
+    ),
 )
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
@@ -251,6 +349,9 @@ def audit_cjk_purity(text: str, target_lang: str = "ja") -> CJKPurityReport:
         for phrase in CHINESE_CALQUE_PHRASES:
             if phrase in prose:
                 found_phrases.append(phrase)
+        for label, pat in CHINESE_CALQUE_CONTEXT_PATTERNS:
+            if label not in found_phrases and pat.search(prose):
+                found_phrases.append(label)
 
     hits = len(found_chars) + len(found_phrases)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

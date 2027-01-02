@@ -1,4 +1,4 @@
-"""Beginner-Friendly Native `tkinter` Game Launcher GUI for `engram-kernel-ai`.
+"""Beginner-Friendly Native `tkinter` Game Launcher GUI for `engram-kernel-ai` (`v1.0.0` GA).
 
 100% Python stdlib (`tkinter`, `ttk`, `ctypes`, `subprocess`, `urllib.request`,
 `threading`, `json`, `atexit`, `socket`) and 100% game-agnostic:
@@ -42,6 +42,7 @@ REPO_ROOT = POC_ROOT.parent
 if str(POC_ROOT) not in sys.path:
     sys.path.insert(0, str(POC_ROOT))
 
+from poc_a_router.core_profiles import OFFICIAL_CORE_PROFILES
 from poc_a_router.device_resolver import probe_openvino_devices
 
 CREATE_NO_WINDOW = 0x08000000
@@ -387,6 +388,23 @@ def load_launcher_ui_config(
     )
 
 
+VALID_LAUNCHER_CORE_PROFILES: tuple[str, ...] = ("auto", "balanced", "ultra-slim", "tier-m-4b", "tier-m-8b")
+
+
+def detect_installed_core_profiles(*, ov_models_root: Path | None = None) -> dict[str, bool]:
+    """Check which official core profiles have their OpenVINO IR (`openvino_model.xml`) installed on disk."""
+    availability: dict[str, bool] = {}
+    for prof_name, spec in OFFICIAL_CORE_PROFILES.items():
+        model_dir = (
+            (Path(ov_models_root).resolve() / spec.model_dir_name)
+            if ov_models_root is not None
+            else spec.model_dir
+        )
+        availability[prof_name] = (model_dir / "openvino_model.xml").is_file()
+    availability["auto"] = bool(availability.get("balanced", False) or availability.get("ultra-slim", False))
+    return availability
+
+
 @dataclass
 class LauncherPrefs:
     """User preferences persisted to `game_launcher_prefs.json`."""
@@ -395,6 +413,7 @@ class LauncherPrefs:
     ultra_slim: bool = False
     port: int = DEFAULT_PORT
     gpu_device: str = "GPU"
+    core_profile: str = "auto"  # "auto" | "balanced" | "ultra-slim" | "tier-m-4b" | "tier-m-8b"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -402,6 +421,7 @@ class LauncherPrefs:
             "ultra_slim": bool(self.ultra_slim),
             "port": int(self.port),
             "gpu_device": self.gpu_device,
+            "core_profile": self.core_profile,
         }
 
 
@@ -436,11 +456,22 @@ def load_launcher_prefs(prefs_path: Path, *, default_port: int = DEFAULT_PORT) -
         port_val = int(data.get("port") or default_port)
         if not (1 <= port_val <= 65535):
             port_val = int(default_port)
+        raw_cp = str(data.get("core_profile") or "").strip().lower()
+        ultra = bool(data.get("ultra_slim", False))
+        if raw_cp in VALID_LAUNCHER_CORE_PROFILES:
+            cp = raw_cp
+            if cp == "ultra-slim":
+                ultra = True
+            elif cp.startswith("tier-m"):
+                ultra = False
+        else:
+            cp = "ultra-slim" if ultra else "auto"
         return LauncherPrefs(
             device_mode=mode,
-            ultra_slim=bool(data.get("ultra_slim", False)),
+            ultra_slim=ultra,
             port=port_val,
             gpu_device=gpu_dev,
+            core_profile=cp,
         )
     except Exception:
         return LauncherPrefs(port=int(default_port))
@@ -684,6 +715,7 @@ class GameLauncherController:
         popen_factory: Callable[..., Any] | None = None,
         http_opener: urllib.request.OpenerDirector | None = None,
         port_check_fn: Callable[[str, int], bool] | None = None,
+        installed_core_profiles: Mapping[str, bool] | None = None,
         register_atexit: bool = True,
     ) -> None:
         self.host = str(host or DEFAULT_HOST)
@@ -695,6 +727,18 @@ class GameLauncherController:
         self._popen_factory = popen_factory or subprocess.Popen
         self._http_opener = http_opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._port_check_fn = port_check_fn or _is_tcp_port_open
+        self._strict_profile_guard = installed_core_profiles is not None
+        if installed_core_profiles is not None:
+            self.installed_core_profiles: dict[str, bool] = {
+                str(k).strip().lower(): bool(v) for k, v in installed_core_profiles.items()
+            }
+            if "auto" not in self.installed_core_profiles:
+                self.installed_core_profiles["auto"] = bool(
+                    self.installed_core_profiles.get("balanced", True)
+                    or self.installed_core_profiles.get("ultra-slim", False)
+                )
+        else:
+            self.installed_core_profiles = detect_installed_core_profiles()
 
         self.device_options, self.gpu_subdevices, self.device_names = detect_device_options(
             available_devices=available_devices,
@@ -711,6 +755,15 @@ class GameLauncherController:
             loaded.gpu_device = self.gpu_subdevices[0]
         elif not self.gpu_subdevices:
             loaded.gpu_device = "GPU"
+        self._profile_fallback_from: str | None = None
+        loaded_cp = str(loaded.core_profile or ("ultra-slim" if loaded.ultra_slim else "auto")).strip().lower()
+        any_installed = any(self.installed_core_profiles.values())
+        if (not self.is_core_profile_installed(loaded_cp)) and (
+            self._strict_profile_guard or loaded_cp.startswith("tier-m") or any_installed
+        ):
+            self._profile_fallback_from = loaded_cp
+            loaded.core_profile = "auto"
+            loaded.ultra_slim = False
         self.prefs = loaded
 
         self._lock = threading.RLock()
@@ -720,6 +773,13 @@ class GameLauncherController:
         self._expected_startup_nonce: str | None = None
         self._nonce_relocation_attempted: bool = False
         self._port_relocated_from: int | None = None
+        if self._profile_fallback_from:
+            if self.prefs_path.is_file():
+                save_launcher_prefs(self.prefs_path, self.prefs)
+            self.append_log(
+                f"[launcher] Saved core_profile '{self._profile_fallback_from}' is not installed; "
+                "automatically fell back to 'auto'."
+            )
 
         # Auto-relocate legacy :18080 prefs if an external process already occupies :18080
         if port is None and self.prefs.port == LEGACY_DEFAULT_PORT:
@@ -745,8 +805,11 @@ class GameLauncherController:
         self.status_detail: str = ""
         self.runtime_device: str = ""
         self.runtime_core_profile: str = ""
+        self.runtime_engram_mode: str = ""
+        self.runtime_dialogue_bank_mode: str = ""
+        self.runtime_api_version: str = "1.0"
         self.last_error: str = ""
-        self._active_launch_signature: tuple[str, bool, str] | None = None
+        self._active_launch_signature: tuple[str, bool, str, str] | None = None
         self._atexit_registered = False
         if register_atexit:
             atexit.register(self._atexit_cleanup)
@@ -765,6 +828,15 @@ class GameLauncherController:
     def effective_ov_device(self) -> str:
         """Return the concrete `--ov-device` argument for the current selection."""
         mode = self.prefs.device_mode
+        cp = str(self.prefs.core_profile or ("ultra-slim" if self.prefs.ultra_slim else "auto")).strip().lower()
+        if cp.startswith("tier-m") and mode in ("auto", "NPU"):
+            if "GPU" in self._available_keys:
+                if self.gpu_subdevices and self.prefs.gpu_device in self.gpu_subdevices:
+                    return self.prefs.gpu_device
+                if self.gpu_subdevices:
+                    return self.gpu_subdevices[0]
+                return "GPU"
+            return "CPU"
         if mode == "GPU":
             if self.gpu_subdevices and self.prefs.gpu_device in self.gpu_subdevices:
                 return self.prefs.gpu_device
@@ -773,8 +845,13 @@ class GameLauncherController:
             return "GPU"
         return mode
 
-    def current_signature(self) -> tuple[str, bool, str]:
-        return (self.prefs.device_mode, bool(self.prefs.ultra_slim), self.effective_ov_device())
+    def current_signature(self) -> tuple[str, bool, str, str]:
+        return (
+            self.prefs.device_mode,
+            bool(self.prefs.ultra_slim),
+            self.effective_ov_device(),
+            str(self.prefs.core_profile or "auto"),
+        )
 
     @property
     def has_pending_changes(self) -> bool:
@@ -789,6 +866,7 @@ class GameLauncherController:
         device_mode: str | None = None,
         ultra_slim: bool | None = None,
         gpu_device: str | None = None,
+        core_profile: str | None = None,
         persist: bool = True,
     ) -> LauncherPrefs:
         with self._lock:
@@ -803,10 +881,26 @@ class GameLauncherController:
                 g_up = str(gpu_device).strip().upper()
                 if not self.gpu_subdevices or g_up in self.gpu_subdevices or g_up == "GPU":
                     self.prefs.gpu_device = g_up
-            if ultra_slim is not None:
+            if core_profile is not None:
+                cp = str(core_profile).strip().lower()
+                if cp not in VALID_LAUNCHER_CORE_PROFILES:
+                    raise ValueError(f"Unsupported core_profile '{core_profile}'")
+                self.prefs.core_profile = cp
+                self.prefs.ultra_slim = (cp == "ultra-slim")
+            elif ultra_slim is not None:
                 self.prefs.ultra_slim = bool(ultra_slim)
+                if self.prefs.ultra_slim:
+                    self.prefs.core_profile = "ultra-slim"
+                elif self.prefs.core_profile == "ultra-slim":
+                    self.prefs.core_profile = "auto"
             if persist:
-                save_launcher_prefs(self.prefs_path, self.prefs)
+                eff_cp = str(self.prefs.core_profile or ("ultra-slim" if self.prefs.ultra_slim else "auto")).strip().lower()
+                any_installed = any(self.installed_core_profiles.values())
+                profile_blocked = (not self.is_core_profile_installed(eff_cp)) and (
+                    self._strict_profile_guard or eff_cp.startswith("tier-m") or any_installed
+                )
+                if not profile_blocked:
+                    save_launcher_prefs(self.prefs_path, self.prefs)
             return LauncherPrefs(**self.prefs.to_dict())
 
     def append_log(self, line: str) -> None:
@@ -842,6 +936,7 @@ class GameLauncherController:
     def build_serve_command(self) -> list[str]:
         """Construct the `ek_cli.py serve --game-safe` command line for current selection."""
         eff_dev = self.effective_ov_device()
+        cp = str(self.prefs.core_profile or ("ultra-slim" if self.prefs.ultra_slim else "auto")).strip().lower()
         cmd: list[str] = [
             self.python_executable,
             str(POC_ROOT / "ek_cli.py"),
@@ -858,10 +953,12 @@ class GameLauncherController:
         ]
         if self._expected_startup_nonce:
             cmd.extend(["--startup-nonce", self._expected_startup_nonce])
-        if self.prefs.ultra_slim:
+        if cp == "ultra-slim" or self.prefs.ultra_slim:
             cmd.extend(["--core-profile", "ultra-slim"])
             if self.prefs.device_mode in ("auto", "CPU"):
                 cmd.append("--prefer-cpu-slim")
+        elif cp in ("balanced", "tier-m-4b", "tier-m-8b"):
+            cmd.extend(["--core-profile", cp])
         for mp in self.mod_paths:
             cmd.extend(["--mod", mp])
         for sd in self.mod_shelf_dirs:
@@ -886,10 +983,84 @@ class GameLauncherController:
             except Exception:
                 pass
 
+    def is_core_profile_installed(self, profile_name: str | None = None) -> bool:
+        """Return True if the requested (or active) core profile's OpenVINO IR is present."""
+        cp = str(
+            profile_name
+            if profile_name is not None
+            else (self.prefs.core_profile or ("ultra-slim" if self.prefs.ultra_slim else "auto"))
+        ).strip().lower()
+        if cp == "auto":
+            return bool(
+                self.installed_core_profiles.get("auto")
+                or self.installed_core_profiles.get("balanced")
+                or self.installed_core_profiles.get("ultra-slim")
+            )
+        return bool(self.installed_core_profiles.get(cp, False))
+
+    def get_core_profile_guidance(self, profile_name: str | None = None) -> dict[str, Any]:
+        """Return IP-neutral installation status, hardware routing note, and 3D-game coexistence guidance."""
+        cp = str(
+            profile_name
+            if profile_name is not None
+            else (self.prefs.core_profile or ("ultra-slim" if self.prefs.ultra_slim else "auto"))
+        ).strip().lower()
+        installed = self.is_core_profile_installed(cp)
+        eff_dev = self.effective_ov_device()
+        if not installed:
+            spec = OFFICIAL_CORE_PROFILES.get(cp)
+            dir_hint = spec.model_dir_name if spec is not None else cp
+            warn = (
+                f"未導入モデル ({cp}): {dir_hint} が見つかりません。"
+                "導入済みプロファイル（auto / balanced / ultra-slim / 導入済み Tier-M）を選択してください。"
+            )
+            return {
+                "profile": cp,
+                "installed": False,
+                "effective_device": eff_dev,
+                "summary_ja": f"⚠ {warn}",
+                "warning_ja": warn,
+            }
+        if cp in ("auto", "balanced"):
+            summary = "通常プレイ推奨: 省電力 NPU 1.7B（GPU負荷ゼロ・3D描画と完全分離 / RAM約1〜2GB）"
+        elif cp == "ultra-slim":
+            summary = "超軽量 24L: 低RAM・高FPS維持向け（NPU/CPU省スレッド実行）"
+        elif cp == "tier-m-4b":
+            route_note = (
+                f"NPU非対応のため {eff_dev} へ自動切替・"
+                if self.prefs.device_mode in ("auto", "NPU")
+                else f"{eff_dev} 実行・"
+            )
+            summary = (
+                f"自由会話重視 Tier-M 4B（{route_note}UMA/VRAM約3.5GB増・3D描画とGPU共有／anchor_only自動昇格）"
+            )
+        elif cp == "tier-m-8b":
+            summary = f"上位プロ構成 Tier-M 8B（{eff_dev} 実行・12GB+ dGPU 推奨／anchor_only自動昇格）"
+        else:
+            summary = f"プロファイル: {cp} ({eff_dev})"
+        return {
+            "profile": cp,
+            "installed": True,
+            "effective_device": eff_dev,
+            "summary_ja": summary,
+            "warning_ja": "",
+        }
+
     def start_server(self) -> None:
         """Spawn the child micro-daemon without any console window flash."""
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
+                return
+            cp = str(self.prefs.core_profile or ("ultra-slim" if self.prefs.ultra_slim else "auto")).strip().lower()
+            any_installed = any(self.installed_core_profiles.values())
+            if (not self.is_core_profile_installed(cp)) and (
+                self._strict_profile_guard or cp.startswith("tier-m") or any_installed
+            ):
+                guide = self.get_core_profile_guidance(cp)
+                self.state = "error"
+                self.last_error = guide["warning_ja"]
+                self.status_detail = guide["warning_ja"]
+                self.append_log(f"[launcher ERROR] {guide['warning_ja']}")
                 return
             if self._port_check_fn(self.host, self.prefs.port):
                 relocated = self._relocate_port_locked(reason="occupied before launch", exclude_current=True)
@@ -1086,10 +1257,21 @@ class GameLauncherController:
                 or self.effective_ov_device()
             )
             c_prof = str(data.get("core_profile") or ("ultra-slim" if self.prefs.ultra_slim else "balanced"))
+            er = data.get("engram_residency") if isinstance(data.get("engram_residency"), dict) else {}
+            er_mode = str(er.get("mode") or "dram_prefetch")
+            spec = OFFICIAL_CORE_PROFILES.get(c_prof)
+            db_mode = str(
+                data.get("dialogue_bank_mode")
+                or (spec.default_dialogue_bank_mode if spec is not None else "hybrid_bank_first")
+            )
+            api_v = str(data.get("api_version") or "1.0")
             with self._lock:
                 self.state = "running"
                 self.runtime_device = dev
                 self.runtime_core_profile = c_prof
+                self.runtime_engram_mode = er_mode
+                self.runtime_dialogue_bank_mode = db_mode
+                self.runtime_api_version = api_v
                 self.last_error = ""
                 self.status_detail = ""
             return {"state": "running", "ready": True, "device": dev, "core_profile": c_prof}
@@ -1115,7 +1297,12 @@ class GameLauncherController:
             dev = self.runtime_device or self.effective_ov_device()
             c_prof = self.runtime_core_profile or ("ultra-slim" if self.prefs.ultra_slim else "balanced")
         if st == "running":
-            layers = "24L" if c_prof == "ultra-slim" else "28L"
+            _spec = OFFICIAL_CORE_PROFILES.get(c_prof)
+            layers = (
+                f"{_spec.num_layers}L"
+                if _spec is not None
+                else ("24L" if c_prof == "ultra-slim" else "28L")
+            )
             dev_ja = format_device_ja(dev)
             return f"● 起動完了！（ゲーム内で会話できます — 実行中: {dev_ja} / {layers}）", "running"
         if st == "starting":
@@ -1268,7 +1455,12 @@ class GameLauncherApp:
         self.device_var = tk.StringVar(value=controller.prefs.device_mode)
         self.gpu_var = tk.StringVar(value=controller.prefs.gpu_device)
         self.ultra_slim_var = tk.BooleanVar(value=bool(controller.prefs.ultra_slim))
+        self.core_profile_var = tk.StringVar(
+            value=str(controller.prefs.core_profile or ("ultra-slim" if controller.prefs.ultra_slim else "auto"))
+        )
         self.status_text_var = tk.StringVar(value="● 停止中")
+        self.v1_runtime_var = tk.StringVar(value="v1.0.0 GA · ABI v1.0 · DialogueBank: auto")
+        self.profile_guide_var = tk.StringVar(value="")
         self.speed_result_var = tk.StringVar(value="")
 
         self._configure_ttk_styles()
@@ -1437,7 +1629,49 @@ class GameLauncherApp:
             font=(ff, 9),
             anchor="w",
         )
-        self.ultra_slim_cb.pack(fill="x", pady=(0, 8))
+        self.ultra_slim_cb.pack(fill="x", pady=(0, 6))
+
+        prof_row = tk.Frame(hw_card, bg=PALETTE["card"])
+        prof_row.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            prof_row,
+            text="モデル階層 (v1.0.0):",
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=(ff, 9),
+        ).pack(side="left", padx=(0, 8))
+        self.core_profile_combo = self.ttk.Combobox(
+            prof_row,
+            textvariable=self.core_profile_var,
+            values=list(VALID_LAUNCHER_CORE_PROFILES),
+            state="readonly",
+            width=16,
+            style="Dark.TCombobox",
+            font=(ff, 9),
+        )
+        self.core_profile_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_combo_changed())
+        self.core_profile_combo.pack(side="left")
+        self.v1_runtime_label = tk.Label(
+            prof_row,
+            textvariable=self.v1_runtime_var,
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=(ff, 8),
+            anchor="e",
+        )
+        self.v1_runtime_label.pack(side="right", fill="x", expand=True, padx=(8, 0))
+
+        self.profile_guide_label = tk.Label(
+            hw_card,
+            textvariable=self.profile_guide_var,
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=(ff, 8),
+            anchor="w",
+            justify="left",
+            wraplength=490,
+        )
+        self.profile_guide_label.pack(fill="x", pady=(0, 8))
 
         # Action Buttons Row
         btn_row = tk.Frame(hw_card, bg=PALETTE["card"])
@@ -1636,11 +1870,34 @@ class GameLauncherApp:
             ),
         )
 
-    def _on_option_changed(self) -> None:
+    def _on_profile_combo_changed(self) -> None:
+        cp = str(self.core_profile_var.get() or "auto").strip().lower()
+        self.ultra_slim_var.set(cp == "ultra-slim")
         try:
             self.controller.set_selection(
                 device_mode=self.device_var.get(),
-                ultra_slim=bool(self.ultra_slim_var.get()),
+                core_profile=cp,
+                gpu_device=self.gpu_var.get(),
+                persist=self.controller.is_core_profile_installed(cp),
+            )
+        except ValueError:
+            pass
+        self._refresh_ui_state()
+
+    def _on_option_changed(self) -> None:
+        is_slim = bool(self.ultra_slim_var.get())
+        cur_cp = str(self.core_profile_var.get() or "auto").strip().lower()
+        if is_slim:
+            cur_cp = "ultra-slim"
+            self.core_profile_var.set("ultra-slim")
+        elif cur_cp == "ultra-slim":
+            cur_cp = "auto"
+            self.core_profile_var.set("auto")
+        try:
+            self.controller.set_selection(
+                device_mode=self.device_var.get(),
+                ultra_slim=is_slim,
+                core_profile=cur_cp,
                 gpu_device=self.gpu_var.get(),
                 persist=True,
             )
@@ -1744,9 +2001,31 @@ class GameLauncherApp:
         bg_c, bd_c, fg_c = pill_styles.get(st, pill_styles["stopped"])
         self.status_frame.configure(bg=bg_c, highlightbackground=bd_c)
         self.status_label.configure(bg=bg_c, fg=fg_c)
+        if st == "running":
+            er = self.controller.runtime_engram_mode or "dram_prefetch"
+            dbm = self.controller.runtime_dialogue_bank_mode or "hybrid_bank_first"
+            apiv = self.controller.runtime_api_version or "1.0"
+            self.v1_runtime_var.set(f"v1.0.0 · API v{apiv} · Engram:{er} · Bank:{dbm}")
+        else:
+            cp = str(self.controller.prefs.core_profile or "auto")
+            self.v1_runtime_var.set(f"v1.0.0 GA · ABI v1.0 · Profile:{cp}")
+
+        guide = self.controller.get_core_profile_guidance()
+        self.profile_guide_var.set(guide["summary_ja"])
+        self.profile_guide_label.configure(
+            fg=(PALETTE["amber"] if not guide["installed"] else PALETTE["muted"])
+        )
 
         pending = self.controller.has_pending_changes
-        if st in ("starting", "running"):
+        if not guide["installed"]:
+            self.primary_btn.configure(
+                text="⚠ 未導入モデルのため起動不可",
+                bg=PALETTE["btn_bg"],
+                fg=PALETTE["disabled"],
+                state="disabled",
+            )
+            self.stop_btn.configure(state=("normal" if st in ("starting", "running") else "disabled"))
+        elif st in ("starting", "running"):
             if pending:
                 self.primary_btn.configure(
                     text="↻ このモードに切り替えて再起動",

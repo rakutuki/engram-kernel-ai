@@ -13,7 +13,8 @@ import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Sequence
+from pathlib import Path
+from typing import Any, Callable, ClassVar, Iterator, Mapping, Sequence
 
 from ek_core.egm_mmap import LookupResult
 from ek_core.engine_hal import EngramInput256, IEngineBackend, OpenVINOEngineBackend, StepOutput, TokenSpan
@@ -1160,6 +1161,8 @@ class HALCallMetrics:
 class DirectHALCoreAdapter:
     """Direct in-process LocalCoreInterface backed by an IEngineBackend (zero HTTP overhead)."""
 
+    DEFAULT_VRAM_PIN_MAX_BYTES: ClassVar[int] = 100 * 1024 * 1024
+
     backend: IEngineBackend
     disable_thinking_in_decide: bool = True
     repetition_penalty: float = 1.05
@@ -1177,8 +1180,161 @@ class DirectHALCoreAdapter:
     lora_bridge: Any | None = None
     turbo_controller: Any | None = None
     device_info: dict[str, Any] | None = None
-    _pending_focused_facts: tuple[str, list[str]] | None = field(default=None, init=False, repr=False)
+    vram_pin_max_bytes: int = 100 * 1024 * 1024
+    _engram_residency: dict[str, Any] = field(
+        default_factory=lambda: {
+            "mode": "dram_prefetch",
+            "supports_device_resident_engram": False,
+            "vram_pin_max_bytes": 100 * 1024 * 1024,
+            "pinned_mods": [],
+            "pinned_total_bytes": 0,
+            "dram_prefetch_mods": [],
+            "skipped_oversize_mods": [],
+            "accelerator": {"active": False, "backend_kind": "disabled"},
+        },
+        init=False,
+        repr=False,
+    )
+    _engram_accelerator: Any | None = field(default=None, init=False, repr=False)
     _tls: threading.local = field(default_factory=threading.local, init=False, repr=False)
+
+    @property
+    def _pending_focused_facts(self) -> tuple[str, list[str]] | None:
+        """Per-thread focused L2 facts handoff between `decide()` and `synthesize_with_persona()`."""
+        return getattr(self._tls, "pending_focused_facts", None)
+
+    @_pending_focused_facts.setter
+    def _pending_focused_facts(self, value: tuple[str, list[str]] | None) -> None:
+        self._tls.pending_focused_facts = value
+
+    def sync_engram_residency(self, mount: Any | None) -> dict[str, Any]:
+        """Track L3 hybrid VRAM-Pinned Engram residency (<=100 MB on GPU -> pin; >100 MB / non-GPU -> DRAM prefetch).
+
+        Operates strictly in Layer-3 without modifying frozen `poc/ek_core/engine_hal.py`.
+        """
+        caps = getattr(self.backend, "capabilities", None)
+        supports_vram = bool(getattr(caps, "supports_device_resident_engram", False))
+        dev_str = str(getattr(self.backend, "_device", getattr(self.backend, "_device_str", ""))).upper()
+        is_gpu_dev = dev_str.startswith("GPU") or dev_str in ("XPU", "CUDA")
+        can_pin = supports_vram or is_gpu_dev
+        max_pin = int(self.vram_pin_max_bytes)
+
+        pinned_mods: list[str] = []
+        pinned_bytes = 0
+        dram_mods: list[str] = []
+        oversize_mods: list[str] = []
+
+        blender = getattr(mount, "engram_blender", None) if mount is not None else None
+        raw_layers = (
+            getattr(blender, "cartridges", None)
+            or getattr(blender, "_layers", ())
+            if blender is not None
+            else ()
+        )
+        for item in raw_layers:
+            cart = None
+            mod_id = ""
+            if isinstance(item, tuple) and len(item) >= 2:
+                mod_id = str(item[0])
+                cart = item[1]
+            elif hasattr(item, "cartridge"):
+                cart = getattr(item, "cartridge", None)
+                mod_id = str(getattr(item, "mod_id", getattr(cart, "path", "unknown")))
+            elif hasattr(item, "path") or hasattr(item, "_mm"):
+                cart = item
+                mod_id = str(getattr(item, "mod_id", getattr(item, "path", "unknown")))
+            if cart is None:
+                continue
+            cart_bytes = 0
+            cpath = getattr(cart, "path", None)
+            if cpath is not None:
+                try:
+                    cart_bytes = int(Path(cpath).stat().st_size)
+                except Exception:
+                    cart_bytes = 0
+            if cart_bytes <= 0:
+                mm = getattr(cart, "_mm", None)
+                if mm is not None:
+                    try:
+                        cart_bytes = int(len(mm))
+                    except Exception:
+                        cart_bytes = 0
+
+            if can_pin and cart_bytes > 0 and (pinned_bytes + cart_bytes) <= max_pin:
+                st = self.backend.pin_engram_to_device(mod_id, cart, num_bytes=cart_bytes)
+                if getattr(st, "code", "") == "PINNED":
+                    pinned_mods.append(mod_id)
+                    pinned_bytes += cart_bytes
+                else:
+                    dram_mods.append(mod_id)
+            else:
+                dram_mods.append(mod_id)
+                if can_pin and cart_bytes > 0 and (pinned_bytes + cart_bytes) > max_pin:
+                    oversize_mods.append(mod_id)
+
+        # Evict stale unmounted mod entries from backend._pinned_engrams to avoid VRAM/RAM leaks
+        pinned_map = getattr(self.backend, "_pinned_engrams", None)
+        if isinstance(pinned_map, dict):
+            active_pin_set = set(pinned_mods)
+            for stale_id in [k for k in list(pinned_map.keys()) if k not in active_pin_set]:
+                pinned_map.pop(stale_id, None)
+
+        mode = "vram_pinned" if pinned_mods else "dram_prefetch"
+        if pinned_mods and dram_mods:
+            mode = "hybrid_vram_dram"
+
+        # Build Layer-3 accelerator ONLY when all mounted cartridges fit within the VRAM pin budget
+        # (`mode == "vram_pinned"`). In `hybrid_vram_dram` or `dram_prefetch`, keep zero-copy mmap
+        # `mount.engram_blender` so >100 MB cartridges are never copied into heap memory.
+        accel_stats: dict[str, Any] = {"active": False, "backend_kind": "disabled"}
+        self._engram_accelerator = None
+        if pinned_mods and not dram_mods and raw_layers:
+            try:
+                from .vram_engram_accelerator import VRAMPinnedEngramBlender
+
+                cart_list = []
+                for item in raw_layers:
+                    if isinstance(item, tuple) and len(item) >= 2:
+                        c_obj = item[1]
+                    elif hasattr(item, "cartridge"):
+                        c_obj = getattr(item, "cartridge", None)
+                    else:
+                        c_obj = item
+                    if c_obj is not None and (hasattr(c_obj, "_mm") or hasattr(c_obj, "path")):
+                        cart_list.append(c_obj)
+                if cart_list:
+                    self._engram_accelerator = VRAMPinnedEngramBlender(
+                        cart_list,
+                        pinned_buffers=pinned_map if isinstance(pinned_map, dict) else None,
+                        enable_gpu_kernel=False,
+                        gpu_device=dev_str if dev_str.startswith("GPU") else "GPU",
+                    )
+                    accel_stats = self._engram_accelerator.get_stats()
+            except Exception:
+                self._engram_accelerator = None
+
+        self._engram_residency = {
+            "mode": mode,
+            "supports_device_resident_engram": bool(can_pin),
+            "vram_pin_max_bytes": max_pin,
+            "pinned_mods": pinned_mods,
+            "pinned_total_bytes": int(pinned_bytes),
+            "dram_prefetch_mods": dram_mods,
+            "skipped_oversize_mods": oversize_mods,
+            "accelerator": accel_stats,
+        }
+        return self.get_engram_residency_status()
+
+    def get_engram_accelerator(self) -> Any | None:
+        """Return active Stage 33-C Layer-3 `VRAMPinnedEngramBlender` (None on Tier-S / dram_prefetch)."""
+        return self._engram_accelerator
+
+    def get_engram_residency_status(self) -> dict[str, Any]:
+        """Return current L3 VRAM-Pinned vs DRAM-Prefetch `.egm` residency telemetry."""
+        out = dict(self._engram_residency)
+        if self._engram_accelerator is not None:
+            out["accelerator"] = self._engram_accelerator.get_stats()
+        return out
 
     def get_adapter_hw_mode(self) -> str:
         """Return active OpenVINO adapter hardware mode label for `/v1/status` & Setup Doctor."""
@@ -2530,8 +2686,24 @@ class DirectHALCoreAdapter:
             if pending_q == user_query and pending_list:
                 effective_facts = pending_list
 
-        if len(user_query) > 1000:
-            user_query = user_query[:600] + "\n...[TRUNCATED_FOR_2K_SYNTH]...\n" + user_query[-200:]
+        _caps = getattr(self.backend, "capabilities", None)
+        _ctx_bucket = int(
+            getattr(_caps, "max_context_bucket", None)
+            or getattr(self.backend, "max_context_bucket", None)
+            or 2048
+        )
+        if _ctx_bucket >= 16384:
+            _max_query_chars, _head_chars, _tail_chars = 6000, 4200, 1200
+        elif _ctx_bucket >= 8192:
+            _max_query_chars, _head_chars, _tail_chars = 3600, 2400, 800
+        else:
+            _max_query_chars, _head_chars, _tail_chars = 1000, 600, 200
+        if len(user_query) > _max_query_chars:
+            user_query = (
+                user_query[:_head_chars]
+                + f"\n...[TRUNCATED_FOR_{max(1, _ctx_bucket // 1024)}K_SYNTH]...\n"
+                + user_query[-_tail_chars:]
+            )
 
         persona_rule = self._effective_voice_rule(persona_id, cvec_phase_gate=True)
         if mode == "PASSTHROUGH_ARTIFACT":

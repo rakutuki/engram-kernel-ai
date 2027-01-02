@@ -28,6 +28,7 @@ _PROBE_LOCK = threading.Lock()
 _PROBE_CACHE: tuple[list[str], dict[str, str]] | None = None
 _PROBE_TS: float = 0.0
 _PROBE_TTL_SEC: float = 300.0
+_GPU_MEM_CACHE: dict[str, tuple[float, "GpuMemoryInfo"]] = {}
 
 _NPU_ONLY_EXACT_KEYS: frozenset[str] = frozenset(
     {
@@ -464,6 +465,502 @@ def apply_below_normal_process_priority() -> bool:
         return ok
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Stage-33: GPU VRAM Probing & Tier-Aware Profile Device Resolution
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GpuMemoryInfo:
+    """Hardware memory & capability snapshot for an OpenVINO GPU device."""
+
+    device: str
+    available: bool
+    full_device_name: str = ""
+    device_type: str = "UNKNOWN"  # "DISCRETE" | "INTEGRATED" | "UNKNOWN"
+    total_vram_bytes: int = 0
+    total_vram_gb: float = 0.0
+    supports_usm: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "device": self.device,
+            "available": bool(self.available),
+            "full_device_name": self.full_device_name,
+            "device_type": self.device_type,
+            "total_vram_bytes": int(self.total_vram_bytes),
+            "total_vram_gb": round(float(self.total_vram_gb), 2),
+            "supports_usm": bool(self.supports_usm),
+        }
+
+
+def _normalize_device_type_label(raw_val: Any) -> str:
+    txt = str(raw_val or "").upper()
+    if "DISCRETE" in txt:
+        return "DISCRETE"
+    if "INTEGRATED" in txt:
+        return "INTEGRATED"
+    return "UNKNOWN"
+
+
+def probe_gpu_memory_info(
+    device: str = "GPU",
+    *,
+    force_refresh: bool = False,
+) -> GpuMemoryInfo:
+    """Query OpenVINO GPU VRAM size, device type (DISCRETE/INTEGRATED), and USM support with TTL cache."""
+    dev_key = str(device or "GPU").strip().upper()
+    now = time.monotonic()
+    with _PROBE_LOCK:
+        cached = _GPU_MEM_CACHE.get(dev_key)
+        if (not force_refresh) and cached is not None and (now - cached[0]) < _PROBE_TTL_SEC:
+            return cached[1]
+
+    info = GpuMemoryInfo(device=dev_key, available=False)
+    try:
+        import openvino as ov  # type: ignore[import-not-found]
+
+        core = ov.Core()
+        avail = [str(d) for d in core.available_devices]
+        matched = _find_exact_or_gpu(dev_key, avail)
+        if matched is not None:
+            full_name = ""
+            try:
+                full_name = str(core.get_property(matched, "FULL_DEVICE_NAME"))
+            except Exception:
+                full_name = f"OpenVINO({matched})"
+            total_bytes = 0
+            try:
+                total_bytes = int(core.get_property(matched, "GPU_DEVICE_TOTAL_MEM_SIZE"))
+            except Exception:
+                total_bytes = 0
+            dev_type = "UNKNOWN"
+            try:
+                dev_type = _normalize_device_type_label(core.get_property(matched, "DEVICE_TYPE"))
+            except Exception:
+                dev_type = "UNKNOWN"
+            supports_usm = False
+            try:
+                caps = core.get_property(matched, "OPTIMIZATION_CAPABILITIES")
+                supports_usm = any("USM" in str(c).upper() for c in caps)
+            except Exception:
+                supports_usm = False
+            info = GpuMemoryInfo(
+                device=matched,
+                available=True,
+                full_device_name=full_name,
+                device_type=dev_type,
+                total_vram_bytes=total_bytes,
+                total_vram_gb=(total_bytes / float(1024 ** 3)) if total_bytes > 0 else 0.0,
+                supports_usm=supports_usm,
+            )
+    except Exception:
+        info = GpuMemoryInfo(device=dev_key, available=False)
+
+    with _PROBE_LOCK:
+        _GPU_MEM_CACHE[dev_key] = (time.monotonic(), info)
+    return info
+
+
+def probe_all_gpu_memory(
+    *,
+    available_devices: Sequence[str] | None = None,
+    gpu_mem_override: Mapping[str, GpuMemoryInfo] | None = None,
+    force_refresh: bool = False,
+) -> dict[str, GpuMemoryInfo]:
+    """Return `device -> GpuMemoryInfo` for every detected OpenVINO GPU device."""
+    if gpu_mem_override is not None:
+        return {str(k): v for k, v in gpu_mem_override.items()}
+    if available_devices is None:
+        avail_list, _ = probe_openvino_devices(force_refresh=force_refresh)
+    else:
+        avail_list = [str(d).strip() for d in available_devices if str(d).strip()]
+    out: dict[str, GpuMemoryInfo] = {}
+    for d in avail_list:
+        if d.upper().startswith("GPU"):
+            out[d] = probe_gpu_memory_info(d, force_refresh=force_refresh)
+    return out
+
+
+def pick_best_gpu_device(
+    avail: Sequence[str],
+    gpu_mem_map: Mapping[str, GpuMemoryInfo] | None = None,
+) -> tuple[str | None, GpuMemoryInfo | None]:
+    """Select the strongest GPU device: DISCRETE preferred over INTEGRATED, then largest VRAM."""
+    gpu_devs = [d for d in avail if d.upper().startswith("GPU")]
+    if not gpu_devs:
+        return None, None
+    mem_map = dict(gpu_mem_map or {})
+
+    def _rank(dev: str) -> tuple[int, float, int]:
+        info = mem_map.get(dev) or mem_map.get(dev.upper())
+        if info is None and dev.upper() == "GPU":
+            info = mem_map.get("GPU.0")
+        if info is None:
+            return (0, 0.0, 0)
+        is_discrete = 1 if info.device_type == "DISCRETE" else 0
+        return (is_discrete, float(info.total_vram_gb), 1 if info.supports_usm else 0)
+
+    best = max(gpu_devs, key=_rank)
+    best_info = mem_map.get(best) or mem_map.get(best.upper())
+    return best, best_info
+
+
+@dataclass(frozen=True)
+class ProfileDeviceResolution:
+    """Tier-aware OpenVINO device resolution with VRAM budget and context bucket recommendations."""
+
+    profile_name: str
+    tier: str
+    requested_device: str
+    resolved_device: str
+    available_devices: tuple[str, ...]
+    device_full_name: str
+    fallback_active: bool
+    fallback_reason: str | None
+    strict_device: bool
+    min_vram_gb: float
+    detected_vram_gb: float
+    vram_sufficient: bool
+    recommended_context_bucket: int
+    gpu_memory: GpuMemoryInfo | None = None
+
+    def to_device_resolution(self) -> DeviceResolution:
+        return DeviceResolution(
+            requested_device=self.requested_device,
+            resolved_device=self.resolved_device,
+            available_devices=self.available_devices,
+            device_full_name=self.device_full_name,
+            fallback_active=self.fallback_active,
+            fallback_reason=self.fallback_reason,
+            strict_device=self.strict_device,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile_name": self.profile_name,
+            "tier": self.tier,
+            "requested_device": self.requested_device,
+            "resolved_device": self.resolved_device,
+            "available_devices": list(self.available_devices),
+            "device_full_name": self.device_full_name,
+            "fallback_active": bool(self.fallback_active),
+            "fallback_reason": self.fallback_reason,
+            "strict_device": bool(self.strict_device),
+            "min_vram_gb": float(self.min_vram_gb),
+            "detected_vram_gb": round(float(self.detected_vram_gb), 2),
+            "vram_sufficient": bool(self.vram_sufficient),
+            "recommended_context_bucket": int(self.recommended_context_bucket),
+            "gpu_memory": self.gpu_memory.to_dict() if self.gpu_memory is not None else None,
+        }
+
+
+def resolve_device_for_profile(
+    profile_spec: Any,
+    requested_device: str = "auto",
+    *,
+    strict_device: bool = False,
+    available_devices: Sequence[str] | None = None,
+    device_names: Mapping[str, str] | None = None,
+    gpu_mem_override: Mapping[str, GpuMemoryInfo] | None = None,
+    force_refresh: bool = False,
+) -> ProfileDeviceResolution:
+    """Resolve OpenVINO device honoring `CoreProfileSpec` tier, allowed devices, and VRAM floor.
+
+    - Tier-S (`tier == "S"`): Delegates 100% identically to `resolve_openvino_device()` (`NPU -> GPU -> CPU`).
+    - Tier-M (`tier == "M"`): Prefers strongest GPU (`DISCRETE` > `INTEGRATED`, largest VRAM) -> `CPU`,
+      never auto-assigning a 4B-8B model onto NPU fixed 4K buckets, and checks `min_vram_gb`.
+    """
+    profile_name = str(getattr(profile_spec, "profile_name", "custom"))
+    tier = str(getattr(profile_spec, "tier", "S")).upper()
+    allowed_devices = tuple(str(d).upper() for d in getattr(profile_spec, "allowed_devices", ("NPU", "GPU", "CPU")))
+    min_vram_gb = float(getattr(profile_spec, "min_vram_gb", 0.0))
+    max_ctx = int(getattr(profile_spec, "max_context_tokens", 4096))
+
+    # Tier-S: 100% backward-compatible path
+    if tier == "S":
+        base = resolve_openvino_device(
+            requested_device,
+            strict_device=strict_device,
+            available_devices=available_devices,
+            device_names=device_names,
+            force_refresh=force_refresh,
+        )
+        gpu_info = None
+        if base.resolved_device.upper().startswith("GPU"):
+            gmap = probe_all_gpu_memory(
+                available_devices=base.available_devices,
+                gpu_mem_override=gpu_mem_override,
+                force_refresh=force_refresh,
+            )
+            gpu_info = gmap.get(base.resolved_device) or gmap.get("GPU")
+        return ProfileDeviceResolution(
+            profile_name=profile_name,
+            tier=tier,
+            requested_device=base.requested_device,
+            resolved_device=base.resolved_device,
+            available_devices=base.available_devices,
+            device_full_name=base.device_full_name,
+            fallback_active=base.fallback_active,
+            fallback_reason=base.fallback_reason,
+            strict_device=base.strict_device,
+            min_vram_gb=min_vram_gb,
+            detected_vram_gb=gpu_info.total_vram_gb if gpu_info is not None else 0.0,
+            vram_sufficient=True,
+            recommended_context_bucket=max_ctx,
+            gpu_memory=gpu_info,
+        )
+
+    # Tier-M / Tier-L path
+    req_norm = _normalize_device_token(requested_device)
+    if available_devices is None:
+        avail_list, probed_names = probe_openvino_devices(force_refresh=force_refresh)
+    else:
+        avail_list = [str(d).strip() for d in available_devices if str(d).strip()]
+        probed_names = {}
+
+    name_map: dict[str, str] = dict(probed_names)
+    if device_names is not None:
+        for k, v in device_names.items():
+            name_map[str(k)] = str(v)
+
+    gpu_mem_map = probe_all_gpu_memory(
+        available_devices=avail_list,
+        gpu_mem_override=gpu_mem_override,
+        force_refresh=force_refresh,
+    )
+
+    def _full_name(dev: str, info: GpuMemoryInfo | None = None) -> str:
+        if info is not None and info.full_device_name:
+            return info.full_device_name
+        if dev in name_map:
+            return name_map[dev]
+        for k, v in name_map.items():
+            if k.upper() == dev.upper():
+                return v
+        return f"OpenVINO({dev})"
+
+    def _gpu_ctx_bucket(vram_gb: float) -> int:
+        if vram_gb > 0.0 and vram_gb < (min_vram_gb + 2.0):
+            return min(max_ctx, 8192)
+        return max_ctx
+
+    # Guard: Explicit NPU request on Tier-M where NPU is disallowed
+    if req_norm.startswith("NPU") and ("NPU" not in allowed_devices):
+        msg = (
+            f"Tier-{tier} profile '{profile_name}' requires one of {list(allowed_devices)}; "
+            "NPU fixed 4K bucket is not supported for 4B-8B models."
+        )
+        if strict_device:
+            raise RuntimeError(msg)
+        best_gpu, best_info = pick_best_gpu_device(avail_list, gpu_mem_map)
+        if best_gpu is not None:
+            vram = best_info.total_vram_gb if best_info is not None else 0.0
+            vram_ok = (vram <= 0.0) or (vram >= min_vram_gb)
+            if vram_ok:
+                return ProfileDeviceResolution(
+                    profile_name=profile_name,
+                    tier=tier,
+                    requested_device=req_norm,
+                    resolved_device=best_gpu,
+                    available_devices=tuple(avail_list),
+                    device_full_name=_full_name(best_gpu, best_info),
+                    fallback_active=True,
+                    fallback_reason=f"{msg} Auto-selected {best_gpu}.",
+                    strict_device=False,
+                    min_vram_gb=min_vram_gb,
+                    detected_vram_gb=vram,
+                    vram_sufficient=True,
+                    recommended_context_bucket=_gpu_ctx_bucket(vram),
+                    gpu_memory=best_info,
+                )
+        cpu_dev = _find_exact_or_gpu("CPU", avail_list) or "CPU"
+        return ProfileDeviceResolution(
+            profile_name=profile_name,
+            tier=tier,
+            requested_device=req_norm,
+            resolved_device=cpu_dev,
+            available_devices=tuple(avail_list),
+            device_full_name=_full_name(cpu_dev),
+            fallback_active=True,
+            fallback_reason=f"{msg} Auto-selected {cpu_dev}.",
+            strict_device=False,
+            min_vram_gb=min_vram_gb,
+            detected_vram_gb=0.0,
+            vram_sufficient=False,
+            recommended_context_bucket=min(max_ctx, 4096),
+            gpu_memory=None,
+        )
+
+    # Auto selection for Tier-M: strongest GPU (DISCRETE > INTEGRATED, VRAM >= min_vram_gb) -> CPU
+    if req_norm == "auto":
+        best_gpu, best_info = pick_best_gpu_device(avail_list, gpu_mem_map)
+        if best_gpu is not None:
+            vram = best_info.total_vram_gb if best_info is not None else 0.0
+            # Unknown VRAM (0.0 on stub/unreported drivers) is allowed with warning-free compatibility;
+            # explicitly reported VRAM below min_vram_gb degrades safely to CPU.
+            vram_known_insufficient = (best_info is not None and best_info.total_vram_bytes > 0 and vram < min_vram_gb)
+            if not vram_known_insufficient:
+                return ProfileDeviceResolution(
+                    profile_name=profile_name,
+                    tier=tier,
+                    requested_device="auto",
+                    resolved_device=best_gpu,
+                    available_devices=tuple(avail_list),
+                    device_full_name=_full_name(best_gpu, best_info),
+                    fallback_active=False,
+                    fallback_reason=None,
+                    strict_device=bool(strict_device),
+                    min_vram_gb=min_vram_gb,
+                    detected_vram_gb=vram,
+                    vram_sufficient=True,
+                    recommended_context_bucket=_gpu_ctx_bucket(vram),
+                    gpu_memory=best_info,
+                )
+            cpu_dev = _find_exact_or_gpu("CPU", avail_list) or "CPU"
+            return ProfileDeviceResolution(
+                profile_name=profile_name,
+                tier=tier,
+                requested_device="auto",
+                resolved_device=cpu_dev,
+                available_devices=tuple(avail_list),
+                device_full_name=_full_name(cpu_dev),
+                fallback_active=True,
+                fallback_reason=(
+                    f"GPU '{best_gpu}' VRAM ({vram:.2f} GB) is below Tier-{tier} minimum "
+                    f"({min_vram_gb:.1f} GB) for '{profile_name}'; auto-selected {cpu_dev}"
+                ),
+                strict_device=bool(strict_device),
+                min_vram_gb=min_vram_gb,
+                detected_vram_gb=vram,
+                vram_sufficient=False,
+                recommended_context_bucket=min(max_ctx, 4096),
+                gpu_memory=best_info,
+            )
+
+        cpu_dev = _find_exact_or_gpu("CPU", avail_list) or "CPU"
+        return ProfileDeviceResolution(
+            profile_name=profile_name,
+            tier=tier,
+            requested_device="auto",
+            resolved_device=cpu_dev,
+            available_devices=tuple(avail_list),
+            device_full_name=_full_name(cpu_dev),
+            fallback_active=True,
+            fallback_reason=f"No OpenVINO GPU detected for Tier-{tier} profile '{profile_name}'; auto-selected {cpu_dev}",
+            strict_device=bool(strict_device),
+            min_vram_gb=min_vram_gb,
+            detected_vram_gb=0.0,
+            vram_sufficient=False,
+            recommended_context_bucket=min(max_ctx, 4096),
+            gpu_memory=None,
+        )
+
+    # Explicit GPU / GPU.x request
+    if req_norm.startswith("GPU"):
+        matched_gpu = _find_exact_or_gpu(req_norm, avail_list)
+        if matched_gpu is None:
+            if strict_device:
+                avail_str = ", ".join(avail_list) if avail_list else "none"
+                raise RuntimeError(
+                    f"Requested OpenVINO GPU '{req_norm}' for Tier-{tier} profile '{profile_name}' "
+                    f"is unavailable (available_devices=[{avail_str}])."
+                )
+            cpu_dev = _find_exact_or_gpu("CPU", avail_list) or "CPU"
+            return ProfileDeviceResolution(
+                profile_name=profile_name,
+                tier=tier,
+                requested_device=req_norm,
+                resolved_device=cpu_dev,
+                available_devices=tuple(avail_list),
+                device_full_name=_full_name(cpu_dev),
+                fallback_active=True,
+                fallback_reason=f"Requested {req_norm} unavailable for '{profile_name}'; auto-selected {cpu_dev}",
+                strict_device=False,
+                min_vram_gb=min_vram_gb,
+                detected_vram_gb=0.0,
+                vram_sufficient=False,
+                recommended_context_bucket=min(max_ctx, 4096),
+                gpu_memory=None,
+            )
+
+        # If generic "GPU" was requested and multiple GPUs exist, pick the strongest one
+        if req_norm == "GPU":
+            best_gpu, ginfo = pick_best_gpu_device(avail_list, gpu_mem_map)
+            if best_gpu is not None:
+                matched_gpu = best_gpu
+        else:
+            ginfo = gpu_mem_map.get(matched_gpu) or gpu_mem_map.get(matched_gpu.upper())
+
+        vram = ginfo.total_vram_gb if ginfo is not None else 0.0
+        vram_known_insufficient = (ginfo is not None and ginfo.total_vram_bytes > 0 and vram < min_vram_gb)
+        if vram_known_insufficient:
+            reason = (
+                f"GPU '{matched_gpu}' VRAM ({vram:.2f} GB) is below minimum {min_vram_gb:.1f} GB "
+                f"for Tier-{tier} profile '{profile_name}'"
+            )
+            if strict_device:
+                raise RuntimeError(reason)
+            cpu_dev = _find_exact_or_gpu("CPU", avail_list) or "CPU"
+            return ProfileDeviceResolution(
+                profile_name=profile_name,
+                tier=tier,
+                requested_device=req_norm,
+                resolved_device=cpu_dev,
+                available_devices=tuple(avail_list),
+                device_full_name=_full_name(cpu_dev),
+                fallback_active=True,
+                fallback_reason=f"{reason}; auto-selected {cpu_dev}",
+                strict_device=False,
+                min_vram_gb=min_vram_gb,
+                detected_vram_gb=vram,
+                vram_sufficient=False,
+                recommended_context_bucket=min(max_ctx, 4096),
+                gpu_memory=ginfo,
+            )
+        return ProfileDeviceResolution(
+            profile_name=profile_name,
+            tier=tier,
+            requested_device=req_norm,
+            resolved_device=matched_gpu,
+            available_devices=tuple(avail_list),
+            device_full_name=_full_name(matched_gpu, ginfo),
+            fallback_active=False,
+            fallback_reason=None,
+            strict_device=bool(strict_device),
+            min_vram_gb=min_vram_gb,
+            detected_vram_gb=vram,
+            vram_sufficient=True,
+            recommended_context_bucket=_gpu_ctx_bucket(vram),
+            gpu_memory=ginfo,
+        )
+
+    # Explicit CPU (or other allowed device)
+    base = resolve_openvino_device(
+        req_norm,
+        strict_device=strict_device,
+        available_devices=avail_list,
+        device_names=name_map,
+        force_refresh=force_refresh,
+    )
+    return ProfileDeviceResolution(
+        profile_name=profile_name,
+        tier=tier,
+        requested_device=base.requested_device,
+        resolved_device=base.resolved_device,
+        available_devices=base.available_devices,
+        device_full_name=base.device_full_name,
+        fallback_active=base.fallback_active,
+        fallback_reason=base.fallback_reason,
+        strict_device=base.strict_device,
+        min_vram_gb=min_vram_gb,
+        detected_vram_gb=0.0,
+        vram_sufficient=True,
+        recommended_context_bucket=min(max_ctx, 4096) if base.resolved_device.upper() == "CPU" else max_ctx,
+        gpu_memory=None,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

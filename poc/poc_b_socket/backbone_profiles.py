@@ -86,6 +86,30 @@ BACKBONE_PROFILES: dict[str, BackboneProfile] = {
         needs_early_ja_mod=False,
         notes="Tier-M GPU reference candidate: excellent native Japanese & structured schema stability.",
     ),
+    "qwen3-4b": BackboneProfile(
+        key="qwen3-4b",
+        hf_repo_id="Qwen/Qwen3-4B",
+        num_layers=36,
+        d_model=2560,
+        hook1_layer=6,
+        hook2_layer=21,
+        sidecar_lora_layers=(32, 33, 34, 35),
+        persona_cvec_layers=(28, 29, 30, 31, 32, 33),
+        needs_early_ja_mod=False,
+        notes="Tier-M 4B GPU reference profile for high-bandwidth iGPU (16GB UMA) & 8GB+ dGPU; 16K context & anchor_only RP.",
+    ),
+    "qwen3-8b": BackboneProfile(
+        key="qwen3-8b",
+        hf_repo_id="Qwen/Qwen3-8B",
+        num_layers=36,
+        d_model=4096,
+        hook1_layer=6,
+        hook2_layer=21,
+        sidecar_lora_layers=(32, 33, 34, 35),
+        persona_cvec_layers=(28, 29, 30, 31, 32, 33),
+        needs_early_ja_mod=False,
+        notes="Tier-M 8B Pro GPU reference profile for 12-32GB dGPU; 16K context, VRAM-Pinned Engram & multi-step reasoning.",
+    ),
 }
 
 

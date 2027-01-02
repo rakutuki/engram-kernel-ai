@@ -1272,5 +1272,11 @@ def test_stage31_3_dialect_and_translation_drift_gate_and_fallback() -> None:
         assert res.sanitize_meta.get("quality_fallback_used") is True
 
 
+if __name__ == "__main__":
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-q"]))
+
+
 
 

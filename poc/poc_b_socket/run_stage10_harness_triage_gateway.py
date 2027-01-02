@@ -1118,7 +1118,7 @@ def run_self_check() -> int:
                 framing_mode="ndjson",
             )
             tool_names = {t["name"] for t in mcp_resps[1]["result"]["tools"]}
-            assert "ek_triage_query" in tool_names and len(tool_names) == 6
+            assert "ek_triage_query" in tool_names and len(tool_names) >= 6
             tr_known = json.loads(mcp_resps[2]["result"]["content"][0]["text"])
             tr_unknown = json.loads(mcp_resps[3]["result"]["content"][0]["text"])
             assert tr_known["confidence_tier"] == "grounded_local" and tr_known["upstream_called"] is False

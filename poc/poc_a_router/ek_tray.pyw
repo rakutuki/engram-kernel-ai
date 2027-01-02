@@ -1,6 +1,6 @@
 """Zero-Dependency Pure Win32 `ctypes` Windows 11 System Tray Supervisor (`ek_tray.pyw`).
 
-Implements Stage-16A (v0.4 UX Track 1):
+Implements Stage-16A–36 (`v1.0.0` GA UX Supervisor):
 - Runs completely windowless under `poc\\.venv\\Scripts\\pythonw.exe` (0 persistent console windows).
 - Zero extra third-party packages (stdlib `ctypes`, `winreg`, `subprocess`, `urllib.request`,
   `threading`, `json`, `argparse` only).
@@ -181,6 +181,8 @@ CMD_TOGGLE_VOICE_CAPTURE = 1012
 CMD_TOGGLE_TTS_MUTE = 1013
 CMD_OPEN_WEB_UI = 1014
 CMD_TOGGLE_LANG = 1015
+CMD_CORE_TIER_M_4B = 1016
+CMD_CORE_TIER_M_8B = 1017
 
 TIMER_POLL_ID = 2001
 TIMER_AUTOQUIT_ID = 2002
@@ -1398,9 +1400,19 @@ class EngramTraySupervisor:
         ag_tag = " Auto-Game" if ag.get("auto_switched_active") else ""
         tb = st.get("turbo_status") or {}
         tb_tag = " Turbo" if tb.get("turbo_enabled") else ""
-        prof_label = f"Ultra-Slim (24L{ag_tag})" if self._state == "ultra-slim" else "Balanced (28L)"
+        aj = st.get("async_jobs") or {}
+        aj_active = int(aj.get("active_jobs", aj.get("active_count", 0)) or 0)
+        aj_tag = f" Jobs:{aj_active}" if aj_active > 0 else ""
+        if c_prof == "ultra-slim":
+            prof_label = f"Ultra-Slim (24L{ag_tag})"
+        elif c_prof == "tier-m-4b":
+            prof_label = "Tier-M 4B (36L GPU)"
+        elif c_prof == "tier-m-8b":
+            prof_label = "Tier-M 8B (36L dGPU)"
+        else:
+            prof_label = "Balanced (28L)"
         mods_lbl = f"Mod {mods_cnt}件" if self._ui_lang == "ja" else f"{mods_cnt} Mods"
-        tip = f"Engram Kernel [:{self.port}] {prof_label}{tb_tag} | {dev_short} | {mods_lbl}"
+        tip = f"Engram Kernel v1.0 [:{self.port}] {prof_label}{tb_tag}{aj_tag} | {dev_short} | {mods_lbl}"
         self._tooltip = tip[:127]
         return st
 
@@ -1694,6 +1706,8 @@ class EngramTraySupervisor:
             CMD_TOGGLE_TTS_MUTE: t("tray_tts_mute", L),
             CMD_CORE_BALANCED: t("tray_core_balanced", L),
             CMD_CORE_ULTRASLIM: t("tray_core_ultraslim", L),
+            CMD_CORE_TIER_M_4B: t("tray_core_tier_m_4b", L),
+            CMD_CORE_TIER_M_8B: t("tray_core_tier_m_8b", L),
             CMD_TOGGLE_AUTO_GAME: t("tray_auto_game", L),
             CMD_TOGGLE_TURBO: t("tray_turbo", L, mode=tb_mode),
             CMD_TOGGLE_LANG: t("tray_lang_toggle", L),
@@ -1724,8 +1738,17 @@ class EngramTraySupervisor:
             self._ui_lang = str(load_ui_prefs(self.repo_root).get("lang", self._ui_lang))
             labels = self.get_localized_menu_labels(self._ui_lang)
             cur_prof = str(self._last_status.get("core_profile") or self._state).lower()
+            avail_map = {
+                str(p.get("profile_name") or "").lower(): bool(p.get("model_exists", False))
+                for p in (self._last_status.get("available_core_profiles") or [])
+                if isinstance(p, dict)
+            }
             bal_flags = MF_STRING | (MF_CHECKED if cur_prof == "balanced" else 0) | (MF_GRAYED if self._switching else 0)
             slim_flags = MF_STRING | (MF_CHECKED if cur_prof == "ultra-slim" else 0) | (MF_GRAYED if self._switching else 0)
+            tm4_ready = avail_map.get("tier-m-4b", False)
+            tm8_ready = avail_map.get("tier-m-8b", False)
+            tm4_flags = MF_STRING | (MF_CHECKED if cur_prof == "tier-m-4b" else 0) | (MF_GRAYED if (self._switching or not tm4_ready) else 0)
+            tm8_flags = MF_STRING | (MF_CHECKED if cur_prof == "tier-m-8b" else 0) | (MF_GRAYED if (self._switching or not tm8_ready) else 0)
             ag_enabled = bool((self._last_status.get("auto_game") or {}).get("enabled", False))
             ag_flags = MF_STRING | (MF_CHECKED if ag_enabled else 0)
             tb_status = self._last_status.get("turbo_status") or {}
@@ -1750,6 +1773,8 @@ class EngramTraySupervisor:
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, bal_flags, CMD_CORE_BALANCED, labels[CMD_CORE_BALANCED])
             user32.AppendMenuW(hmenu, slim_flags, CMD_CORE_ULTRASLIM, labels[CMD_CORE_ULTRASLIM])
+            user32.AppendMenuW(hmenu, tm4_flags, CMD_CORE_TIER_M_4B, labels[CMD_CORE_TIER_M_4B])
+            user32.AppendMenuW(hmenu, tm8_flags, CMD_CORE_TIER_M_8B, labels[CMD_CORE_TIER_M_8B])
             user32.AppendMenuW(hmenu, ag_flags, CMD_TOGGLE_AUTO_GAME, labels[CMD_TOGGLE_AUTO_GAME])
             user32.AppendMenuW(hmenu, tb_flags, CMD_TOGGLE_TURBO, labels[CMD_TOGGLE_TURBO])
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -1779,6 +1804,10 @@ class EngramTraySupervisor:
             self.request_core_profile_switch("balanced")
         elif cmd_id == CMD_CORE_ULTRASLIM:
             self.request_core_profile_switch("ultra-slim")
+        elif cmd_id == CMD_CORE_TIER_M_4B:
+            self.request_core_profile_switch("tier-m-4b")
+        elif cmd_id == CMD_CORE_TIER_M_8B:
+            self.request_core_profile_switch("tier-m-8b")
         elif cmd_id == CMD_TOGGLE_AUTO_GAME:
             self.request_toggle_auto_game()
         elif cmd_id == CMD_TOGGLE_TURBO:

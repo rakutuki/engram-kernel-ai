@@ -1657,15 +1657,15 @@ class _FastStage8MockCore:
             )
         if l2_evidence:
             # Mounted trap check: if queried specific symbol is not in L2 evidence, abstain honestly
-            sym_m = re.search(r"`([A-Za-z][A-Za-z0-9_]{6,})`", q)
             combined = "\n".join(h.content for h in l2_evidence[:2])
-            if sym_m and sym_m.group(1) not in combined and "EngramKernelClient" in q and "Async" in sym_m.group(1):
-                return MicroDecisionFrame(
-                    action=ActionType.ANSWER,
-                    confidence=0.92,
-                    requires_grounding=False,
-                    direct_text=f"マウント済みModに `{sym_m.group(1)}` の仕様は含まれていません。",
-                )
+            for sym in re.findall(r"`([A-Za-z][A-Za-z0-9_]{6,})`", q):
+                if sym not in combined and "EngramKernelClient" in q and "Async" in sym:
+                    return MicroDecisionFrame(
+                        action=ActionType.ANSWER,
+                        confidence=0.92,
+                        requires_grounding=False,
+                        direct_text=f"マウント済みModに `{sym}` の仕様は含まれていません。",
+                    )
             return MicroDecisionFrame(
                 action=ActionType.ANSWER,
                 confidence=0.98,

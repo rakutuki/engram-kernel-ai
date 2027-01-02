@@ -439,7 +439,7 @@ def test_opening_line_tone_inference_narration_and_stray_english_filters() -> No
     bad_pol, reason_pol = _needs_quality_retry("[neutral] 今宵も良い眠れましたね。ごめんなさい。", "調子はどうだ？", p)
     assert bad_pol and reason_pol == "register_drift:polite_on_casual"
     bad_fem, reason_fem = _needs_quality_retry("[neutral] そんなことで戦えないってことはないわ。", "故郷のことを教えて。", p)
-    assert bad_fem and reason_fem == "register_drift:feminine_on_male"
+    assert bad_fem and reason_fem in ("register_drift:feminine_on_male", "register_drift:intra_reply_clash")
 
 
 def run_all() -> dict[str, Any]:

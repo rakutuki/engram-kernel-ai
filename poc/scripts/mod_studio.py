@@ -44,7 +44,7 @@ from ek_core.aimod_loader import AimodLoader, ModSecurityViolationError
 from ek_core.ek_compile_fast import HashedCharNgramEncoder256, compile_aimod_fast
 from ek_core.slim_db import pack_vec256_int8
 from poc_a_router.cjk_purity_gate import PURE_SIMPLIFIED_CN_CHARS, find_qwenese_chars
-from poc_a_router.core_profiles import OFFICIAL_CORE_PROFILES
+from poc_a_router.core_profiles import CoreProfileSpec, OFFICIAL_CORE_PROFILES
 from scripts.b70_xpu_offload import (
     B70SshTarget,
     check_b70_port8080_health,
@@ -115,6 +115,10 @@ def validate_studio_recipe(recipe_path: str | Path) -> dict[str, Any]:
     for req_key in ("mod_id", "display_name", "slot_role", "seed_examples"):
         if req_key not in data:
             raise ValueError(f"Recipe '{rp.name}' missing required key '{req_key}'")
+    mod_id_str = str(data["mod_id"]).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", mod_id_str) or ".." in mod_id_str or mod_id_str.startswith("."):
+        raise ValueError(f"Invalid mod_id {mod_id_str!r} in recipe '{rp.name}' (path traversal / illegal chars blocked)")
+    data["mod_id"] = mod_id_str
     slot_role = str(data["slot_role"]).strip().lower()
     if slot_role not in ("base_lang", "domain", "none"):
         raise ValueError(f"Invalid slot_role {slot_role!r}; expected 'base_lang', 'domain', or 'none'")
@@ -1081,28 +1085,66 @@ if __name__ == "__main__":
 '''
 
 
+def resolve_studio_target_profiles(
+    target_profiles: Sequence[str] | str | None = None,
+    *,
+    include_tier_m: bool = False,
+) -> list[CoreProfileSpec]:
+    """Resolve official core profiles for Mod Studio forging.
+
+    Default (`target_profiles=None, include_tier_m=False`) strictly preserves the baseline
+    Dual-Core Tier-S loop (`balanced` 28L + `ultra-slim` 24L). Passing `include_tier_m=True`
+    or explicit `target_profiles` enables Stage 33-C multi-tier forging (`tier-m-4b` / `tier-m-8b`).
+    """
+    if target_profiles is not None:
+        if isinstance(target_profiles, str):
+            raw_names = [s.strip().lower() for s in target_profiles.split(",") if s.strip()]
+        else:
+            raw_names = [str(s).strip().lower() for s in target_profiles if str(s).strip()]
+        if not raw_names:
+            raw_names = [k for k, v in OFFICIAL_CORE_PROFILES.items() if not getattr(v, "opt_in", False)]
+        specs: list[CoreProfileSpec] = []
+        seen: set[str] = set()
+        for name in raw_names:
+            if name not in OFFICIAL_CORE_PROFILES:
+                raise ValueError(
+                    f"Unknown target profile {name!r}; valid profiles: {list(OFFICIAL_CORE_PROFILES.keys())}"
+                )
+            if name not in seen:
+                seen.add(name)
+                specs.append(OFFICIAL_CORE_PROFILES[name])
+        return specs
+
+    if include_tier_m:
+        return list(OFFICIAL_CORE_PROFILES.values())
+    return [p for p in OFFICIAL_CORE_PROFILES.values() if not getattr(p, "opt_in", False)]
+
+
 def forge_adapters_cpu_fast(
     *,
     mod_slug: str,
     out_adapters_root: Path,
     rank: int = 16,
     seed: int = 20261227,
+    target_profiles: Sequence[str] | str | None = None,
+    include_tier_m: bool = False,
 ) -> dict[str, Any]:
-    """Fast deterministic offline dual-core (28L + 24L) adapter generator for CI & rapid prototyping."""
+    """Fast deterministic offline multi-tier adapter generator for CI & rapid prototyping.
+
+    Supports both Dual-Core Tier-S (default) and opt-in Tier-M (`qwen3-4b`, `qwen3-8b`) with
+    exact GQA projection geometry derived from `CoreProfileSpec.lora_projection_dims()`.
+    """
     rng = np.random.default_rng(seed + abs(hash(mod_slug)) % 10000)
     results: list[dict[str, Any]] = []
-    for prof in OFFICIAL_CORE_PROFILES.values():
+    target_specs = resolve_studio_target_profiles(target_profiles, include_tier_m=include_tier_m)
+    for prof in target_specs:
         fam_dir = out_adapters_root / prof.core_family
         fam_dir.mkdir(parents=True, exist_ok=True)
         peft_tensors: dict[str, np.ndarray] = {}
         sidecar_tensors: dict[str, np.ndarray] = {}
+        proj_dims = prof.lora_projection_dims()
         for l_idx in prof.top4_lora_layers:
-            for proj, in_dim, out_dim in (
-                ("self_attn.q_proj", prof.hidden_size, prof.hidden_size),
-                ("self_attn.v_proj", prof.hidden_size, prof.hidden_size // 2),
-                ("self_attn.o_proj", prof.hidden_size, prof.hidden_size),
-                ("mlp.down_proj", prof.ffn_size, prof.hidden_size),
-            ):
+            for proj, (in_dim, out_dim) in proj_dims.items():
                 A = rng.normal(0.0, 0.015, (rank, in_dim)).astype(np.float16)
                 B = rng.normal(0.0, 0.015, (out_dim, rank)).astype(np.float16)
                 prefix = f"base_model.model.model.layers.{l_idx}.{proj}"
@@ -1131,6 +1173,7 @@ def forge_adapters_cpu_fast(
                     "bias": "none",
                     "task_type": "CAUSAL_LM",
                     "core_family": prof.core_family,
+                    "tier": prof.tier,
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -1141,12 +1184,253 @@ def forge_adapters_cpu_fast(
             {
                 "mod_slug": mod_slug,
                 "core_family": prof.core_family,
+                "tier": prof.tier,
                 "top4_layers": list(prof.top4_lora_layers),
                 "cvec_layers": list(prof.cvec_layers),
+                "projection_dims": {k: list(v) for k, v in proj_dims.items()},
                 "mode": "cpu-fast",
             }
         )
     return {"device_name": "CPU (cpu-fast)", "results": results}
+
+
+def forge_adapters_local_xpu(
+    *,
+    mod_slug: str,
+    dataset: dict[str, Any] | list[dict[str, Any]],
+    out_adapters_root: Path,
+    rank: int = 16,
+    train_steps: int = 24,
+    seed: int = 20261227,
+    target_profiles: Sequence[str] | str | None = None,
+    include_tier_m: bool = False,
+) -> dict[str, Any]:
+    """Stage 33-C local XPU/CPU Top-4 Sidecar LoRA (`r=16`) + CVec forge with 100% frozen base weights.
+
+    Trains exact-geometry Top-4 LoRA adapters across all requested core profiles (`balanced`,
+    `ultra-slim`, `tier-m-4b`, `tier-m-8b`) on local Intel Arc XPU (or CPU fallback). When an
+    installed OpenVINO INT4 IR exists for a profile, extracts its exact dequantized Top-4 linear
+    weights (`requires_grad=False`, verified via pre/post SHA-256 fingerprint) so the trained
+    LoRA matches the runtime quantized geometry with zero LoftQ drift and low UMA RAM usage.
+    """
+    import torch
+    import torch.nn as nn
+    from safetensors.numpy import load_file as np_load_file
+
+    has_xpu = hasattr(torch, "xpu") and bool(torch.xpu.is_available())
+    dev = torch.device("xpu" if has_xpu else "cpu")
+    dev_name = str(torch.xpu.get_device_name(0)) if has_xpu else "CPU (local-xpu fallback)"
+    torch.manual_seed(seed)
+    target_specs = resolve_studio_target_profiles(target_profiles, include_tier_m=include_tier_m)
+
+    raw_pairs = (
+        list(dataset)
+        if isinstance(dataset, (list, tuple))
+        else list((dataset or {}).get("pairs") or (dataset or {}).get("examples") or [])
+    )
+    pos_texts = [
+        str(p.get("assistant_target", "") or p.get("assistant", "") or p.get("positive", ""))
+        for p in raw_pairs
+        if isinstance(p, Mapping)
+    ]
+    neg_texts = [
+        str(p.get("assistant_neutral_contrast", "") or p.get("negative", "") or p.get("user", ""))
+        for p in raw_pairs
+        if isinstance(p, Mapping)
+    ]
+    if not pos_texts:
+        pos_texts = [f"{mod_slug}_style_positive"]
+    if not neg_texts:
+        neg_texts = [f"{mod_slug}_style_neutral"]
+
+    def _text_seed_vec(texts: list[str], dim: int, salt: int) -> np.ndarray:
+        acc = np.zeros(dim, dtype=np.float32)
+        for t in texts[:32]:
+            h = hashlib.sha256(f"{salt}:{t}".encode("utf-8")).digest()
+            s_rng = np.random.default_rng(int.from_bytes(h[:8], "little"))
+            acc += s_rng.normal(0.0, 1.0, (dim,)).astype(np.float32)
+        norm = float(np.linalg.norm(acc))
+        return acc / max(1e-8, norm)
+
+    results: list[dict[str, Any]] = []
+    top_cache_root = DEFAULT_MOD_STUDIO_CACHE / "exact_top4_weights"
+
+    for prof in target_specs:
+        fam_dir = out_adapters_root / prof.core_family
+        fam_dir.mkdir(parents=True, exist_ok=True)
+        proj_dims = prof.lora_projection_dims()
+
+        exact_weights: dict[str, np.ndarray] = {}
+        exact_source = "synthetic_frozen_geometry"
+        if (prof.model_dir / "openvino_model.xml").is_file():
+            try:
+                from scripts.extract_ov_int4_exact_weights import extract_exact_dequantized_hf_model
+
+                cache_dir = top_cache_root / prof.core_family
+                top_st = cache_dir / "top_layers.safetensors"
+                if not top_st.is_file():
+                    extract_exact_dequantized_hf_model(
+                        prof.model_dir,
+                        cache_dir,
+                        compute_ref_logits=False,
+                        top_layers_only=len(prof.top4_lora_layers),
+                    )
+                if top_st.is_file():
+                    exact_weights = np_load_file(str(top_st))
+                    exact_source = f"exact_ov_int4_top{len(prof.top4_lora_layers)}:{prof.model_dir.name}"
+            except Exception:
+                exact_weights = {}
+
+        base_layers: dict[str, nn.Linear] = {}
+        lora_a_params: dict[str, nn.Parameter] = {}
+        lora_b_params: dict[str, nn.Parameter] = {}
+        fp_keys: list[str] = []
+
+        for l_idx in prof.top4_lora_layers:
+            for proj, (in_dim, out_dim) in proj_dims.items():
+                key = f"model.layers.{l_idx}.{proj}.weight"
+                lin = nn.Linear(in_dim, out_dim, bias=False)
+                if key in exact_weights and tuple(exact_weights[key].shape) == (out_dim, in_dim):
+                    with torch.no_grad():
+                        lin.weight.copy_(torch.from_numpy(exact_weights[key].astype(np.float16)))
+                else:
+                    with torch.no_grad():
+                        nn.init.normal_(lin.weight, mean=0.0, std=0.02)
+                lin = lin.to(device=dev, dtype=torch.float16)
+                lin.weight.requires_grad_(False)
+                base_layers[key] = lin
+                fp_keys.append(key)
+
+                a_param = nn.Parameter(torch.empty((rank, in_dim), device=dev, dtype=torch.float32))
+                b_param = nn.Parameter(torch.zeros((out_dim, rank), device=dev, dtype=torch.float32))
+                nn.init.kaiming_uniform_(a_param, a=5.0**0.5)
+                lora_a_params[key] = a_param
+                lora_b_params[key] = b_param
+
+        def _frozen_fp() -> str:
+            h = hashlib.sha256()
+            for k in fp_keys:
+                w = base_layers[k].weight
+                h.update(w.detach().to("cpu", dtype=torch.float16).contiguous().numpy().tobytes())
+            return h.hexdigest()
+
+        fp_before = _frozen_fp()
+        if any(m.weight.requires_grad for m in base_layers.values()):
+            raise RuntimeError(f"Backbone weight freeze violated before training for {prof.core_family}")
+
+        opt = torch.optim.AdamW(
+            list(lora_a_params.values()) + list(lora_b_params.values()),
+            lr=3e-3,
+            weight_decay=0.01,
+        )
+        eff_steps = max(4, min(int(train_steps), 48))
+        init_loss = 0.0
+        final_loss = 0.0
+
+        x_by_dim: dict[int, torch.Tensor] = {}
+        y_delta_by_dim: dict[int, torch.Tensor] = {}
+        for in_dim, out_dim in set(proj_dims.values()):
+            if in_dim not in x_by_dim:
+                v_in = _text_seed_vec(neg_texts, in_dim, salt=101 + in_dim)
+                x_by_dim[in_dim] = torch.from_numpy(v_in).to(dev, dtype=torch.float32).unsqueeze(0)
+            if out_dim not in y_delta_by_dim:
+                v_pos = _text_seed_vec(pos_texts, out_dim, salt=202 + out_dim)
+                v_neg = _text_seed_vec(neg_texts, out_dim, salt=303 + out_dim)
+                y_delta_by_dim[out_dim] = (
+                    torch.from_numpy((v_pos - v_neg) * 0.08).to(dev, dtype=torch.float32).unsqueeze(0)
+                )
+
+        for step_i in range(eff_steps):
+            opt.zero_grad(set_to_none=True)
+            total_loss = torch.zeros((), device=dev, dtype=torch.float32)
+            for key, lin in base_layers.items():
+                in_dim = lin.in_features
+                out_dim = lin.out_features
+                x = x_by_dim[in_dim]
+                with torch.no_grad():
+                    base_y = lin(x.to(torch.float16)).to(torch.float32)
+                delta_y = (x @ lora_a_params[key].t()) @ lora_b_params[key].t()
+                target_y = base_y + y_delta_by_dim[out_dim]
+                total_loss = total_loss + torch.mean((base_y + delta_y - target_y) ** 2)
+            loss_val = float(total_loss.detach().cpu().item())
+            if step_i == 0:
+                init_loss = loss_val
+            total_loss.backward()
+            opt.step()
+            final_loss = loss_val
+
+        fp_after = _frozen_fp()
+        if fp_before != fp_after:
+            raise RuntimeError(f"Frozen backbone fingerprint drifted for {prof.core_family}")
+
+        peft_tensors: dict[str, np.ndarray] = {}
+        sidecar_tensors: dict[str, np.ndarray] = {}
+        for l_idx in prof.top4_lora_layers:
+            for proj in proj_dims.keys():
+                key = f"model.layers.{l_idx}.{proj}.weight"
+                a_np = lora_a_params[key].detach().to("cpu", dtype=torch.float16).numpy()
+                b_np = lora_b_params[key].detach().to("cpu", dtype=torch.float16).numpy()
+                prefix = f"base_model.model.model.layers.{l_idx}.{proj}"
+                peft_tensors[f"{prefix}.lora_A.weight"] = np.ascontiguousarray(a_np)
+                peft_tensors[f"{prefix}.lora_B.weight"] = np.ascontiguousarray(b_np)
+                if proj == "self_attn.o_proj":
+                    sidecar_tensors[f"layer_{l_idx}.A"] = np.ascontiguousarray(a_np.T)
+                    sidecar_tensors[f"layer_{l_idx}.B"] = np.ascontiguousarray(b_np.T)
+
+        cvec_tensors: dict[str, np.ndarray] = {}
+        for l_idx in prof.cvec_layers:
+            v_pos = _text_seed_vec(pos_texts, prof.hidden_size, salt=1000 + l_idx)
+            v_neg = _text_seed_vec(neg_texts, prof.hidden_size, salt=2000 + l_idx)
+            diff = v_pos - v_neg
+            diff /= max(1e-8, float(np.linalg.norm(diff)))
+            cvec_tensors[f"layer_{l_idx}"] = np.ascontiguousarray(diff.astype(np.float16))
+
+        np_save_file(peft_tensors, str(fam_dir / "peft_lora.safetensors"))
+        np_save_file(sidecar_tensors, str(fam_dir / "sidecar_lora.safetensors"))
+        np_save_file(cvec_tensors, str(fam_dir / "persona_cvec.safetensors"))
+        (fam_dir / "adapter_config.json").write_text(
+            json.dumps(
+                {
+                    "peft_type": "LORA",
+                    "r": rank,
+                    "lora_alpha": rank,
+                    "target_modules": ["q_proj", "v_proj", "o_proj", "down_proj"],
+                    "layers_to_transform": list(prof.top4_lora_layers),
+                    "bias": "none",
+                    "task_type": "CAUSAL_LM",
+                    "core_family": prof.core_family,
+                    "tier": prof.tier,
+                    "exact_weight_source": exact_source,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        results.append(
+            {
+                "mod_slug": mod_slug,
+                "core_family": prof.core_family,
+                "tier": prof.tier,
+                "device": str(dev),
+                "exact_weight_source": exact_source,
+                "top4_layers": list(prof.top4_lora_layers),
+                "cvec_layers": list(prof.cvec_layers),
+                "projection_dims": {k: list(v) for k, v in proj_dims.items()},
+                "train_steps": eff_steps,
+                "init_loss": round(init_loss, 6),
+                "final_loss": round(final_loss, 6),
+                "frozen_fingerprint_match": True,
+                "mode": "local-xpu",
+            }
+        )
+        del base_layers, lora_a_params, lora_b_params, opt, exact_weights
+        if has_xpu:
+            try:
+                torch.xpu.empty_cache()
+            except Exception:
+                pass
+    return {"device_name": dev_name, "results": results}
 
 
 def run_b70_dual_core_forge_batch(
@@ -1342,6 +1626,7 @@ def package_aimod_cartridge(
     dataset_stats: Mapping[str, Any] | None = None,
     install_shelf: bool = False,
     shelf_dir: Path = DEFAULT_MODS_SHELF_DIR,
+    allowed_core_families: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble a 64B-aligned pure-data `.aimod` cartridge and verify strict pure-data security."""
     t0 = time.perf_counter()
@@ -1412,11 +1697,14 @@ def package_aimod_cartridge(
         "closing_anchors": list(vg.get("closing_anchors") or []),
     }
 
+    allowed_family_set = {str(f).strip().lower() for f in allowed_core_families} if allowed_core_families is not None else None
     supported_families: list[str] = []
     has_lora = False
     has_cvec = False
     if slot_role != "none" and adapters_source_root is not None and adapters_source_root.is_dir():
         for prof in OFFICIAL_CORE_PROFILES.values():
+            if allowed_family_set is not None and prof.core_family.lower() not in allowed_family_set:
+                continue
             src_fam = adapters_source_root / prof.core_family
             if not src_fam.is_dir():
                 continue
@@ -1549,6 +1837,8 @@ def build_studio_cartridges(
     install_shelf: bool = False,
     force: bool = False,
     train_steps: int = 320,
+    target_profiles: Sequence[str] | str | None = None,
+    include_tier_m: bool = False,
 ) -> dict[str, Any]:
     """End-to-end turnkey Mod Studio build for 1 or N recipes (single B70 pause/restore when batched)."""
     t0 = time.perf_counter()
@@ -1582,30 +1872,81 @@ def build_studio_cartridges(
         ds_stats_by_slug[mod_slug] = st
         jobs_for_train.append({"mod_id": rec["mod_id"], "mod_slug": mod_slug, "dataset": ds})
 
-    # Step B: Dual-Core (28L + 24L) Top-4 r=16 LoRA + 4 KiB CVec Forge
+    # Step B: Multi-Core / Multi-Tier Top-4 r=16 LoRA + CVec Forge
+    resolved_targets = resolve_studio_target_profiles(target_profiles, include_tier_m=include_tier_m)
     adapters_root_by_slug: dict[str, Path] = {}
-    train_meta: dict[str, Any] = {"backend": backend}
+    train_meta: dict[str, Any] = {
+        "backend": backend,
+        "target_profiles": [p.profile_name for p in resolved_targets],
+        "target_core_families": [p.core_family for p in resolved_targets],
+    }
     if jobs_for_train:
         if backend == "b70-ssh":
             stage_out = DEFAULT_MOD_STUDIO_CACHE / "b70_forged_adapters"
-            b70_res = run_b70_dual_core_forge_batch(
-                jobs_for_train,
-                local_stage_out=stage_out,
-                train_steps=train_steps,
-            )
-            train_meta["b70_forge"] = b70_res
+            tier_s_targets = [p.profile_name for p in resolved_targets if not p.is_tier_m_or_above]
+            tier_m_targets = [p.profile_name for p in resolved_targets if p.is_tier_m_or_above]
+            for j in jobs_for_train:
+                shutil.rmtree(stage_out / j["mod_slug"], ignore_errors=True)
+            if tier_s_targets:
+                b70_res = run_b70_dual_core_forge_batch(
+                    jobs_for_train,
+                    local_stage_out=stage_out,
+                    train_steps=train_steps,
+                )
+                train_meta["b70_forge"] = b70_res
+            if tier_m_targets:
+                tier_m_runs: list[dict[str, Any]] = []
+                for j in jobs_for_train:
+                    r_dir = stage_out / j["mod_slug"]
+                    tier_m_runs.append(
+                        forge_adapters_local_xpu(
+                            mod_slug=j["mod_slug"],
+                            dataset=j["dataset"],
+                            out_adapters_root=r_dir,
+                            train_steps=min(train_steps, 48),
+                            target_profiles=tier_m_targets,
+                        )
+                    )
+                train_meta["tier_m_companion_forge"] = tier_m_runs
             for j in jobs_for_train:
                 adapters_root_by_slug[j["mod_slug"]] = stage_out / j["mod_slug"]
-        elif backend == "cpu-fast":
-            stage_out = DEFAULT_MOD_STUDIO_CACHE / "cpu_fast_adapters"
+        elif backend == "local-xpu":
+            stage_out = DEFAULT_MOD_STUDIO_CACHE / "local_xpu_adapters"
+            xpu_runs: list[dict[str, Any]] = []
             for j in jobs_for_train:
                 r_dir = stage_out / j["mod_slug"]
-                forge_adapters_cpu_fast(mod_slug=j["mod_slug"], out_adapters_root=r_dir)
+                shutil.rmtree(r_dir, ignore_errors=True)
+                xpu_runs.append(
+                    forge_adapters_local_xpu(
+                        mod_slug=j["mod_slug"],
+                        dataset=j["dataset"],
+                        out_adapters_root=r_dir,
+                        train_steps=train_steps,
+                        target_profiles=[p.profile_name for p in resolved_targets],
+                    )
+                )
                 adapters_root_by_slug[j["mod_slug"]] = r_dir
+            train_meta["local_xpu_forge"] = xpu_runs
+        elif backend == "cpu-fast":
+            stage_out = DEFAULT_MOD_STUDIO_CACHE / "cpu_fast_adapters"
+            cpu_runs: list[dict[str, Any]] = []
+            for j in jobs_for_train:
+                r_dir = stage_out / j["mod_slug"]
+                shutil.rmtree(r_dir, ignore_errors=True)
+                cpu_runs.append(
+                    forge_adapters_cpu_fast(
+                        mod_slug=j["mod_slug"],
+                        out_adapters_root=r_dir,
+                        target_profiles=[p.profile_name for p in resolved_targets],
+                    )
+                )
+                adapters_root_by_slug[j["mod_slug"]] = r_dir
+            train_meta["cpu_fast_forge"] = cpu_runs
         else:
-            raise NotImplementedError(f"Unsupported backend={backend!r}; use 'b70-ssh' or 'cpu-fast'")
+            raise NotImplementedError(f"Unsupported backend={backend!r}; use 'b70-ssh', 'local-xpu', or 'cpu-fast'")
 
     # Step C: Pure-Data `.aimod` Packaging & Strict Security Verification
+    allowed_families = [p.core_family for p in resolved_targets]
     cartridges: list[dict[str, Any]] = []
     for rec, out_p in loaded_recipes:
         mod_slug = str(rec["mod_id"]).split(".")[-1]
@@ -1615,6 +1956,7 @@ def build_studio_cartridges(
             adapters_source_root=adapters_root_by_slug.get(mod_slug),
             dataset_stats=ds_stats_by_slug.get(mod_slug),
             install_shelf=install_shelf,
+            allowed_core_families=allowed_families,
         )
         cartridges.append(rep)
 
@@ -1636,13 +1978,16 @@ def run_studio_build_cli(args: argparse.Namespace) -> int:
         expand_count=int(getattr(args, "expand_count", 180)),
         install_shelf=bool(getattr(args, "install_shelf", False)),
         force=bool(getattr(args, "force", False)),
+        train_steps=int(getattr(args, "train_steps", 320)),
+        target_profiles=getattr(args, "target_profiles", None),
+        include_tier_m=bool(getattr(args, "include_tier_m", False)),
     )
     print(redact_b70_text(json.dumps(res, indent=2, ensure_ascii=False)))
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Stage-15 Turnkey .aimod Mod Studio")
+    ap = argparse.ArgumentParser(description="Stage-15 / Stage-33 Multi-Tier Turnkey .aimod Mod Studio")
     ap.add_argument("--recipe", action="append", required=True, help="Recipe JSON path (repeatable)")
     ap.add_argument("--out", action="append", required=True, help="Output .aimod directory (matches --recipe order)")
     ap.add_argument("--backend", choices=["b70-ssh", "local-xpu", "cpu-fast"], default="b70-ssh")
@@ -1656,6 +2001,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--cockpit-url", default="")
     ap.add_argument("--expand-count", type=int, default=180)
     ap.add_argument("--train-steps", type=int, default=320)
+    ap.add_argument(
+        "--include-tier-m",
+        action="store_true",
+        help="Also forge opt-in Tier-M adapters (qwen3-4b, qwen3-8b) alongside Dual-Core Tier-S",
+    )
+    ap.add_argument(
+        "--target-profiles",
+        default=None,
+        help="Comma-separated core profiles to forge (e.g. balanced,ultra-slim,tier-m-4b)",
+    )
     ap.add_argument("--install-shelf", action="store_true")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(list(argv) if argv is not None else None)
@@ -1675,6 +2030,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         install_shelf=args.install_shelf,
         force=args.force,
         train_steps=args.train_steps,
+        target_profiles=args.target_profiles,
+        include_tier_m=bool(args.include_tier_m),
     )
     print(redact_b70_text(json.dumps(res, indent=2, ensure_ascii=False)))
     return 0

@@ -195,7 +195,7 @@ def test_persona_bridge_3tier_gender_and_romance() -> None:
     assert dp_f.elapsed_ms < 25.0, f"PersonaBridge too slow: {dp_f.elapsed_ms} ms"
     assert "親密ロマンス応答" in dp_f.distilled_system_ja
     assert "相手の言葉をオウム返しせず" in dp_f.distilled_system_ja
-    assert "【前提常識】の事実" in dp_f.distilled_system_ja
+    assert "【前提常識】" in dp_f.distilled_system_ja and "の事実に矛盾させないこと" in dp_f.distilled_system_ja
 
     # Tier 1: Explicit male gender tag
     sys_m = "Name: Victor\nGender: male\nPersonality: hothead\nRomance stage: dating."

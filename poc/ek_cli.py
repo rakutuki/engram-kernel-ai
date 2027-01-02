@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from ek_core.ek_compile_fast import HashedCharNgramEncoder256, compile_aimod_fas
 from ek_core.engine_hal import IEngineBackend, OpenVINOEngineBackend, QuantConfig
 from poc_a_router.agent_matcher import AgentCapabilityCard, AgentCardMatcher, RoutingPolicyProfile
 from poc_a_router.core_profiles import (
+    OFFICIAL_CORE_PROFILES,
     VALID_CORE_PROFILES,
     detect_core_family_from_model_dir,
     detect_core_profile_from_model_dir,
@@ -193,16 +195,37 @@ def _create_core_and_backend(
         ov_model = str(resolve_core_profile_model_dir(core_profile))
 
     if ov_model:
+        from poc_a_router.core_profiles import (
+            OFFICIAL_CORE_PROFILES,
+            detect_core_profile_from_model_dir,
+            get_core_profile_spec,
+        )
         from poc_a_router.device_resolver import (
             filter_ov_config_for_device,
+            resolve_device_for_profile,
             resolve_openvino_device,
         )
 
-        dev_res = resolve_openvino_device(ov_device, strict_device=bool(strict_device))
+        eff_prof_name = str(core_profile or "").strip().lower() or detect_core_profile_from_model_dir(ov_model)
+        eff_prof_spec = OFFICIAL_CORE_PROFILES.get(eff_prof_name)
+        if eff_prof_spec is not None and eff_prof_spec.is_tier_m_or_above:
+            prof_dev_res = resolve_device_for_profile(
+                eff_prof_spec,
+                ov_device,
+                strict_device=bool(strict_device),
+            )
+            dev_res = prof_dev_res.to_device_resolution()
+            max_ctx = (
+                int(prof_dev_res.recommended_context_bucket)
+                if int(ov_max_prompt_len) == 2048
+                else int(ov_max_prompt_len)
+            )
+        else:
+            dev_res = resolve_openvino_device(ov_device, strict_device=bool(strict_device))
+            max_ctx = int(ov_max_prompt_len)
         dev = dev_res.resolved_device
         if dev_res.fallback_active and dev_res.fallback_reason:
             print(f"[ek_cli HAL] Device fallback active: {dev_res.fallback_reason}", file=sys.stderr)
-        max_ctx = int(ov_max_prompt_len)
         model_p = Path(ov_model).resolve()
         xml_p = model_p / "openvino_model.xml"
         if not xml_p.exists():
@@ -310,7 +333,12 @@ def _create_core_and_backend(
         backend = OpenVINOEngineBackend(device=dev, max_context_bucket=max_ctx)
         c_prof_hint = core_profile or detect_core_profile_from_model_dir(model_p)
         if progress_cb is not None:
-            layers_hint = "24L" if c_prof_hint == "ultra-slim" else "28L"
+            _spec_hint = OFFICIAL_CORE_PROFILES.get(c_prof_hint)
+            layers_hint = (
+                f"{_spec_hint.num_layers}L"
+                if _spec_hint is not None
+                else ("24L" if c_prof_hint == "ultra-slim" else "28L")
+            )
             progress_cb("loading_core", f"Loading OpenVINO {dev} core ({c_prof_hint} / {layers_hint})...")
         qcfg = QuantConfig(
             device=dev,
@@ -724,6 +752,24 @@ def run_live_canary_bench(
 
 def cmd_bench(args: argparse.Namespace) -> int:
     suite = getattr(args, "suite", "canary")
+    if suite == "ek-bench-v1.0":
+        from bench import ek_bench_v100 as bench_v1
+
+        if getattr(args, "self_check", False):
+            summary = bench_v1.run_self_check()
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0 if summary.get("passed") else 1
+        resolved_ov = args.ov_model or (
+            str(resolve_core_profile_model_dir(args.core_profile)) if getattr(args, "core_profile", None) else None
+        )
+        summary = bench_v1.run_ek_bench_v100(
+            mode=getattr(args, "mode", "live") if getattr(args, "mode", "all") in ("live", "self-check") else "live",
+            npu_model_dir=Path(resolved_ov) if resolved_ov else None,
+            results_dir=Path(args.results_dir) if getattr(args, "results_dir", None) else None,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if summary.get("passed") else 1
+
     if suite == "ek-bench-mini":
         from poc_b_socket import run_stage8_ek_bench_mini_250 as stage8
 
@@ -1025,7 +1071,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             mod_shelf_dirs=shelf_dirs,
         )
 
-    layers_hint = "24L" if resolved_core_prof == "ultra-slim" else "28L"
+    _prof_spec_hint = OFFICIAL_CORE_PROFILES.get(resolved_core_prof)
+    layers_hint = (
+        f"{_prof_spec_hint.num_layers}L"
+        if _prof_spec_hint is not None
+        else ("24L" if resolved_core_prof == "ultra-slim" else "28L")
+    )
     initial_detail = (
         f"Loading OpenVINO {args.ov_device} core ({resolved_core_prof} / {layers_hint})..."
         if args.ov_model
@@ -1141,21 +1192,30 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     hal_backend: IEngineBackend | None = None
     runtime: ResidentKernelRuntime | None = None
     try:
-        if args.ov_model:
+        if args.ov_model or getattr(args, "core_profile", None):
+            mcp_core_prof = getattr(args, "core_profile", None)
             core_adapter, hal_backend = _create_core_and_backend(
                 core_url=args.core_url,
                 core_model=args.core_model,
                 api_key=args.api_key,
                 ov_model=args.ov_model,
+                core_profile=mcp_core_prof,
                 ov_device=args.ov_device,
                 ov_cache_dir=args.ov_cache_dir,
                 ov_max_prompt_len=args.ov_max_prompt_len,
             )
-            model_label = Path(args.ov_model).name
+            eff_ov_path = (
+                Path(args.ov_model)
+                if args.ov_model
+                else resolve_core_profile_model_dir(str(mcp_core_prof))
+            )
+            model_label = eff_ov_path.name
             runtime = ResidentKernelRuntime(
                 core_adapter=core_adapter,
                 hal_backend=hal_backend,
                 model_id=model_label,
+                core_profile=mcp_core_prof or detect_core_profile_from_model_dir(eff_ov_path),
+                active_core_family=detect_core_family_from_model_dir(eff_ov_path),
                 overlay_mod_dir=args.overlay,
                 initial_mod_paths=args.mod or (),
                 initial_profile=args.profile,
@@ -1195,6 +1255,147 @@ def cmd_studio(args: argparse.Namespace) -> int:
     from scripts.mod_studio import run_studio_build_cli
 
     return int(run_studio_build_cli(args))
+
+
+def cmd_lint_mod(args: argparse.Namespace) -> int:
+    """Run the Stage-34 8-gate `.aimod` quarantine & quality linter (`ek_cli.py lint-mod`)."""
+    from poc_a_router.aimod_linter import format_lint_report_text, lint_aimod
+
+    report = lint_aimod(
+        args.target,
+        min_l2_recall=float(args.min_l2_recall),
+        max_l2_probes=int(args.max_l2_probes),
+        strict=bool(args.strict),
+        target_lang=str(args.target_lang),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_lint_report_text(report))
+    return 0 if report.get("passed") else 1
+
+
+def cmd_studio_forge_knowledge(args: argparse.Namespace) -> int:
+    """Forge a pure-data `knowledge` `.aimod` pack with AST/structural chunking & 8-gate lint."""
+    from scripts.studio_v3_forge import forge_knowledge_pack
+
+    topics: list[str] = list(args.topic or [])
+    if args.topics_file:
+        tf = Path(args.topics_file).resolve()
+        raw_t = tf.read_text(encoding="utf-8").strip()
+        if tf.suffix.lower() == ".json":
+            parsed = json.loads(raw_t)
+            topics.extend(str(x) for x in (parsed.get("topics", parsed) if isinstance(parsed, dict) else parsed))
+        else:
+            topics.extend(ln.strip() for ln in raw_t.splitlines() if ln.strip() and not ln.strip().startswith("#"))
+
+    res = forge_knowledge_pack(
+        mod_id=args.mod_id,
+        display_name=args.name or args.mod_id,
+        out_mod_dir=args.out,
+        input_paths=list(args.inputs or []),
+        topics=topics,
+        keywords=list(args.keyword or []),
+        override_mode=args.override,
+        teacher_url=args.teacher_url or "",
+        teacher_model=args.teacher_model or "default",
+        teacher_api_key=os.environ.get("EK_TEACHER_API_KEY", ""),
+        checkpoint_jsonl=args.checkpoint_jsonl,
+        min_l2_recall=float(args.min_l2_recall),
+        export_zip=bool(args.export_zip),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_studio_forge_roleplay(args: argparse.Namespace) -> int:
+    """Forge a PersonaBridge 2.0 `roleplay_world` `.aimod` cartridge & verify 8 lint gates."""
+    from scripts.studio_v3_forge import forge_roleplay_world_pack
+
+    res = forge_roleplay_world_pack(
+        mod_id=args.mod_id,
+        display_name=args.name or args.mod_id,
+        out_mod_dir=args.out,
+        lore_paths=list(args.lore or []),
+        characters_path=args.characters,
+        world_spec_path=args.world_spec,
+        override_mode=args.override,
+        dialogue_bank_mode=args.dialogue_bank_mode,
+        with_lora=bool(args.with_lora),
+        lora_backend=args.lora_backend,
+        include_tier_m=bool(args.include_tier_m),
+        min_l2_recall=float(args.min_l2_recall),
+        export_zip=bool(args.export_zip),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_studio_forge_roster(args: argparse.Namespace) -> int:
+    """Forge a pure-data `model_roster` `.aimod` cartridge from JSON/CSV & verify 8 lint gates."""
+    from scripts.studio_v3_forge import forge_model_roster_pack
+
+    res = forge_model_roster_pack(
+        mod_id=args.mod_id,
+        out_mod_dir=args.out,
+        workers_path=args.workers,
+        version=args.version,
+        override_mode=args.override,
+        description=args.description,
+        include_l2_summary=not bool(args.no_l2_summary),
+        export_zip=bool(args.export_zip),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_studio_forge_persona(args: argparse.Namespace) -> int:
+    """Forge a `persona_skill` `.aimod` via Mod Studio & enforce the 8-gate lint-mod quarantine."""
+    from scripts.studio_v3_forge import forge_persona_skill_pack
+
+    t_profs = [p.strip() for p in str(args.target_profiles or "").split(",") if p.strip()] or None
+    res = forge_persona_skill_pack(
+        recipe_path=args.recipe,
+        out_mod_dir=args.out,
+        backend=args.backend,
+        expand_count=int(args.expand_count),
+        train_steps=int(args.train_steps),
+        include_tier_m=bool(args.include_tier_m),
+        target_profiles=t_profs,
+        install_shelf=bool(args.install_shelf),
+        export_zip=bool(args.export_zip),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_studio_promote(args: argparse.Namespace) -> int:
+    """Promote selected topics from `99_user_crystallized.aimod` into a lint-verified standalone `.aimod`."""
+    from poc_a_router.crystallized_promoter import (
+        list_promotable_topics,
+        promote_crystallized_to_aimod,
+    )
+
+    if args.list_topics:
+        topics = list_promotable_topics(args.overlay)
+        print(json.dumps({"status": "ok", "count": len(topics), "topics": topics}, indent=2, ensure_ascii=False))
+        return 0
+    if not args.out:
+        raise ValueError("--out is required unless --list-topics is specified")
+    res = promote_crystallized_to_aimod(
+        args.overlay,
+        topics=args.topics,
+        out_mod_dir=args.out,
+        mod_id=args.mod_id,
+        display_name=args.name,
+        override_mode=args.override,
+        export_zip=bool(args.export_zip),
+        skip_tainted_cjk=bool(args.skip_tainted_cjk),
+        min_l2_recall=float(args.min_l2_recall),
+        install_shelf_dir=args.install_shelf_dir,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
 
 
 def cmd_game_gui(args: argparse.Namespace) -> int:
@@ -1280,12 +1481,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--prompt", default=None, help="Single-shot prompt (non-interactive)")
     p_chat.set_defaults(func=cmd_chat)
 
-    p_bench = sub.add_parser("bench", help="Run live Canary or EK-Bench-Mini benchmark (OpenVINO HAL or HTTP)")
+    p_bench = sub.add_parser(
+        "bench",
+        help="Run live Canary, EK-Bench-Mini (250Q), or EK-Bench-v1.0 (400Q) benchmark (OpenVINO HAL or HTTP)",
+    )
     p_bench.add_argument(
         "--suite",
-        choices=["canary", "ek-bench-mini"],
+        choices=["canary", "ek-bench-mini", "ek-bench-v1.0"],
         default="canary",
-        help="Benchmark suite to run (default: canary; use ek-bench-mini for Stage-8 250-question certification)",
+        help="Benchmark suite to run (default: canary; use ek-bench-mini or ek-bench-v1.0 for 400Q GA certification)",
     )
     p_bench.add_argument("--core-url", default="http://127.0.0.1:8080/v1/chat/completions")
     p_bench.add_argument("--core-model", default="default")
@@ -1294,9 +1498,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--count", type=int, default=4)
     p_bench.add_argument(
         "--mode",
-        choices=["track8a", "track8b", "all"],
+        choices=["track8a", "track8b", "all", "live", "self-check"],
         default="all",
-        help="Execution mode when --suite ek-bench-mini is selected (default: all)",
+        help="Execution mode for ek-bench-mini (track8a/track8b/all) or ek-bench-v1.0 (live/self-check)",
     )
     p_bench.add_argument(
         "--results-dir",
@@ -1491,12 +1695,128 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target dataset pair count via Desktop :8080 zero-leak expansion (0 to use seed examples only)",
     )
     p_sbuild.add_argument(
+        "--train-steps",
+        type=int,
+        default=320,
+        help="Sidecar LoRA training steps (default: 320)",
+    )
+    p_sbuild.add_argument(
+        "--include-tier-m",
+        action="store_true",
+        help="Also forge opt-in Tier-M adapters (qwen3-4b, qwen3-8b) alongside Dual-Core Tier-S",
+    )
+    p_sbuild.add_argument(
+        "--target-profiles",
+        default=None,
+        help="Comma-separated core profiles to forge (e.g. balanced,ultra-slim,tier-m-4b)",
+    )
+    p_sbuild.add_argument(
         "--install-shelf",
         action="store_true",
         help="Copy verified pure-data .aimod cartridge into runtime/mods_shelf/ after build",
     )
     p_sbuild.add_argument("--force", action="store_true", help="Force re-synthesis and retraining even if cached")
     p_sbuild.set_defaults(func=cmd_studio)
+
+    p_sfk = studio_sub.add_parser(
+        "forge-knowledge",
+        help="Studio v3: Forge a pure-data knowledge .aimod from Markdown/text/code (AST-aware) or topics + 8-gate lint",
+    )
+    p_sfk.add_argument("inputs", nargs="*", help="Input files or directories (.md, .txt, .py, .ts, .cs, .json)")
+    p_sfk.add_argument("--out", required=True, help="Output .aimod directory path")
+    p_sfk.add_argument("--mod-id", required=True, help="Unique cartridge mod_id")
+    p_sfk.add_argument("--name", default=None, help="Human-readable display name")
+    p_sfk.add_argument("--override", choices=["blend", "replace"], default="blend")
+    p_sfk.add_argument("--keyword", action="append", default=[], help="Activation keyword (repeatable)")
+    p_sfk.add_argument("--topic", action="append", default=[], help="Topic string for teacher/offline distillation")
+    p_sfk.add_argument("--topics-file", default=None, help="Path to JSON or newline-delimited topics file")
+    p_sfk.add_argument("--teacher-url", default="", help="Optional OpenAI-compatible /v1 teacher server URL")
+    p_sfk.add_argument("--teacher-model", default="default", help="Teacher model name when --teacher-url is set")
+    p_sfk.add_argument("--checkpoint-jsonl", default=None, help="Atomic JSONL checkpoint path for resumable topic forging")
+    p_sfk.add_argument("--min-l2-recall", type=float, default=0.90, help="Gate-7 L2 self-recall threshold (default: 0.90)")
+    p_sfk.add_argument("--export-zip", action="store_true", help="Also emit a redistributable .aimod.zip archive")
+    p_sfk.set_defaults(func=cmd_studio_forge_knowledge)
+
+    p_sfrp = studio_sub.add_parser(
+        "forge-roleplay",
+        help="Studio v3: Turnkey forge a PersonaBridge 2.0 roleplay_world .aimod from lore + characters CSV/JSON + 8-gate lint",
+    )
+    p_sfrp.add_argument("--lore", action="append", default=[], help="World lore Markdown/text file or dir (repeatable)")
+    p_sfrp.add_argument("--characters", required=True, help="Character definition sheet (.csv or .json)")
+    p_sfrp.add_argument("--world-spec", default=None, help="Optional world_spec JSON (keywords, story_locks, stat_patterns)")
+    p_sfrp.add_argument("--out", required=True, help="Output .aimod directory path")
+    p_sfrp.add_argument("--mod-id", required=True, help="Unique cartridge mod_id")
+    p_sfrp.add_argument("--name", default=None, help="Human-readable world display name")
+    p_sfrp.add_argument("--override", choices=["blend", "replace"], default="blend")
+    p_sfrp.add_argument(
+        "--dialogue-bank-mode",
+        choices=["auto", "hybrid_bank_first", "anchor_only", "off"],
+        default="auto",
+    )
+    p_sfrp.add_argument("--with-lora", action="store_true", help="Also attach Dual-Core/multi-tier Sidecar LoRA adapters")
+    p_sfrp.add_argument("--lora-backend", choices=["cpu-fast", "local-xpu", "b70-ssh"], default="cpu-fast")
+    p_sfrp.add_argument("--include-tier-m", action="store_true", help="Include Tier-M LoRA families when --with-lora is set")
+    p_sfrp.add_argument("--min-l2-recall", type=float, default=0.90)
+    p_sfrp.add_argument("--export-zip", action="store_true", help="Also emit a redistributable .aimod.zip archive")
+    p_sfrp.set_defaults(func=cmd_studio_forge_roleplay)
+
+    p_sfros = studio_sub.add_parser(
+        "forge-roster",
+        help="Studio v3: Forge a pure-data model_roster .aimod from worker JSON/CSV + 8-gate lint",
+    )
+    p_sfros.add_argument("--workers", required=True, help="Worker roster definition file (.json or .csv)")
+    p_sfros.add_argument("--out", required=True, help="Output .aimod directory path")
+    p_sfros.add_argument("--mod-id", default="user.roster.default", help="Unique cartridge mod_id")
+    p_sfros.add_argument("--version", default="1.0.0")
+    p_sfros.add_argument("--override", choices=["blend", "replace"], default="replace")
+    p_sfros.add_argument("--description", default="Pure-data model roster cartridge defining delegable specialist workers.")
+    p_sfros.add_argument("--no-l2-summary", action="store_true", help="Skip generating l2_hybrid.sqlite summary DB")
+    p_sfros.add_argument("--export-zip", action="store_true", help="Also emit a redistributable .aimod.zip archive")
+    p_sfros.set_defaults(func=cmd_studio_forge_roster)
+
+    p_sfper = studio_sub.add_parser(
+        "forge-persona",
+        help="Studio v3: Forge a Dual-Core/multi-tier persona_skill .aimod from recipe + atomic 8-gate lint",
+    )
+    p_sfper.add_argument("--recipe", required=True, help="Path to JSON Mod Studio recipe")
+    p_sfper.add_argument("--out", required=True, help="Output .aimod directory path")
+    p_sfper.add_argument("--backend", choices=["b70-ssh", "local-xpu", "cpu-fast"], default="cpu-fast")
+    p_sfper.add_argument("--expand-count", type=int, default=0)
+    p_sfper.add_argument("--train-steps", type=int, default=320)
+    p_sfper.add_argument("--include-tier-m", action="store_true")
+    p_sfper.add_argument("--target-profiles", default=None)
+    p_sfper.add_argument("--install-shelf", action="store_true")
+    p_sfper.add_argument("--export-zip", action="store_true")
+    p_sfper.set_defaults(func=cmd_studio_forge_persona)
+
+    p_sprom = studio_sub.add_parser(
+        "promote",
+        help="Studio v3: Promote crystallized topics from 99_user_crystallized.aimod into a standalone lint-verified .aimod",
+    )
+    p_sprom.add_argument("--overlay", default="runtime/99_user_crystallized.aimod", help="Path to 99_user_crystallized.aimod or verified.db")
+    p_sprom.add_argument("--list-topics", action="store_true", help="List all promotable crystallized topics and exit")
+    p_sprom.add_argument("--topics", default="*", help="Comma-separated topic slugs or '*' for all")
+    p_sprom.add_argument("--out", default=None, help="Output standalone .aimod directory path")
+    p_sprom.add_argument("--mod-id", default=None, help="Optional custom mod_id")
+    p_sprom.add_argument("--name", default=None, help="Optional display_name")
+    p_sprom.add_argument("--override", choices=["blend", "replace"], default="blend")
+    p_sprom.add_argument("--export-zip", action="store_true", help="Also emit a redistributable .aimod.zip archive")
+    p_sprom.add_argument("--skip-tainted-cjk", action="store_true", help="Skip entries containing Simplified-CN instead of aborting")
+    p_sprom.add_argument("--min-l2-recall", type=float, default=0.90)
+    p_sprom.add_argument("--install-shelf-dir", default=None, help="Optional ModShelf directory to install the promoted cartridge")
+    p_sprom.set_defaults(func=cmd_studio_promote)
+
+    p_lint = sub.add_parser(
+        "lint-mod",
+        help="Stage-34: Run the 8-gate deterministic quarantine & quality linter on an .aimod directory or .aimod.zip",
+    )
+    p_lint.add_argument("target", help="Path to .aimod directory or .aimod.zip archive")
+    p_lint.add_argument("--json", action="store_true", help="Emit structured JSON report including SHA-256 signing manifest")
+    p_lint.add_argument("--strict", action="store_true", help="Treat warnings as failures")
+    p_lint.add_argument("--min-l2-recall", type=float, default=0.90, help="Minimum Gate-7 L2 self-recall threshold (default: 0.90)")
+    p_lint.add_argument("--max-l2-probes", type=int, default=32, help="Maximum chunks sampled for Gate-7 self-probe (default: 32)")
+    p_lint.add_argument("--target-lang", default="ja", help="Target language for Gate-5 CJK purity audit (default: ja)")
+    p_lint.set_defaults(func=cmd_lint_mod)
 
     p_gui = sub.add_parser(
         "game-gui",

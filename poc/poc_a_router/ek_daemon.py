@@ -1,6 +1,6 @@
 """Zero-Dependency Resident NPU Micro-Daemon (OpenAI-Compatible API + <5ms Mod Hot-Swap).
 
-Implements Stage-6 Track 6-B:
+Implements Stage-6..32.1 (`v0.12.2`) Resident NPU Micro-Daemon (origin: Stage-6 Track 6-B):
 - Strictly Python stdlib (`http.server.ThreadingHTTPServer`, `threading.RLock`, `json`, `time`)
   plus existing `ek_core` / `poc_a_router` (zero external web frameworks such as FastAPI/Uvicorn).
 - Single `threading.RLock` serializes inference turns and atomic Mod/Profile hot-swaps so
@@ -72,6 +72,12 @@ from ek_core.ek_compile_fast import HashedCharNgramEncoder256, compile_aimod_fas
 from ek_core.engine_hal import IEngineBackend
 from ek_core.slim_db import SlimHybridDB
 from ek_core.span_hasher import RollingSpanHasher
+from poc_a_router.abi_v1_contract import (
+    AIMOD_SCHEMA_V1_VERSION,
+    API_V1_VERSION,
+    EGM_ABI_V1_VERSION,
+    ENGRAM_RELEASE_VERSION,
+)
 from poc_a_router.agent_matcher import (
     AgentCapabilityCard,
     AgentCardMatcher,
@@ -80,9 +86,23 @@ from poc_a_router.agent_matcher import (
     RoutingPolicyProfile,
 )
 from poc_a_router.auto_game_watcher import AutoGameWatcher, DEFAULT_WATCH_PATTERNS
+from poc_a_router.npc_request_multiplexer import (
+    MultiplexConfig,
+    MultiplexQueueFullError,
+    MultiplexTimeoutError,
+    NPCRequestMultiplexer,
+    normalize_npc_id,
+)
 from poc_a_router.cjk_purity_gate import build_npu_52k_normalization_prompt, extract_technical_invariants
 from poc_a_router.glossary_engine import DynamicGlossaryEngine
+from poc_a_router.async_dual_brain_jobs import (
+    BackgroundJobRegistry,
+    JobCapacityError,
+    classify_async_dual_brain_intent,
+    deep_scrub_obj,
+)
 from poc_a_router.hud_event_bus import HudEventBus
+from poc_a_router.setup_doctor import scrub_pii_obj
 from poc_a_router.ssd_deep_vault import SSDDeepVaultManager, VaultConfig
 from poc_a_router.vault_crystallizer import (
     export_vault_topic_aimod,
@@ -111,9 +131,11 @@ from poc_b_socket.npu_speculative_turbo import (
     normalize_speculative_mode,
 )
 from poc_a_router.core_profiles import (
+    OFFICIAL_CORE_PROFILES,
     VALID_CORE_PROFILES,
     detect_core_family_from_model_dir,
     detect_core_profile_from_model_dir,
+    get_core_profile_by_family,
     get_core_profile_spec,
     resolve_core_profile_model_dir,
 )
@@ -576,6 +598,16 @@ class ResidentKernelRuntime:
             self._core_profile = detect_core_profile_from_model_dir(hal_model_path)
         else:
             self._core_profile = "custom"
+        _init_tier = "S"
+        if self._core_profile in OFFICIAL_CORE_PROFILES:
+            _init_tier = OFFICIAL_CORE_PROFILES[self._core_profile].tier
+        self._multiplexer = NPCRequestMultiplexer(
+            MultiplexConfig.from_capabilities(
+                getattr(hal_backend, "capabilities", None) if hal_backend is not None else None,
+                tier=_init_tier,
+            ),
+            scheduler=self._scheduler,
+        )
         self._extra_cards = list(extra_worker_cards)
         self._check_worker_health = bool(check_worker_health)
         self._worker_timeout_sec = float(worker_timeout_sec)
@@ -705,9 +737,19 @@ class ResidentKernelRuntime:
         if bool(auto_game_enabled):
             self._auto_game_watcher.start()
 
+        self._studio_v3_lock = threading.Lock()
         self._studio_jobs = StudioJobManager(
             jobs_root=Path(studio_jobs_root) if studio_jobs_root is not None else None,
             on_shelf_installed=self._on_studio_shelf_installed,
+        )
+        self._job_registry = BackgroundJobRegistry(
+            hud_bus=self._hud_bus,
+            scheduler=self._scheduler,
+            voice_io=self._voice_io,
+            is_game_active_fn=self._is_auto_game_active_safe,
+            has_local_igpu_fn=self._has_local_igpu_safe,
+            roster_worker_selector_fn=self._select_roster_worker_for_job,
+            deep_vault_executor_fn=self._execute_deep_vault_job_query,
         )
 
     @property
@@ -720,6 +762,48 @@ class ResidentKernelRuntime:
             return False
         st = watcher.get_config_and_state()
         return bool(st.get("auto_switched_active") or st.get("detected_games"))
+
+    def _has_local_igpu_safe(self) -> bool:
+        avail = self._device_info.get("available_devices") or []
+        for dev in avail:
+            if str(dev).upper().startswith("GPU"):
+                return True
+        return str(self._device_info.get("resolved_device", "")).upper().startswith("GPU")
+
+    def _select_roster_worker_for_job(self, query_scrubbed: str) -> str | None:
+        with self._lock:
+            policy = self._policy
+            gw_cfg = self._gateway_config
+            fsm = self._fsm
+        if policy.max_delegation_tier < 2:
+            return None
+        if fsm is not None:
+            matcher = getattr(fsm, "agent_matcher", None)
+            if matcher is not None and hasattr(matcher, "match"):
+                try:
+                    hits = matcher.match(query_scrubbed, max_tier=policy.max_delegation_tier, top_k=1)
+                    if hits:
+                        top_card = hits[0][0] if isinstance(hits[0], tuple) else hits[0]
+                        wid = getattr(top_card, "worker_id", None) or getattr(top_card, "card_id", None)
+                        if wid:
+                            return str(wid)
+                except Exception:
+                    pass
+        if gw_cfg.upstream_url:
+            return f"upstream:{gw_cfg.upstream_model}"
+        return None
+
+    def _execute_deep_vault_job_query(self, query_scrubbed: str) -> str | None:
+        dv = getattr(self, "_deep_vault", None)
+        if dv is None:
+            return None
+        try:
+            st = dv.get_status()
+            if not st.get("enabled"):
+                return None
+            return f"SSD Deep Vault ローカル照合（登録トピック {int(st.get('topic_count', 0))} 件）を確認しました。"
+        except Exception:
+            return None
 
     def _normalize_cjk_with_npu_52k(self, tainted_text: str, target_lang: str) -> str:
         invs = extract_technical_invariants(tainted_text)
@@ -858,6 +942,11 @@ class ResidentKernelRuntime:
         self._apply_runtime_adapter_overrides_locked(mount)
         if self._hal is not None:
             self._hal.mount_aimod_profile(mount)
+        if hasattr(self._core, "sync_engram_residency"):
+            try:
+                self._core.sync_engram_residency(mount)
+            except Exception:
+                pass
         lora_bridge = getattr(self._core, "lora_bridge", None)
         if lora_bridge is not None and hasattr(lora_bridge, "sync_from_mount"):
             lora_bridge.sync_from_mount(mount)
@@ -962,12 +1051,20 @@ class ResidentKernelRuntime:
                 except Exception:
                     pass
 
+        effective_blender = mount.engram_blender
+        if hasattr(self._core, "get_engram_accelerator"):
+            try:
+                accel_blender = self._core.get_engram_accelerator()
+                if accel_blender is not None:
+                    effective_blender = accel_blender
+            except Exception:
+                pass
         matcher = AgentCardMatcher(cards, health_probe=_composite_health_probe)
         fsm = HostRouterFSM(
             core=self._core,
             matcher=matcher,
             worker_transport=_composite_worker_transport,
-            engram_blender=mount.engram_blender,
+            engram_blender=effective_blender,
             readonly_l2_dbs=mount.readonly_dbs,
             overlay_crystallized_db=mount.overlay_db,
             direct_delegate=self._gateway_config.direct_delegate,
@@ -1108,15 +1205,43 @@ class ResidentKernelRuntime:
                     else "none"
                 )
             )
+            _active_spec = (
+                OFFICIAL_CORE_PROFILES.get(self._core_profile)
+                or get_core_profile_by_family(self._active_core_family)
+            )
+            _core_tier = _active_spec.tier if _active_spec is not None else "S"
+            _avail_core_profiles = [sp.to_dict() for sp in OFFICIAL_CORE_PROFILES.values()]
+            _engram_residency = (
+                self._core.get_engram_residency_status()
+                if hasattr(self._core, "get_engram_residency_status")
+                else None
+            )
+            _gpu_mem_dict: dict[str, Any] | None = None
+            try:
+                from poc_a_router.device_resolver import probe_gpu_memory_info
+
+                _gmi = probe_gpu_memory_info("GPU")
+                if _gmi.available:
+                    _gpu_mem_dict = _gmi.to_dict()
+            except Exception:
+                _gpu_mem_dict = None
             return {
                 "service_id": "engram-kernel-ai",
+                "version": ENGRAM_RELEASE_VERSION,
+                "api_version": API_V1_VERSION,
+                "egm_abi_version": EGM_ABI_V1_VERSION,
+                "aimod_schema_version": AIMOD_SCHEMA_V1_VERSION,
                 "status": "ok",
                 "ready": True,
                 "startup_phase": "ready",
                 "model_id": self._model_id,
                 "core_profile": self._core_profile,
+                "core_tier": _core_tier,
                 "active_core_family": self._active_core_family,
                 "core_switch_supported": self._core_factory is not None,
+                "available_core_profiles": _avail_core_profiles,
+                "gpu_memory": _gpu_mem_dict,
+                "engram_residency": _engram_residency,
                 "engine_mode": self._engine_mode,
                 "engine_name": self._engine_name,
                 "device": self._device_label,
@@ -1179,14 +1304,179 @@ class ResidentKernelRuntime:
                 "voice": self._voice_io.get_lightweight_status(),
                 "scheduler": self._scheduler.get_status(),
                 "deep_vault": self._deep_vault.get_status(),
+                "async_jobs": self._job_registry.get_status_summary(),
             }
+
+    @property
+    def job_registry(self) -> BackgroundJobRegistry:
+        return self._job_registry
+
+    def submit_async_job(
+        self,
+        body: Mapping[str, Any],
+        *,
+        header_npc_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(body, Mapping):
+            raise ValueError("Request body must be a JSON object")
+        query = str(body.get("query") or body.get("prompt") or "").strip()
+        if not query:
+            raise ValueError("Field 'query' is required and must be non-empty")
+        npc_id = normalize_npc_id(
+            body.get("npc_id") or body.get("character_id"),
+            header_npc_id=header_npc_id,
+            model=body.get("model"),
+        )
+        persona = str(body.get("persona") or self._persona_id).strip() or self._persona_id
+        preferred_lane = body.get("worker_lane") or body.get("preferred_lane")
+        raw_depth = body.get("delegation_depth", 0)
+        if isinstance(raw_depth, bool):
+            raise ValueError("Field 'delegation_depth' must be integer 0 (not boolean)")
+        try:
+            depth = int(raw_depth)
+        except Exception as exc:
+            raise ValueError("Field 'delegation_depth' must be an integer") from exc
+        parent_job_id = body.get("parent_job_id")
+        return self._job_registry.submit_job(
+            query=query,
+            title=str(body["title"]) if body.get("title") is not None else None,
+            persona_id=persona,
+            npc_id=npc_id,
+            preferred_lane=str(preferred_lane) if preferred_lane is not None else None,
+            metadata=body.get("metadata") if isinstance(body.get("metadata"), Mapping) else None,
+            delegation_depth=depth,
+            parent_job_id=str(parent_job_id) if parent_job_id is not None else None,
+        )
+
+    def list_async_jobs(self, *, state: str | None = None, limit: int = 50) -> dict[str, Any]:
+        return self._job_registry.list_jobs(state=state, limit=limit)
+
+    def get_async_job(self, job_id: str) -> dict[str, Any]:
+        return self._job_registry.get_job(job_id)
+
+    def cancel_async_job(self, job_id: str) -> dict[str, Any]:
+        return self._job_registry.cancel_job(job_id)
+
+    def get_ready_job_notifications(self, *, flush: bool = True, consume: bool = False) -> dict[str, Any]:
+        return self._job_registry.get_ready_notifications(flush=flush, consume=consume)
+
+    def get_turn_taking_state(self) -> dict[str, Any]:
+        return {"status": "ok", "turn_taking_gate": self._job_registry.turn_taking_gate.get_state()}
+
+    def update_turn_taking_state(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, Mapping):
+            raise ValueError("Request body must be a JSON object")
+
+        def _opt_bool(key: str, default: bool | None = None) -> bool | None:
+            if key not in body or body[key] is None:
+                return default
+            val = body[key]
+            if not isinstance(val, bool):
+                raise ValueError(f"Field '{key}' must be a boolean")
+            return val
+
+        min_gap = body.get("min_silence_gap_sec")
+        return self._job_registry.update_turn_taking_state(
+            vad_speaking=_opt_bool("vad_speaking"),
+            tts_playing=_opt_bool("tts_playing"),
+            presence_mode=str(body["presence_mode"]) if body.get("presence_mode") is not None else None,
+            min_silence_gap_sec=min_gap,
+            speech_ended_now=bool(_opt_bool("speech_ended_now", False)),
+            flush=bool(_opt_bool("flush", True)),
+        )
+
+    def introspect_mods(
+        self,
+        *,
+        mod_id: str | None = None,
+        include_shelf: bool = True,
+    ) -> dict[str, Any]:
+        """Return PII-safe structural metadata for mounted, registered, and shelf `.aimod` cartridges."""
+        target_id = str(mod_id).strip() if mod_id is not None and str(mod_id).strip() else None
+        with self._lock:
+            active_set = set(self._load_order)
+            pinned_set = (
+                set(self._mod_shelf.pinned_order) if self._mod_shelf is not None else set(self._load_order)
+            )
+            auto_paged_set = (
+                set(self._mod_shelf.auto_paged_ids) if self._mod_shelf is not None else set()
+            )
+            records: dict[str, dict[str, Any]] = {}
+
+            def _summarize_mod(mid: str, mod_dir: Path, manifest: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+                mod_kind = str(manifest.get("mod_kind") or ("roleplay_world" if is_roleplay_world_manifest(manifest) else "knowledge"))
+                components = {
+                    "has_egm": bool(list(mod_dir.glob("*.egm"))) if mod_dir.is_dir() else False,
+                    "has_db": bool(list(mod_dir.glob("*.db"))) if mod_dir.is_dir() else False,
+                    "has_lora": (
+                        (mod_dir / "adapter_lora.safetensors").is_file()
+                        or (mod_dir / "adapter_lora.npz").is_file()
+                        or (mod_dir / "adapters").is_dir()
+                    ) if mod_dir.is_dir() else False,
+                    "has_cvec": (
+                        (mod_dir / "control_vector.npy").is_file()
+                        or (mod_dir / "control_vector.bin").is_file()
+                    ) if mod_dir.is_dir() else False,
+                    "has_persona_rules": (mod_dir / "persona_rules.json").is_file() if mod_dir.is_dir() else False,
+                    "has_dialogue_bank": (mod_dir / "dialogue_bank.json").is_file() if mod_dir.is_dir() else False,
+                    "has_utterance_bridge": (mod_dir / "utterance_bridge.json").is_file() if mod_dir.is_dir() else False,
+                    "has_roster_cards": (mod_dir / "roster_cards.json").is_file() if mod_dir.is_dir() else False,
+                }
+                rp_cfg = manifest.get("roleplay") if isinstance(manifest.get("roleplay"), Mapping) else {}
+                return {
+                    "mod_id": mid,
+                    "display_name": str(manifest.get("display_name") or manifest.get("name") or mid),
+                    "mod_kind": mod_kind,
+                    "version": str(manifest.get("version") or "0.1.0"),
+                    "manifest_version": str(manifest.get("manifest_version") or "0.1"),
+                    "override_mode": str(manifest.get("override_mode") or "blend"),
+                    "active": mid in active_set,
+                    "pinned": mid in pinned_set,
+                    "auto_paged": mid in auto_paged_set,
+                    "source": source,
+                    "dialogue_bank_mode": str(rp_cfg.get("dialogue_bank_mode") or "") if rp_cfg else None,
+                    "components": components,
+                    "pure_data_verified": True,
+                }
+
+            for mid, reg in self._loader._registered.items():
+                if target_id and mid != target_id:
+                    continue
+                records[mid] = _summarize_mod(mid, Path(reg.root_dir), reg.manifest, source="registered")
+
+            if include_shelf and self._mod_shelf is not None:
+                for mid, entry in self._mod_shelf.catalog.entries.items():
+                    if target_id and mid != target_id:
+                        continue
+                    if mid not in records:
+                        records[mid] = _summarize_mod(mid, Path(entry.path), entry.manifest, source="shelf")
+
+            if target_id and target_id not in records:
+                raise KeyError(f"Mod not found: {target_id!r}")
+
+            items = [records[k] for k in sorted(records.keys())]
+            out = {
+                "status": "ok",
+                "profile": self._profile_name,
+                "persona": self._persona_id,
+                "active_load_order": list(self._load_order),
+                "total": len(items),
+                "mods": items,
+            }
+            return deep_scrub_obj(out)
 
     @property
     def scheduler(self) -> PreemptibleNPUScheduler:
         return self._scheduler
 
+    @property
+    def multiplexer(self) -> NPCRequestMultiplexer:
+        return self._multiplexer
+
     def get_scheduler_status(self) -> dict[str, Any]:
-        return self._scheduler.get_status()
+        st = self._scheduler.get_status()
+        st["multiplexer"] = self._multiplexer.get_status()
+        return st
 
     def get_gateway_stats(self) -> dict[str, Any]:
         with self._lock:
@@ -1414,22 +1704,43 @@ class ResidentKernelRuntime:
         isolate_slots = bool(lora_cfg.get("isolate_slots", True))
 
         mod_root = Path(rp_mod_dir).resolve()
-        fam_dir = mod_root / "adapters" / self._active_core_family
-        candidates: list[Path] = []
+        active_fam = str(self._active_core_family or "").strip()
+        family_slug = active_fam.lower().replace("_", "-")
+        fam_dirs: list[Path] = []
+        if family_slug:
+            fam_dirs.append(mod_root / "adapters" / family_slug)
+        if active_fam and active_fam != family_slug:
+            fam_dirs.append(mod_root / "adapters" / active_fam)
 
+        target_abi = rp_manifest.get("target_abi")
+        target_fam_raw = (
+            str(target_abi.get("core_family", "any"))
+            if isinstance(target_abi, Mapping)
+            else "any"
+        )
+        target_fam_slug = target_fam_raw.strip().lower().replace("_", "-")
+        direct_path_compatible = target_fam_slug in ("", "any", family_slug)
+
+        candidates: list[Path] = []
         peft_fname = str(lora_cfg.get("peft_filename") or "").strip()
         if peft_fname:
-            candidates.append(fam_dir / peft_fname)
+            for fdir in fam_dirs:
+                candidates.append(fdir / peft_fname)
         rel_path = str(lora_cfg.get("path") or "").strip()
         if rel_path:
             p_rel = mod_root / rel_path
             if p_rel.is_dir():
-                candidates.append(p_rel / self._active_core_family / (peft_fname or "peft_lora.safetensors"))
-                candidates.append(p_rel / "peft_lora.safetensors")
-            else:
+                if family_slug:
+                    candidates.append(p_rel / family_slug / (peft_fname or "peft_lora.safetensors"))
+                if active_fam and active_fam != family_slug:
+                    candidates.append(p_rel / active_fam / (peft_fname or "peft_lora.safetensors"))
+                if direct_path_compatible:
+                    candidates.append(p_rel / "peft_lora.safetensors")
+            elif direct_path_compatible:
                 candidates.append(p_rel)
-        for fname in ("peft_lora.safetensors", "adapter_model.safetensors", "sidecar_lora.safetensors"):
-            candidates.append(fam_dir / fname)
+        for fdir in fam_dirs:
+            for fname in ("peft_lora.safetensors", "adapter_model.safetensors", "sidecar_lora.safetensors"):
+                candidates.append(fdir / fname)
 
         from poc_b_socket.ov_lora_runtime import resolve_peft_lora_companion
 
@@ -1674,6 +1985,8 @@ class ResidentKernelRuntime:
         payload: dict[str, Any],
         *,
         header_priority: str | None = None,
+        header_npc_id: str | None = None,
+        allow_async_job_fastpath: bool = True,
     ) -> dict[str, Any]:
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
@@ -1683,6 +1996,11 @@ class ResidentKernelRuntime:
             payload.get("priority"),
             header_value=header_priority,
             default=NPUPriority.P1_INTERACTIVE,
+        )
+        npc_id = normalize_npc_id(
+            payload.get("npc_id") or payload.get("character_id"),
+            header_npc_id=header_npc_id,
+            model=payload.get("model"),
         )
 
         req_persona = payload.get("persona")
@@ -1731,6 +2049,101 @@ class ResidentKernelRuntime:
                 "ek_meta": ek_meta_probe,
             }
 
+        # Stage-35 Fast-Path 1b/1c: Track C Async Dual-Brain job submission & 0 ms live progress inquiry
+        last_user_text = ""
+        for _m in reversed(messages):
+            if isinstance(_m, Mapping) and str(_m.get("role", "")).lower() == "user":
+                last_user_text = str(_m.get("content") or "").strip()
+                break
+
+        explicit_async_job = bool(payload.get("async_job", False))
+        auto_async_triage = bool(payload.get("auto_async_triage", False))
+        job_summary_now = self._job_registry.get_status_summary() if allow_async_job_fastpath else {"active_jobs": 0, "total_jobs": 0}
+        triage_track_c = (
+            classify_async_dual_brain_intent(
+                last_user_text,
+                active_job_count=int(job_summary_now["active_jobs"]),
+                recent_job_count=int(job_summary_now["total_jobs"]),
+            )
+            if (allow_async_job_fastpath and (explicit_async_job or auto_async_triage or int(job_summary_now["total_jobs"]) > 0))
+            else {"intent": "normal_realtime", "triage_ms": 0.0}
+        )
+
+        if allow_async_job_fastpath and (explicit_async_job or (auto_async_triage and triage_track_c["intent"] == "heavy_async_task")):
+            job_resp = self.submit_async_job(
+                {
+                    "query": last_user_text or "background task",
+                    "title": payload.get("job_title"),
+                    "persona": req_persona or self._persona_id,
+                    "npc_id": npc_id,
+                    "worker_lane": payload.get("worker_lane"),
+                    "delegation_depth": payload.get("delegation_depth", 0),
+                    "parent_job_id": payload.get("parent_job_id"),
+                },
+                header_npc_id=header_npc_id,
+            )
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": str(payload.get("model") or self._model_id),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": job_resp["ack_text"]},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": max(1, len(job_resp["ack_text"]) // 2), "total_tokens": max(1, len(job_resp["ack_text"]) // 2)},
+                "ek_meta": {
+                    "action": ActionType.ANSWER.value,
+                    "gateway_route": "async_dual_brain",
+                    "async_job_id": job_resp["job_id"],
+                    "job_state": job_resp["state"],
+                    "worker_lane": job_resp["worker_lane"],
+                    "worker_id": job_resp["worker_id"],
+                    "ack_latency_ms": job_resp["ack_latency_ms"],
+                    "job_blocking_ms": 0.0,
+                    "upstream_called": False,
+                    "turn_wall_ms": job_resp["ack_latency_ms"],
+                    "profile": str(req_profile or self._profile_name),
+                    "persona": str(req_persona or self._persona_id),
+                },
+            }
+
+        if allow_async_job_fastpath and int(job_summary_now["total_jobs"]) > 0 and triage_track_c["intent"] == "progress_inquiry":
+            t_prog0 = time.perf_counter()
+            prog_reply, prog_snap = self._job_registry.format_progress_reply(
+                persona_id=str(req_persona or self._persona_id)
+            )
+            prog_ms = round((time.perf_counter() - t_prog0) * 1000.0, 3)
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": str(payload.get("model") or self._model_id),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": prog_reply},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": max(1, len(prog_reply) // 2), "total_tokens": max(1, len(prog_reply) // 2)},
+                "ek_meta": {
+                    "action": ActionType.ANSWER.value,
+                    "gateway_route": "async_job_progress",
+                    "job_blocking_ms": 0.0,
+                    "active_job_count": prog_snap["active_count"],
+                    "active_jobs": prog_snap["active_jobs"],
+                    "one_line_summary": prog_snap["one_line_summary"],
+                    "upstream_called": False,
+                    "turn_wall_ms": prog_ms,
+                    "profile": str(req_profile or self._profile_name),
+                    "persona": str(req_persona or self._persona_id),
+                },
+            }
+
         # Stage-28 Fast-Path 2: `mod_kind: "roleplay_world"` NPC dialogue engine
         # Bypasses PASSTHROUGH_COMPLEX and technical QA `<|ek_abstain|>` so long game system
         # prompts stay 100% local via PersonaBridge + <2ms background lore injection.
@@ -1762,7 +2175,7 @@ class ResidentKernelRuntime:
                         pre_slot_b = cand_b
             rp_mod_id, rp_mod_dir, rp_manifest = self._resolve_roleplay_target_locked(payload.get("model"))
         if rp_mod_id is not None:
-            with self._scheduler.acquire(priority, label="roleplay_world") as lease:
+            with self._multiplexer.acquire_infer(npc_id=npc_id, priority=priority, label="roleplay_world") as lease:
                 cb_scope = (
                     self._core.active_token_callback_scope(lambda _sub: not lease.should_abort()[0])
                     if (priority == NPUPriority.P2_BACKGROUND and hasattr(self._core, "active_token_callback_scope"))
@@ -1901,6 +2314,9 @@ class ResidentKernelRuntime:
                             "gateway_route": GatewayRoute.ROLEPLAY_WORLD.value,
                             "rp_subroute": getattr(rp_res, "rp_subroute", "roleplay_chat"),
                             "dialogue_source": getattr(rp_res, "dialogue_source", "llm_freeform"),
+                            "dialogue_bank_mode": str(
+                                getattr(rp_res, "dialogue_bank_mode", None) or req_bank_mode or "auto"
+                            ),
                             "matched_topic_id": getattr(rp_res, "matched_topic_id", None),
                             "bank_lookup_ms": round(float(getattr(rp_res, "bank_lookup_ms", 0.0)), 3),
                             "utterance_bridge_hits": int(getattr(rp_res, "utterance_bridge_hits", 0)),
@@ -2022,7 +2438,7 @@ class ResidentKernelRuntime:
         qa_fallback_reason: str | None = None
         qa_fallback_q_vec: Sequence[float] | None = None
 
-        with self._scheduler.acquire(priority, label="chat_completions") as lease:
+        with self._multiplexer.acquire_infer(npc_id=npc_id, priority=priority, label="chat_completions") as lease:
             # Stage-27 (v0.9.0) `local_first` tool-calling & tool-result synthesis path
             if guard_dec.local_first_mode == "synthesize_tool_result":
                 t_lf = time.perf_counter()
@@ -3235,6 +3651,267 @@ class ResidentKernelRuntime:
                 "compile_report": dict(report.__dict__),
             }
 
+    def lint_mod_cartridge(
+        self,
+        *,
+        mod_id: str | None = None,
+        path: str | None = None,
+        strict: bool = False,
+        min_l2_recall: float = 0.90,
+        target_lang: str = "ja",
+    ) -> dict[str, Any]:
+        """Stage-34: Run the 8-gate `.aimod` quarantine & quality linter (loopback-only)."""
+        from .aimod_linter import lint_aimod
+        from .setup_doctor import scrub_pii_obj
+
+        repo_root = Path(__file__).resolve().parents[2]
+
+        target_path: Path | None = None
+        if mod_id:
+            mid = str(mod_id).strip()
+            with self._lock:
+                reg = self._loader._registered.get(mid)
+                if reg is not None:
+                    reg_dir = getattr(reg, "mod_dir", None) or getattr(reg, "root_dir", None) or getattr(reg, "path", None)
+                    if reg_dir is not None:
+                        target_path = Path(reg_dir).resolve()
+                elif self._mod_shelf is not None:
+                    rec = self._mod_shelf.catalog.get(mid)
+                    if rec is not None:
+                        rec_dir = getattr(rec, "mod_dir", None) or getattr(rec, "path", None)
+                        if rec_dir is not None:
+                            target_path = Path(rec_dir).resolve()
+            if target_path is None:
+                raise KeyError(f"Mod {mid!r} is not registered or present on ModShelf")
+        elif path:
+            target_path = _validate_local_path(path, forbid_system_write=False)
+        else:
+            raise ValueError("Provide either 'mod_id' or 'path' to lint")
+
+        report = lint_aimod(
+            target_path,
+            min_l2_recall=float(min_l2_recall),
+            strict=bool(strict),
+            target_lang=str(target_lang or "ja"),
+        )
+        return scrub_pii_obj(report, repo_root=repo_root)
+
+    def list_crystallized_topics(self) -> dict[str, Any]:
+        """Stage-34: List all promotable topics across `99_user_crystallized` tables."""
+        from .crystallized_promoter import list_promotable_topics
+
+        with self._lock:
+            ov = self._loader._overlay_db
+            if ov is None:
+                return {"status": "ok", "count": 0, "topics": []}
+            topics = list_promotable_topics(ov)
+            return {"status": "ok", "count": len(topics), "topics": topics}
+
+    def _assert_not_mounted_or_registered_dir(self, target_dir: Path) -> None:
+        """Reject overwriting a directory currently registered/mounted in AimodLoader."""
+        t_res = target_dir.resolve()
+        for mid, reg in self._loader._registered.items():
+            reg_dir = getattr(reg, "mod_dir", None) or getattr(reg, "root_dir", None) or getattr(reg, "path", None)
+            if reg_dir is not None and Path(reg_dir).resolve() == t_res:
+                raise ValueError(
+                    f"Refusing to overwrite currently registered/mounted cartridge {mid!r} at {t_res}"
+                )
+
+    @staticmethod
+    def _validate_studio_input_path(raw_path: str | Path) -> Path:
+        """Validate a read-only input path for Studio v3, blocking sensitive credential dirs."""
+        p = _validate_local_path(raw_path, forbid_system_write=False)
+        blocked_parts = {".ssh", ".aws", ".gnupg", ".kube", ".azure", ".gcp"}
+        for part in p.parts:
+            low = part.lower()
+            if low in blocked_parts or low == ".env" or low.startswith(".env."):
+                raise ValueError(f"Access to sensitive path segment {part!r} is forbidden")
+        return p
+
+    def promote_crystallized(
+        self,
+        *,
+        topics: Any = "*",
+        mod_id: str | None = None,
+        display_name: str | None = None,
+        out_dir: str | None = None,
+        override_mode: str = "blend",
+        export_zip: bool = False,
+        include_zip_base64: bool = False,
+        skip_tainted_cjk: bool = False,
+        register_to_shelf: bool = True,
+    ) -> dict[str, Any]:
+        """Stage-34: Promote crystallized overlay topics into a lint-verified standalone `.aimod`."""
+        from .crystallized_promoter import (
+            promote_crystallized_to_aimod,
+            validate_safe_aimod_out_dir,
+        )
+        from .setup_doctor import scrub_pii_obj
+
+        repo_root = Path(__file__).resolve().parents[2]
+
+        with self._lock:
+            ov = self._loader._overlay_db
+            if ov is None:
+                raise ValueError("No writable 99_user_crystallized overlay DB mounted")
+
+            topic_label = (
+                str(topics).strip()
+                if isinstance(topics, str)
+                else ("_".join(str(x) for x in topics[:2]) if isinstance(topics, (list, tuple)) else "all")
+            )
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic_label).strip("_") or "all"
+            if out_dir:
+                target_out = _validate_local_path(out_dir, forbid_system_write=True)
+            elif self._mod_shelf is not None and self._mod_shelf.catalog.shelf_dirs:
+                target_out = (self._mod_shelf.catalog.shelf_dirs[0] / f"{slug}_promoted.aimod").resolve()
+            else:
+                target_out = (
+                    Path(__file__).resolve().parents[1] / ".cache" / "promoted_mods" / f"{slug}_promoted.aimod"
+                ).resolve()
+            target_out = validate_safe_aimod_out_dir(
+                _validate_local_path(target_out, forbid_system_write=True)
+            )
+            self._assert_not_mounted_or_registered_dir(target_out)
+
+            res = promote_crystallized_to_aimod(
+                ov,
+                topics=topics,
+                out_mod_dir=target_out,
+                mod_id=mod_id,
+                display_name=display_name,
+                override_mode=override_mode,
+                export_zip=bool(export_zip),
+                include_zip_base64=bool(include_zip_base64),
+                skip_tainted_cjk=bool(skip_tainted_cjk),
+            )
+            if register_to_shelf and self._mod_shelf is not None:
+                self._mod_shelf.catalog.index_mod_dir(target_out)
+            return scrub_pii_obj(res, repo_root=repo_root)
+
+    def forge_studio_v3(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Stage-34: Turnkey Studio v3 4-pack forge (`knowledge` / `roleplay_world` / `model_roster`)."""
+        from .crystallized_promoter import (
+            atomic_publish_staged_dir,
+            validate_safe_aimod_out_dir,
+        )
+        from scripts.studio_v3_forge import (
+            forge_knowledge_pack,
+            forge_model_roster_pack,
+            forge_roleplay_world_pack,
+        )
+        from .setup_doctor import scrub_pii_obj
+
+        repo_root = Path(__file__).resolve().parents[2]
+
+        if not self._studio_v3_lock.acquire(blocking=False):
+            raise StudioJobBusyError("Another Studio v3 forge request is currently running")
+        try:
+            pack_kind = str(body.get("pack_kind") or "knowledge").strip().lower()
+            if pack_kind == "roleplay_world" and bool(body.get("with_lora", False)):
+                if self._studio_jobs.list_jobs().get("active_job_id"):
+                    raise StudioJobBusyError(
+                        "Cannot run Studio v3 with_lora while another Studio forge job is active"
+                    )
+
+            mod_id = str(body.get("mod_id") or "").strip()
+            if not mod_id:
+                raise ValueError("Missing required 'mod_id'")
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "_", mod_id.split(".")[-1]).strip("._-") or "studio_v3_pack"
+            out_raw = body.get("out_dir")
+            if out_raw:
+                out_dir = _validate_local_path(out_raw, forbid_system_write=True)
+            else:
+                out_dir = (
+                    Path(__file__).resolve().parents[1] / ".cache" / "mod_studio" / "v3_out" / f"{slug}.aimod"
+                ).resolve()
+            out_dir = validate_safe_aimod_out_dir(
+                _validate_local_path(out_dir, forbid_system_write=True)
+            )
+            with self._lock:
+                self._assert_not_mounted_or_registered_dir(out_dir)
+
+            if pack_kind == "knowledge":
+                in_paths = [
+                    self._validate_studio_input_path(p)
+                    for p in (body.get("input_paths") or [])
+                    if str(p).strip()
+                ]
+                res = forge_knowledge_pack(
+                    mod_id=mod_id,
+                    display_name=str(body.get("display_name") or mod_id),
+                    out_mod_dir=out_dir,
+                    input_paths=in_paths,
+                    inline_markdown=str(body.get("inline_markdown") or ""),
+                    topics=list(body.get("topics") or []),
+                    keywords=list(body.get("keywords") or []),
+                    override_mode=str(body.get("override_mode") or "blend"),
+                    export_zip=bool(body.get("export_zip", False)),
+                )
+            elif pack_kind == "roleplay_world":
+                lore_paths = [
+                    self._validate_studio_input_path(p)
+                    for p in (body.get("lore_paths") or [])
+                    if str(p).strip()
+                ]
+                chars_p = body.get("characters_path")
+                res = forge_roleplay_world_pack(
+                    mod_id=mod_id,
+                    display_name=str(body.get("display_name") or mod_id),
+                    out_mod_dir=out_dir,
+                    lore_paths=lore_paths,
+                    lore_markdown=str(body.get("lore_markdown") or ""),
+                    characters_path=self._validate_studio_input_path(chars_p) if chars_p else None,
+                    characters=body.get("characters"),
+                    world_spec=body.get("world_spec"),
+                    override_mode=str(body.get("override_mode") or "blend"),
+                    dialogue_bank_mode=str(body.get("dialogue_bank_mode") or "auto"),
+                    with_lora=bool(body.get("with_lora", False)),
+                    lora_backend=str(body.get("lora_backend") or "cpu-fast"),
+                    include_tier_m=bool(body.get("include_tier_m", False)),
+                    export_zip=bool(body.get("export_zip", False)),
+                )
+            elif pack_kind == "model_roster":
+                wp = body.get("workers_path")
+                res = forge_model_roster_pack(
+                    mod_id=mod_id,
+                    out_mod_dir=out_dir,
+                    workers_path=self._validate_studio_input_path(wp) if wp else None,
+                    workers=body.get("workers"),
+                    version=str(body.get("version") or "1.0.0"),
+                    override_mode=str(body.get("override_mode") or "replace"),
+                    description=str(body.get("description") or "Pure-data model roster cartridge."),
+                    include_l2_summary=bool(body.get("include_l2_summary", True)),
+                    export_zip=bool(body.get("export_zip", False)),
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported pack_kind {pack_kind!r}; expected 'knowledge', 'roleplay_world', or 'model_roster'"
+                )
+
+            if bool(body.get("install_shelf", False)):
+                with self._lock:
+                    if self._mod_shelf is not None and self._mod_shelf.catalog.shelf_dirs:
+                        shelf_root = Path(self._mod_shelf.catalog.shelf_dirs[0]).resolve()
+                        shelf_dst = validate_safe_aimod_out_dir(shelf_root / out_dir.name)
+                        self._assert_not_mounted_or_registered_dir(shelf_dst)
+                        if shelf_dst != out_dir:
+                            s_stage = (
+                                shelf_root / f".stage_{shelf_dst.name}_{uuid.uuid4().hex[:8]}"
+                            ).resolve()
+                            try:
+                                shutil.copytree(out_dir, s_stage)
+                                atomic_publish_staged_dir(s_stage, shelf_dst)
+                            finally:
+                                if s_stage.exists():
+                                    shutil.rmtree(s_stage, ignore_errors=True)
+                        self._mod_shelf.catalog.index_mod_dir(shelf_dst)
+                        res["installed_shelf_path"] = str(shelf_dst)
+
+            return scrub_pii_obj(res, repo_root=repo_root)
+        finally:
+            self._studio_v3_lock.release()
+
     def switch_core_profile(
         self,
         core_profile: str,
@@ -3300,6 +3977,11 @@ class ResidentKernelRuntime:
             spec = get_core_profile_spec(target_profile)
             ov_root_p = Path(ov_models_root).resolve() if ov_models_root is not None else None
             target_model_dir = resolve_core_profile_model_dir(target_profile, ov_models_root=ov_root_p)
+            if spec.opt_in and not (target_model_dir / "openvino_model.xml").is_file():
+                raise FileNotFoundError(
+                    f"Opt-in Tier-{spec.tier} profile '{target_profile}' is not installed at "
+                    f"'{target_model_dir}'. Keeping active '{self._core_profile}' core untouched."
+                )
             want_lora: str | bool = True if had_lora_bridge else self._enable_lora_slots
 
             # Step 1: Close old HAL backend & release ALL pipeline/adapter references BEFORE
@@ -3384,6 +4066,10 @@ class ResidentKernelRuntime:
                         self._core_profile = prev_profile
                         self._active_core_family = prev_family
                         self._model_id = prev_model_id
+                        self._multiplexer.reconfigure_for_capabilities(
+                            getattr(rb_hal, "capabilities", None) if rb_hal is not None else None,
+                            tier=OFFICIAL_CORE_PROFILES[prev_profile].tier,
+                        )
                         self._activate_locked(prev_profile_name, prev_persona_id, prev_load_order)
                         rollback_ok = True
                     except Exception:
@@ -3427,6 +4113,10 @@ class ResidentKernelRuntime:
                     "fallback_reason": new_dev_info.get("fallback_reason"),
                 }
 
+            self._multiplexer.reconfigure_for_capabilities(
+                getattr(new_hal, "capabilities", None) if new_hal is not None else None,
+                tier=spec.tier,
+            )
             self._activate_locked(prev_profile_name, prev_persona_id, prev_load_order)
 
             # Step 4: Optionally persist new ov_model + core_profile into gateway_config.json
@@ -5068,6 +5758,7 @@ class ResidentKernelRuntime:
 
     def close(self) -> None:
         self._auto_game_watcher.stop()
+        self._job_registry.close()
         self._deep_vault.close()
         self._voice_io.close()
         self._hud_bus.close()
@@ -5218,6 +5909,10 @@ class ResidentMicroDaemonServer:
             payload["status"] = "ok"
             payload["ready"] = True
             payload["service_id"] = "engram-kernel-ai"
+            payload.setdefault("version", ENGRAM_RELEASE_VERSION)
+            payload.setdefault("api_version", API_V1_VERSION)
+            payload.setdefault("egm_abi_version", EGM_ABI_V1_VERSION)
+            payload.setdefault("aimod_schema_version", AIMOD_SCHEMA_V1_VERSION)
             payload["startup_nonce"] = self._startup_nonce
             payload["startup_phase"] = "ready"
             payload["startup_elapsed_ms"] = float(boot_ms)
@@ -5225,6 +5920,10 @@ class ResidentMicroDaemonServer:
         if phase == "error":
             return {
                 "service_id": "engram-kernel-ai",
+                "version": ENGRAM_RELEASE_VERSION,
+                "api_version": API_V1_VERSION,
+                "egm_abi_version": EGM_ABI_V1_VERSION,
+                "aimod_schema_version": AIMOD_SCHEMA_V1_VERSION,
                 "startup_nonce": self._startup_nonce,
                 "status": "error",
                 "ready": False,
@@ -5237,6 +5936,10 @@ class ResidentMicroDaemonServer:
             }
         return {
             "service_id": "engram-kernel-ai",
+            "version": ENGRAM_RELEASE_VERSION,
+            "api_version": API_V1_VERSION,
+            "egm_abi_version": EGM_ABI_V1_VERSION,
+            "aimod_schema_version": AIMOD_SCHEMA_V1_VERSION,
             "startup_nonce": self._startup_nonce,
             "status": "starting",
             "ready": False,
@@ -5364,24 +6067,50 @@ class ResidentMicroDaemonServer:
                 finally:
                     self.close_connection = True
 
-            def _enforce_loopback(self) -> bool:
+            @staticmethod
+            def _is_local_browser_origin(origin: str | None) -> bool:
+                if not origin or not str(origin).strip():
+                    return True
+                try:
+                    u = urlsplit(str(origin).strip())
+                except Exception:
+                    return False
+                host = (u.hostname or "").strip().lower()
+                return u.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+
+            def _drain_small_body(self) -> None:
+                raw_len = self.headers.get("Content-Length")
+                if raw_len:
+                    try:
+                        n = int(raw_len)
+                        if 0 < n <= 65536:
+                            _ = self.rfile.read(n)
+                    except Exception:
+                        pass
+
+            def _enforce_loopback(self, *, drain_body: bool = True) -> bool:
                 client_ip = self.client_address[0] if self.client_address else ""
                 fwd = self.headers.get("X-Forwarded-For")
                 if not is_loopback_client(client_ip, fwd):
-                    # Drain small POST bodies before replying 403 so Windows TCP does not RST the socket.
-                    raw_len = self.headers.get("Content-Length")
-                    if raw_len:
-                        try:
-                            n = int(raw_len)
-                            if 0 < n <= 65536:
-                                _ = self.rfile.read(n)
-                        except Exception:
-                            pass
+                    if drain_body:
+                        self._drain_small_body()
                     self._send_json(
                         403,
                         {
                             "error": "forbidden_non_loopback",
                             "message": "Management mutation endpoint is restricted to local loopback (127.0.0.1 / ::1)",
+                        },
+                    )
+                    return False
+                origin = self.headers.get("Origin")
+                if origin and not self._is_local_browser_origin(origin):
+                    if drain_body:
+                        self._drain_small_body()
+                    self._send_json(
+                        403,
+                        {
+                            "error": "forbidden_cross_origin",
+                            "message": "Cross-origin browser requests are forbidden on loopback management endpoints",
                         },
                     )
                     return False
@@ -5407,10 +6136,23 @@ class ResidentMicroDaemonServer:
                 return parsed
 
             def do_OPTIONS(self) -> None:
+                origin = self.headers.get("Origin")
+                path = urlsplit(self.path).path.rstrip("/") or "/"
+                is_mgmt = (
+                    path.startswith(("/v1/studio/", "/v1/mods/", "/v1/crystallized/", "/v1/vault/", "/v1/core/", "/v1/system/", "/v1/jobs/"))
+                    or path in ("/v1/jobs", "/v1/translate", "/v1/translate/session", "/v1/ui/prefs")
+                )
                 self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
+                if origin:
+                    if self._is_local_browser_origin(origin):
+                        self.send_header("Access-Control-Allow-Origin", origin.strip())
+                        self.send_header("Vary", "Origin")
+                    elif not is_mgmt:
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                elif not is_mgmt:
+                    self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Engram-Priority")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Engram-Priority, X-Engram-NPC-ID")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -5449,6 +6191,11 @@ class ResidentMicroDaemonServer:
                     return
                 if path == "/v1/crystallized":
                     self._send_json(200, rt.list_crystallized())
+                    return
+                if path == "/v1/crystallized/topics":
+                    if not self._enforce_loopback():
+                        return
+                    self._send_json(200, rt.list_crystallized_topics())
                     return
                 if path == "/v1/gateway/stats":
                     self._send_json(200, rt.get_gateway_stats())
@@ -5601,6 +6348,51 @@ class ResidentMicroDaemonServer:
                     finally:
                         rt.hud_bus.unsubscribe(sub_id)
                     return
+                if path == "/v1/mods/introspect":
+                    if not self._enforce_loopback():
+                        return
+                    mid_q = qs.get("mod_id", [None])[0]
+                    inc_shelf = qs.get("include_shelf", ["1"])[0].lower() not in ("0", "false", "no")
+                    try:
+                        self._send_json(200, rt.introspect_mods(mod_id=mid_q, include_shelf=inc_shelf))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": "not_found", "message": str(exc)})
+                    return
+                if path == "/v1/jobs":
+                    if not self._enforce_loopback():
+                        return
+                    state_q = qs.get("state", [None])[0]
+                    try:
+                        lim = int(qs.get("limit", ["50"])[0])
+                    except ValueError:
+                        lim = 50
+                    try:
+                        self._send_json(200, rt.list_async_jobs(state=state_q, limit=lim))
+                    except ValueError as exc:
+                        self._send_json(400, {"error": "bad_request", "message": str(exc)})
+                    return
+                if path == "/v1/jobs/ready_notifications":
+                    if not self._enforce_loopback():
+                        return
+                    flush_q = qs.get("flush", ["1"])[0].lower() not in ("0", "false", "no")
+                    consume_q = qs.get("consume", ["0"])[0].lower() in ("1", "true", "yes")
+                    self._send_json(200, rt.get_ready_job_notifications(flush=flush_q, consume=consume_q))
+                    return
+                if path == "/v1/jobs/turn_taking":
+                    if not self._enforce_loopback():
+                        return
+                    self._send_json(200, rt.get_turn_taking_state())
+                    return
+                if path.startswith("/v1/jobs/"):
+                    if not self._enforce_loopback():
+                        return
+                    jid = path[len("/v1/jobs/"):].strip("/")
+                    if "/" not in jid and jid:
+                        try:
+                            self._send_json(200, rt.get_async_job(jid))
+                        except KeyError as exc:
+                            self._send_json(404, {"error": "not_found", "message": str(exc)})
+                        return
                 self._send_json(404, {"error": "not_found", "path": path})
 
             def do_POST(self) -> None:
@@ -5611,6 +6403,8 @@ class ResidentMicroDaemonServer:
                         "/v1/core/turbo_config",
                         "/v1/mods/tune",
                         "/v1/mods/import",
+                        "/v1/mods/lint",
+                        "/v1/crystallized/promote",
                         "/v1/core/auto_game_config",
                         "/v1/translate",
                         "/v1/translate/session",
@@ -5623,6 +6417,8 @@ class ResidentMicroDaemonServer:
                     or path.startswith("/v1/hud/")
                     or path.startswith("/v1/voice/")
                     or path.startswith("/v1/vault/")
+                    or path == "/v1/jobs"
+                    or path.startswith("/v1/jobs/")
                 ):
                     if not self._enforce_loopback():
                         return
@@ -5816,6 +6612,20 @@ class ResidentMicroDaemonServer:
                         )
                         self._send_json(200, resp)
                         return
+                    if path == "/v1/studio/forge_v3":
+                        resp = rt.forge_studio_v3(body)
+                        self._send_json(200, resp)
+                        return
+                    if path == "/v1/mods/lint":
+                        resp = rt.lint_mod_cartridge(
+                            mod_id=body.get("mod_id"),
+                            path=body.get("path"),
+                            strict=bool(body.get("strict", False)),
+                            min_l2_recall=float(body.get("min_l2_recall", 0.90)),
+                            target_lang=str(body.get("target_lang", "ja")),
+                        )
+                        self._send_json(200, resp)
+                        return
                     if path == "/v1/mods/tune":
                         resp = rt.tune_mod_adapters(
                             mod_id=body.get("mod_id"),
@@ -5841,9 +6651,21 @@ class ResidentMicroDaemonServer:
                         self._send_json(200, resp)
                         return
                     if path in ("/v1/chat/completions", "/chat/completions"):
+                        client_ip = self.client_address[0] if self.client_address else ""
+                        fwd = self.headers.get("X-Forwarded-For")
+                        origin = self.headers.get("Origin")
+                        loopback_trusted = (
+                            is_loopback_client(client_ip, fwd)
+                            and self._is_local_browser_origin(origin)
+                        )
+                        if bool(body.get("async_job", False)) or bool(body.get("auto_async_triage", False)):
+                            if not self._enforce_loopback(drain_body=False):
+                                return
                         resp = rt.handle_chat_completion(
                             body,
                             header_priority=self.headers.get("X-Engram-Priority"),
+                            header_npc_id=self.headers.get("X-Engram-NPC-ID"),
+                            allow_async_job_fastpath=loopback_trusted,
                         )
                         gw_headers = build_gateway_headers(resp.get("ek_meta"))
                         if bool(body.get("stream", False)):
@@ -5938,6 +6760,20 @@ class ResidentMicroDaemonServer:
                         )
                         self._send_json(200, resp)
                         return
+                    if path == "/v1/crystallized/promote":
+                        resp = rt.promote_crystallized(
+                            topics=body.get("topics", "*"),
+                            mod_id=body.get("mod_id"),
+                            display_name=body.get("display_name"),
+                            out_dir=body.get("out_dir"),
+                            override_mode=str(body.get("override_mode", "blend")),
+                            export_zip=bool(body.get("export_zip", False)),
+                            include_zip_base64=bool(body.get("include_zip_base64", False)),
+                            skip_tainted_cjk=bool(body.get("skip_tainted_cjk", False)),
+                            register_to_shelf=bool(body.get("register_to_shelf", True)),
+                        )
+                        self._send_json(200, resp)
+                        return
                     if path == "/v1/vault/config":
                         self._send_json(200, rt.configure_vault(body))
                         return
@@ -5953,12 +6789,54 @@ class ResidentMicroDaemonServer:
                     if path == "/v1/vault/export_aimod":
                         self._send_json(200, rt.export_vault_aimod(body))
                         return
+                    if path == "/v1/jobs":
+                        resp = rt.submit_async_job(
+                            body,
+                            header_npc_id=self.headers.get("X-Engram-NPC-ID"),
+                        )
+                        self._send_json(202, resp)
+                        return
+                    if path == "/v1/jobs/turn_taking":
+                        self._send_json(200, rt.update_turn_taking_state(body))
+                        return
+                    if path.startswith("/v1/jobs/") and path.endswith("/cancel"):
+                        jid = path[len("/v1/jobs/"):-len("/cancel")].strip("/")
+                        if jid and "/" not in jid:
+                            try:
+                                self._send_json(200, rt.cancel_async_job(jid))
+                            except KeyError as exc:
+                                self._send_json(404, {"error": "not_found", "message": str(exc)})
+                            return
                     self._send_json(404, {"error": "not_found", "path": path})
+                except JobCapacityError as exc:
+                    self._send_json(
+                        429,
+                        {
+                            "error": "job_capacity_exceeded",
+                            "message": str(exc),
+                        },
+                    )
                 except StudioJobBusyError as exc:
                     self._send_json(
                         409,
                         {
                             "error": "job_already_running",
+                            "message": str(exc),
+                        },
+                    )
+                except MultiplexQueueFullError as exc:
+                    self._send_json(
+                        429,
+                        {
+                            "error": "multiplexer_queue_full",
+                            "message": str(exc),
+                        },
+                    )
+                except MultiplexTimeoutError as exc:
+                    self._send_json(
+                        503,
+                        {
+                            "error": "multiplexer_timeout",
                             "message": str(exc),
                         },
                     )

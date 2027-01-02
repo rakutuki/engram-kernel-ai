@@ -279,9 +279,25 @@ def check_local_bootstrap(
                     {"path": rel_path, "actual_bytes": st_size, "approx_bytes": approx}
                 )
         complete = len(missing_files) == 0 and len(required_files) > 0
+        is_opt_in = bool(prof_spec.get("opt_in", False))
+        prof_tier = str(prof_spec.get("tier") or ("M" if prof_name.startswith("tier-m") else "S")).upper()
+        manifest_status = str(prof_spec.get("status") or "ready")
+        if complete:
+            install_status = "ready"
+        elif is_opt_in and not prof_dir.is_dir():
+            install_status = "local_build_required" if manifest_status == "local_build_required" else "not_installed_opt_in"
+        elif manifest_status == "local_build_required" and len(required_files) == 0:
+            xml_local = (prof_dir / "openvino_model.xml").is_file() and (prof_dir / "openvino_model.bin").is_file()
+            complete = xml_local
+            install_status = "ready" if xml_local else "local_build_required"
+        else:
+            install_status = "missing"
         if complete:
             any_ready = True
         profile_reports[prof_name] = {
+            "tier": prof_tier,
+            "opt_in": is_opt_in,
+            "status": install_status,
             "dir_name": dir_name,
             "core_family": prof_spec.get("core_family"),
             "num_layers": prof_spec.get("num_layers"),
@@ -323,14 +339,18 @@ def resolve_download_url(
     repo_id: str | None = None,
     base_url: str | None = None,
     manifest: dict[str, Any] | None = None,
+    profile_spec: dict[str, Any] | None = None,
 ) -> str:
-    """Resolve download URL for a profile file."""
+    """Resolve download URL for a profile file (supports per-profile `hf_repo_id` override)."""
     clean_rel = file_path.lstrip("/")
     if base_url:
         return f"{base_url.rstrip('/')}/{dir_name}/{clean_rel}"
     env_key = str((manifest or {}).get("hf_repo_env") or "ENGRAM_HF_REPO_ID")
+    prof_repo = str((profile_spec or {}).get("hf_repo_id") or "").strip()
     default_repo = str(
-        (manifest or {}).get("hf_repo_id_default") or "rakutuki/engram-kernel-52k-ov"
+        prof_repo
+        or (manifest or {}).get("hf_repo_id_default")
+        or "rakutuki/engram-kernel-52k-ov"
     )
     resolved_repo = (repo_id or os.environ.get(env_key) or default_repo).strip()
     return f"https://huggingface.co/{resolved_repo}/resolve/main/{dir_name}/{clean_rel}"
@@ -656,17 +676,30 @@ def download_profile(
 
     target = str(profile_name).strip().lower()
     if target == "all":
-        selected_profiles = list(available.keys())
+        # Default "all" covers standard non-opt-in Tier-S profiles (~1.5 GB total)
+        selected_profiles = [
+            k for k, v in available.items() if not bool(v.get("opt_in", False))
+        ] or list(available.keys())
+    elif target == "all-tiers":
+        selected_profiles = [
+            k for k, v in available.items() if len(v.get("files") or []) > 0
+        ]
     elif target in available:
         selected_profiles = [target]
     else:
         raise ValueError(
-            f"Unknown profile {profile_name!r}; expected one of {list(available.keys()) + ['all']}"
+            f"Unknown profile {profile_name!r}; expected one of {list(available.keys()) + ['all', 'all-tiers']}"
         )
 
     results: dict[str, list[dict[str, Any]]] = {}
     for prof in selected_profiles:
         spec = available[prof]
+        if str(spec.get("status") or "") == "local_build_required" and not (spec.get("files") or []):
+            raise RuntimeError(
+                f"Opt-in Tier-M profile {prof!r} requires local OpenVINO IR conversion "
+                f"(base_model={spec.get('base_model')!r}; Stage 33-B local builder) "
+                f"or placing openvino_model.xml/.bin into '{resolved_models / str(spec['dir_name'])}'."
+            )
         dir_name = str(spec["dir_name"])
         dest_dir = (resolved_models / dir_name).resolve()
         try:
@@ -692,6 +725,7 @@ def download_profile(
                 repo_id=repo_id,
                 base_url=base_url,
                 manifest=manifest,
+                profile_spec=spec,
             )
             res = download_file_resumable(
                 url,
@@ -922,7 +956,11 @@ def prepare_hf_bundle(
     )
     manifest = load_manifest(resolved_manifest)
     available = manifest["profiles"]
-    selected = list(profiles) if profiles else list(available.keys())
+    selected = (
+        list(profiles)
+        if profiles
+        else [k for k, v in available.items() if not bool(v.get("opt_in", False))] or list(available.keys())
+    )
     for prof in selected:
         if prof not in available:
             raise ValueError(

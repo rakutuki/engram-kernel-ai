@@ -1,6 +1,6 @@
 [English](./README.md) | [日本語](./README.ja.md)
 
-# engram-kernel-ai（`v0.12.2` Public Beta）
+# engram-kernel-ai（`v1.0.0` GA — Production-Ready Microkernel Modding AI）
 
 **基礎は最小、拡張幅は最大級！** — 肥大化する単一 LLM を脱却し、軽量 NPU 常駐コアに純粋データ `.aimod`（知識・言語・画面 OCR/通訳・ツール委任）を `0.013 ms` で後付け。薄型ノート PC から上位 GPU まで同一資産で動くマイクロカーネル AI ランタイム（`NPU → GPU → CPU` 自動対応）。
 
@@ -20,7 +20,7 @@
 - **純粋データセキュリティ境界（実行ファイル `0`）**: `AimodLoader.verify_pure_data_safety` が実行可能ファイル・スクリプト（`.dll`, `.exe`, `.so`, `.pyd`, `.ps1`, `.bat`）の混入を厳格に遮断します。
 - **3D-GPU 負荷 `0%` の NPU 常駐**: Intel AI Boost（48 TOPS）上で推論を実行し、`Arc 140V` / dGPU をゲームや Web 会議・制作アプリのために完全に空けておきます。
 - **`NPU → GPU → CPU` 自動フォールバック**: NPU 非搭載の標準 Windows PC でも、`SETUP-ENGRAM.bat` が環境を自動検出し、`NPU → GPU → CPU` の順に安全にフォールバックします。
-- **肥大化ゼロの Layer-0 コア**: `poc/ek_core/` は Python 標準ライブラリ + `numpy` + `xxhash` のみで構成され、`v0.2.0 → v0.8.0 / v0.9.0 / v0.10.0–v0.12.2` を通じて変更 **`0 bytes`** を維持しています。
+- **肥大化ゼロの Layer-0 コア**: `poc/ek_core/` は Python 標準ライブラリ + `numpy` + `xxhash` のみで構成され、`v0.2.0 → v0.8.0 / v0.9.0 / v0.10.0–v0.15.0 → v1.0.0` GA を通じて変更 **`0 bytes`** を維持しています。
 
 ---
 
@@ -48,12 +48,16 @@
 
 ---
 
-## 実機検証ベンチマーク（Lunar Lake / Intel AI Boost 48 TOPS NPU）
+## 実機検証ベンチマーク（Lunar Lake / Intel AI Boost 48 TOPS NPU ＆ Arc 140V GPU）
 
-すべて実機シリコン上での Stage 1〜26 監査実測値です（詳細な測定条件・全監査レポートは [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) を参照してください）。
+すべて実機シリコン上での Stage 1〜36 GA 認定監査の実測値です（詳細な測定条件・全監査レポートは [`docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) を参照してください）。
 
 | 項目 | 実測値 | 備考 |
 | --- | --- | --- |
+| **`v1.0.0` ABI/API 凍結・`EK-Bench-v1.0`（400問）＆ 10,000ターン耐久（`v1.0.0` GA）** | **`400/400` 7軸 PASS · `10,000` ターン リーク `0` · `60/60` スイート** | `.egm` ABI v1.0（`v0.1` ビット完全互換）・Forward-Tolerant `.aimod` Schema v1.0・61 HTTP/SSE・MCP 11 ツール・3 言語 SDK v1 を機械凍結。実機 NPU（架空規格遮断 `3/3`・反事実 `2/2`・アンマウント `0.388 ms`）＋ Arc 140V `tier-m-4b`（`anchor_only` 自動昇格・同一 SHA-256 `.aimod`）、10K ソーク（WS ドリフト `-61.22 MB`・GDI/USER/持続ハンドル/孤児スレッド/例外/デッドロックすべて `0`） |
+| **Track C 非同期デュアルブレイン ＆ 外部依存ゼロ 3 言語 SDK v1（`v0.15.0`）** | **相槌 `11.7 ms`（`< 650 ms`）· 進捗即答 `0 ms` ブロック · C#/Py/TS** | `/v1/jobs/*` 非同期ジョブ＋`TurnTakingGate`（VAD/TTS/`strict_silence` 衝突 `0`）、MCP 全 11 ツール、および対称 17 メソッドの単一ファイル C#（`.NET 8`）・Python・TypeScript SDK v1 |
+| **Auto-Forge Studio v3 ＆ 8 ゲート `lint-mod`（`v0.14.0`）** | **4 種カートリッジ一括鍛造 · 8/8 静的検疫 · SHA-256 署名** | `knowledge` / `roleplay_world` / `persona_skill` / `model_roster` のターンキー生成（`manifest_version: "1.0"`）、8 ゲート品質・セキュリティ監査（`ek_cli.py lint-mod`）、結晶化知識の 1 クリック独立 Mod 昇格 |
+| **`Tier-M`（`4B–8B` GPU）パリティ ＆ VRAM 直結 Engram（`v0.13.0`）** | **同一 SHA-256 `.aimod` · `16K` 窓 · STFQ NPC 多重化** | 公式 `tier-m-4b` / `tier-m-8b` GPU プロファイル、`pin_engram_to_device()`、`>=3B` 自動 `anchor_only` 昇格、異ティア LoRA 安全隔離、マルチティア同時鍛造 |
 | **階層適応型 `DialogueBank`・`UtteranceBridge`・5 サブルート RP（`v0.12.2`）** | **平均 `11〜14 ms` 即答 · `mode="auto"`（`<=2B` / `>=3B`）** | 階層適応型 `DialogueBank`（`<=2B` で `hybrid_bank_first` 即答、`>=3B` で `anchor_only` 自動切替、`priority` 優先度ルーティング）、決定論的 `UtteranceBridge`（`< 0.2 ms`）、専門質問時 L2 確定知識注入＆ロマンス暴走抑制を備えた 5 サブルート `RoleplayWorldEngine`、多言語 `PersonaBridge` セクション見出し＆エイリアス直結、マルチレイヤ OpenVINO `Sidecar LoRA`、`:18088` ポート分離＆`--startup-nonce` |
 | **初心者向けゲームランチャー GUI ＆ 1.7B 口調推定・フィルタ堅牢化（`v0.10.6`）** | **`ek_cli.py game-gui` · ループ防止 RP · 口調ロック** | 高 DPI ダーク調 `tkinter` ランチャー（最前面起動・小型 NPU 自動回避）、ランダム生成 NPC の開幕セリフからの性別・気質・タメ口自動推定、括弧なし地の文／英単語混入／敬語・語尾ブレ防止フィルタ、話題連動ローレ注入、毎ターン乱数 `rng_seed` ＋自己反復ガード、`jinja2`＋純粋 Python ChatML、PEP 562 遅延インポート |
 | **汎用ゲーム・ロールプレイ世界観エンジン＆ゲーム共存モード（`v0.10.0`）** | **`mod_kind: "roleplay_world"` · VRAM `0 MB`** | 3層データ駆動 `PersonaBridge`（`persona_rules.json`）、柔軟なカスタム OpenAI 互換パス／キー受理＆`READY` 接続テスト高速応答、`--game-safe` / `START-ENGRAM-GAME.bat`（`NPU 28L → Intel GPU 28L → CPU 28L 4-6T BelowNormal`） |
@@ -91,10 +95,13 @@
 ## エコシステム＆ドキュメント
 
 - **連携パートナー — `reverie-core`**（2.5D 常駐コンパニオン）: `/v1/hud/events` SSE および `/v1/voice/*` を通じて、50 Hz 口パク付き相棒表示や裏タスク並列委任を連携。
-- **ゲーム・アプリ連携 C# SDK（`.NET 8`）**: [C# SDK ディレクトリ](./sdk/godot_csharp/) — 外部 NuGet 依存ゼロ・単一ファイルの非同期 C# クライアント（非ブロッキング NPC 対話・`< 5 ms` シーン連動 Mod 切替）。
-- **外部依存ゼロ MCP サーバー**: `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` で IDE・コーディングエージェントへ `stdio` JSON-RPC 2.0 ツール（`ek_triage_query` 含む）を提供。
+- **ゲーム・アプリ連携 3 言語 SDK v1（外部依存ゼロ）**: [C#（`.NET 8`）](./sdk/godot_csharp/) · [Python](./sdk/python/engram_kernel_client.py) · [TypeScript](./sdk/typescript/engram_kernel_client.ts) — 単一ファイル・外部依存ゼロの非同期クライアント（非ブロッキング対話・`< 5 ms` Mod 切替・50 Hz HUD SSE・Track C `/v1/jobs/*`）。
+- **v1.0 GA ハンドブック ＆ ABI/API 長期互換リファレンス（日英）**: [`./08_manuals/07_V1_0_GA_HANDBOOK_AND_ABI_COMPATIBILITY_JA_EN.md`](./08_manuals/07_V1_0_GA_HANDBOOK_AND_ABI_COMPATIBILITY_JA_EN.md) — SemVer `v1.x` 互換規約・Forward-Tolerant ローダー・Studio v3 / `lint-mod`・認定ガイド。
+- **v1.0 ABI/Schema/API 正式凍結仕様書（日本語）**: [`./docs/STAGE36_V1_0_ABI_AND_API_FREEZE_SPEC_JA.md`](./docs/STAGE36_V1_0_ABI_AND_API_FREEZE_SPEC_JA.md) — SemVer `v1.x` バイナリ・スキーマ・HTTP/SSE・MCP・SDK の長期互換契約と CI 破壊変更検知仕様。
+- **外部依存ゼロ MCP サーバー（`v1.0.0`・全 11 ツール）**: `poc\ek_cli.py mcp --daemon-url http://127.0.0.1:18080` で IDE・コーディングエージェントへ `stdio` JSON-RPC 2.0 ツール（`ek_triage_query` / `ek_submit_job` / `ek_introspect_mods` 等全 11 種）を提供。
 - **開発者・クリエイター向け総合マニュアル**: [`./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md`](./08_manuals/01_DEVELOPER_AIMOD_AUTHORING_TUNING_AND_OPS_MANUAL.md) — `.aimod` 作成・チューニング・2 コア切替・翻訳・画面 OCR・ストリーミング音声・プリエンプション運用ガイド。
-- **完全研究クロニクル ＆ Stage 1–26 監査一覧（日本語）**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Stage 1 から Stage 26 までの全開発記録・設計仕様・実機監査レポートの完全アーカイブ。
+- **完全研究クロニクル ＆ Stage 1–36 監査一覧（日本語）**: [`./docs/RESEARCH_CHRONOLOGY_JA.md`](./docs/RESEARCH_CHRONOLOGY_JA.md) — Stage 1 から Stage 36（`v1.0.0` GA）までの全開発記録・設計仕様・実機監査レポートの完全アーカイブ。
+- **v1.0 リリースロードマップ ＆ ABI フリーズ計画（日本語）**: [`./docs/V1_0_ROADMAP_JA.md`](./docs/V1_0_ROADMAP_JA.md) — `Tier-M` GPU パリティ・ターンキー `.aimod` Studio v3・非同期デュアルブレイン SDK v1・`v1.0.0` 定量出荷ゲート。
 - **非破壊クリーン公開エクスポーター**: [`./poc/scripts/export_public_repo.py`](./poc/scripts/export_public_repo.py) — 元リポジトリを破壊せず公開用 Git を生成し、5 ゲート（ユーザー名・プライベート LAN IP・容量・禁止成果物・必須ファイル）を自動監査。
 
 ---

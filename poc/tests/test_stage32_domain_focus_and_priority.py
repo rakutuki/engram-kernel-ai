@@ -619,3 +619,9 @@ def test_stage32_1_format_lore_snippet_strips_heading_duplication_and_stubs() ->
     assert formatted.endswith("。")
     # Heading-only stub must be skipped (empty string)
     assert _format_lore_snippet("02_hardware :: 機動兵器の装備概要", "# 機動兵器の装備概要\n") == ""
+
+
+if __name__ == "__main__":
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-q"]))

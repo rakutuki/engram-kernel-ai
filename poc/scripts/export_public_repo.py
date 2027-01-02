@@ -7,7 +7,7 @@ files from the source workspace—without running destructive history commands
 
 Usage:
     python poc/scripts/export_public_repo.py --out-dir ../engram-kernel-ai-public
-    python poc/scripts/export_public_repo.py --out-dir ../engram-kernel-ai-public --incremental --tracked-only --tag v0.8.0
+    python poc/scripts/export_public_repo.py --out-dir ../engram-kernel-ai-public --incremental --tracked-only --tag v0.12.2
     python poc/scripts/export_public_repo.py --audit-only ../engram-kernel-ai-public
 """
 
@@ -675,7 +675,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tag",
         default=None,
-        help="Optional annotated Git tag to create/update on the exported HEAD (e.g. v0.8.0).",
+        help="Optional annotated Git tag to create/update on the exported HEAD (e.g. v0.12.2).",
     )
     parser.add_argument(
         "--max-file-mb",

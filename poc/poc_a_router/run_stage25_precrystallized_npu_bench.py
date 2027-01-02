@@ -708,11 +708,20 @@ def check_3_offline_isolation_guard_and_ek_core_freeze() -> dict[str, Any]:
         def synthesize_with_persona(self, user_query: str, structured_facts: list[str], persona_id: str, mode: str = "SYNTHESIZE") -> str:
             return "承知しました。"
 
-    # Verify branch non-main & Layer-0 poc/ek_core/ 0-byte freeze
+    # Verify branch isolation (allow `main` post-v0.8.0 merge) & Layer-0 poc/ek_core/ 0-byte freeze
     br = subprocess.check_output(
         ["git", "branch", "--show-current"], cwd=str(REPO_ROOT), text=True
     ).strip()
-    assert br and br != "main", f"Must run Stage-25 on feature branch, not {br!r}"
+    if br == "main":
+        merged_v080 = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", "v0.8.0", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            check=False,
+        )
+        assert merged_v080.returncode == 0, "Must run Stage-25 on feature branch prior to v0.8.0 merge!"
+    else:
+        assert br, f"Must run Stage-25 on a valid git branch, not {br!r}"
     for ref_args in (["git", "diff", "--", "poc/ek_core/"], ["git", "diff", "v0.2.0", "--", "poc/ek_core/"]):
         d = subprocess.run(ref_args, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
         assert d.returncode == 0 and d.stdout == "", f"poc/ek_core/ freeze violated: {d.stdout[:200]}"

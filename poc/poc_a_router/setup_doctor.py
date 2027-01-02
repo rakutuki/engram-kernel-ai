@@ -417,6 +417,9 @@ def run_setup_doctor(
     profiles_diag: dict[str, dict[str, Any]] = {}
     any_prof_err = False
     any_prof_warn = False
+    req_total = 0
+    req_ok = 0
+    opt_in_ready = 0
     for prof_name, spec in OFFICIAL_CORE_PROFILES.items():
         mdir = (models_root / spec.model_dir_name).resolve()
         xml_p = mdir / "openvino_model.xml"
@@ -425,19 +428,34 @@ def run_setup_doctor(
         bin_ok = bin_p.is_file()
         acl_ok = _is_file_ntfs_readable(xml_p) and _is_file_ntfs_readable(bin_p)
         triage_ok = (mdir / "triage_v2_manifest.json").is_file() or (mdir / "triage_head_manifest.json").is_file()
-        if xml_ok and bin_ok and acl_ok and triage_ok:
+        is_opt_in = bool(getattr(spec, "opt_in", False))
+        if not is_opt_in:
+            req_total += 1
+        if is_opt_in and (not xml_ok and not bin_ok):
+            p_status = "not_installed"
+        elif xml_ok and bin_ok and acl_ok and (triage_ok or is_opt_in):
             p_status = "ok"
+            if is_opt_in:
+                opt_in_ready += 1
+            else:
+                req_ok += 1
         elif xml_ok and bin_ok and acl_ok:
             p_status = "warn"
-            any_prof_warn = True
+            if not is_opt_in:
+                any_prof_warn = True
         else:
-            p_status = "error"
-            any_prof_err = True
+            p_status = "error" if not is_opt_in else "warn"
+            if not is_opt_in:
+                any_prof_err = True
         profiles_diag[prof_name] = {
             "status": p_status,
+            "tier": str(getattr(spec, "tier", "S")),
+            "opt_in": is_opt_in,
             "core_family": spec.core_family,
             "model_dir_name": spec.model_dir_name,
             "num_layers": spec.num_layers,
+            "preferred_device": str(getattr(spec, "preferred_device", "NPU")),
+            "min_vram_gb": float(getattr(spec, "min_vram_gb", 0.0)),
             "xml_exists": xml_ok,
             "bin_exists": bin_ok,
             "ntfs_readable": acl_ok,
@@ -451,14 +469,14 @@ def run_setup_doctor(
         dual_status = "warn"
     else:
         dual_status = "ok"
-    ok_profs = sum(1 for v in profiles_diag.values() if v["status"] == "ok")
+    opt_suffix = f" · Tier-M {opt_in_ready} 件導入済" if opt_in_ready > 0 else ""
     check_models = {
         "status": dual_status,
         "profiles": profiles_diag,
         "blob_cache_count": blob_count,
         "blob_cache_present": blob_count > 0,
         "ov_cache_dir_display": str(cache_dir),
-        "summary": f"公式デュアルコア {ok_profs}/{len(profiles_diag)} 正常 (NTFS ACL 可読) · .blob キャッシュ {blob_count} 件",
+        "summary": f"公式デュアルコア {req_ok}/{req_total} 正常 (NTFS ACL 可読){opt_suffix} · .blob キャッシュ {blob_count} 件",
     }
 
     # 3. ModShelf & Crystallized Vault

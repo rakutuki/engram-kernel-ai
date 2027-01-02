@@ -850,7 +850,18 @@ def check_5_freeze_and_regression_gate() -> dict[str, Any]:
     br = subprocess.check_output(
         ["git", "branch", "--show-current"], cwd=str(REPO_ROOT), text=True
     ).strip()
-    assert br and br != "main", f"Must run Stage-24 on feature branch, not {br!r}!"
+    if br == "main":
+        # Stage-24 was merged into `main` in v0.8.0 (Stage-26); allow `main` only
+        # when `v0.8.0` is an ancestor of HEAD to preserve pre-merge branch isolation.
+        merged_v080 = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", "v0.8.0", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            check=False,
+        )
+        assert merged_v080.returncode == 0, "Must run Stage-24 on feature branch prior to v0.8.0 merge!"
+    else:
+        assert br, f"Must run Stage-24 on a valid git branch, not {br!r}!"
 
     for ref_args in (["git", "diff", "--", "poc/ek_core/"], ["git", "diff", "v0.2.0", "--", "poc/ek_core/"]):
         d = subprocess.run(ref_args, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)

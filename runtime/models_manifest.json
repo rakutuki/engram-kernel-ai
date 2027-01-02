@@ -6,6 +6,8 @@
   "hf_repo_id_default": "rakutuki/engram-kernel-52k-ov",
   "profiles": {
     "balanced": {
+      "tier": "S",
+      "opt_in": false,
       "dir_name": "qwen3-1.7b-52k-triage-v2-int4-ov",
       "core_family": "qwen3-1.7b-52k",
       "num_layers": 28,
@@ -92,6 +94,8 @@
       ]
     },
     "ultra-slim": {
+      "tier": "S",
+      "opt_in": false,
       "dir_name": "ek-1.16b-52k-v3-triage-v2-int4-ov",
       "core_family": "ek-1.16b-52k",
       "num_layers": 24,
@@ -176,6 +180,34 @@
           "required": true
         }
       ]
+    },
+    "tier-m-4b": {
+      "tier": "M",
+      "opt_in": true,
+      "status": "local_build_required",
+      "base_model": "Qwen/Qwen3-4B",
+      "dir_name": "qwen3-4b-int4-ov",
+      "core_family": "qwen3-4b",
+      "num_layers": 36,
+      "approx_size_mb": 2650,
+      "preferred_device": "GPU",
+      "min_vram_gb": 4.5,
+      "max_context_tokens": 16384,
+      "files": []
+    },
+    "tier-m-8b": {
+      "tier": "M",
+      "opt_in": true,
+      "status": "local_build_required",
+      "base_model": "Qwen/Qwen3-8B",
+      "dir_name": "qwen3-8b-int4-ov",
+      "core_family": "qwen3-8b",
+      "num_layers": 36,
+      "approx_size_mb": 5100,
+      "preferred_device": "GPU",
+      "min_vram_gb": 8.0,
+      "max_context_tokens": 16384,
+      "files": []
     }
   }
 }

@@ -335,6 +335,8 @@ class AutoGameWatcher:
                         self._pre_game_profile = cur_prof
                         pending_switch_target = "ultra-slim"
                         pending_action_label = "auto_enter_ultra_slim"
+                    elif cur_prof.startswith("tier-m"):
+                        self._last_action = "skipped_on_tier_m"
             else:
                 self._consecutive_absent_polls += 1
                 self._consecutive_game_polls = 0

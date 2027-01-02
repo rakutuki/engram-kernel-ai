@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Engram Kernel Cockpit v2.1</title>
+<title>Engram Kernel Cockpit v1.0.0</title>
 <style>
   :root {
     --bg: #0b1017;
@@ -322,7 +322,7 @@
 <header class="topbar">
   <div class="brand">
     <span id="health-dot" class="dot"></span>
-    <span>Engram Kernel Cockpit v2.1</span>
+    <span>Engram Kernel Cockpit v1.0.0</span>
   </div>
   <button id="btn-ui-lang" class="lang-btn" title="Switch UI Language (日本語 ⇄ English)">JP | EN</button>
   <nav class="view-tabs" id="cockpit-tabs" role="tablist">
@@ -334,6 +334,7 @@
   <div class="core-switcher" id="core-profile-switcher" title="Live ~1.5s Dual-Core NPU Hot-Switch (balanced <-> ultra-slim)">
     <button id="btn-core-balanced" class="core-btn" data-core-profile="balanced">Balanced 28L</button>
     <button id="btn-core-ultraslim" class="core-btn" data-core-profile="ultra-slim">Ultra-Slim 24L</button>
+    <span id="core-tier-m-chips" style="display:inline-flex;gap:4px;"></span>
     <span id="core-switch-spinner" style="display:none;padding:0 6px;font-size:11px;color:var(--amber);"><span class="spin"></span>Switching...</span>
   </div>
   <div class="turbo-pill" id="turbo-pill" title="Opt-In NPU Speculative Decoding Turbo Booster">
@@ -352,6 +353,8 @@
   <div class="metrics">
     <span class="pill">Device <b id="m-device">-</b></span>
     <span class="pill">Core <b id="m-core">-</b></span>
+    <span class="pill">Engram <b id="m-engram">-</b></span>
+    <span class="pill">ABI <b id="m-abi">v1.0</b></span>
     <span class="pill">Adapters <b id="m-lora">0-Slot</b></span>
     <span class="pill">RAM <b id="m-ram">-</b></span>
     <span class="pill">Avg <b id="m-tps">-</b></span>
@@ -554,10 +557,31 @@
           <input id="exp-id" type="text" value="user.crystallized.export" placeholder="new_mod_id">
         </div>
         <input id="exp-name" type="text" value="Exported Crystallized Pack" placeholder="display_name">
-        <button id="btn-export-vault" class="primary">0-PII .aimod 書き出し</button>
+        <div class="form-row">
+          <button id="btn-export-vault" class="primary">0-PII .aimod 書き出し</button>
+          <button id="btn-promote-vault" class="primary" style="background:#0f766e;">🚀 8-Gate 昇格 (.zip)</button>
+        </div>
+        <div class="form-row" style="margin-top:6px;">
+          <input id="lint-mod-id" type="text" value="" placeholder="8-Gate Lint 対象 mod_id">
+          <button id="btn-lint-mod">🛡️ 8-Gate Lint</button>
+        </div>
+        <div id="lint-mod-out" class="muted" style="font-size:11px;margin-top:4px;"></div>
       </div>
       <div id="vault-status" class="muted">Overlay 状態確認中...</div>
       <div id="vault-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+      <div class="form-card" id="trackc-jobs-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <span style="font-weight:600;font-size:12px;">⚡ Track C Async Jobs (/v1/jobs)</span>
+          <span id="trackc-tt-badge" class="badge b-neutral">Gate: -</span>
+        </div>
+        <div class="form-row">
+          <button id="btn-trackc-refresh" class="xs">更新</button>
+          <button id="btn-trackc-flush" class="xs primary">完了通知フラッシュ</button>
+        </div>
+        <div id="trackc-jobs-list" style="display:flex;flex-direction:column;gap:5px;font-size:11px;">
+          <span class="muted">実行中・待機中の非同期ジョブはありません。</span>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -886,6 +910,28 @@
     btnSlim.classList.toggle("active-ultraslim", cProf === "ultra-slim");
     btnBal.disabled = busyCoreSwitch || !supported;
     btnSlim.disabled = busyCoreSwitch || !supported;
+    const chipBox = $("core-tier-m-chips");
+    if (chipBox) {
+      const avail = Array.isArray(st.available_core_profiles) ? st.available_core_profiles : [];
+      const tierM = avail.filter(p => String(p.tier || "").toUpperCase() === "M");
+      const fallbackM = tierM.length ? tierM : [
+        { profile_name: "tier-m-4b", model_exists: false },
+        { profile_name: "tier-m-8b", model_exists: false },
+      ];
+      chipBox.innerHTML = "";
+      for (const p of fallbackM) {
+        const pname = String(p.profile_name || "");
+        const ready = Boolean(p.model_exists);
+        const b = document.createElement("button");
+        b.className = "core-btn" + (cProf === pname ? " active-balanced" : "");
+        b.dataset.coreProfile = pname;
+        b.textContent = pname === "tier-m-4b" ? "Tier-M 4B" : (pname === "tier-m-8b" ? "Tier-M 8B" : pname.toUpperCase());
+        b.title = ready ? `Hot-switch to ${pname} (GPU 16K ctx)` : `${pname} not installed (build via build_tier_m_ov_ir.py)`;
+        b.disabled = busyCoreSwitch || !supported || !ready;
+        b.onclick = () => switchCoreProfile(pname);
+        chipBox.appendChild(b);
+      }
+    }
     spin.style.display = busyCoreSwitch ? "inline-flex" : "none";
     if (!supported) {
       $("core-profile-switcher").title = "Core switch requires direct OpenVINO HAL mode";
@@ -1010,6 +1056,11 @@
     const cProf = st.core_profile || "custom";
     const cFam = st.active_core_family || "-";
     $("m-core").textContent = `${cProf} (${cFam})`;
+    const er = st.engram_residency || {};
+    const erMode = String(er.mode || "dram_prefetch");
+    const erBytes = Number(er.pinned_total_bytes || 0);
+    if ($("m-engram")) $("m-engram").textContent = erBytes > 0 ? `${erMode} (${(erBytes / 1024).toFixed(0)}KB)` : erMode;
+    if ($("m-abi")) $("m-abi").textContent = `v${st.egm_abi_version || "1.0"}/${st.aimod_schema_version || "1.0"}`;
     renderCoreSwitcher(st);
     renderLoraMixer(st);
     const lSlots = st.active_lora_slots || {};
@@ -1354,21 +1405,67 @@
       if (st && st.ready === false) {
         return;
       }
-      const [sh, tel, vault, gw] = await Promise.all([
+      const [sh, tel, vault, gw, jobs, tt] = await Promise.all([
         api("/v1/mods/shelf"),
         api("/v1/telemetry/recent?limit=50"),
         api("/v1/crystallized"),
         api("/v1/gateway/stats"),
+        api("/v1/jobs?limit=12").catch(() => null),
+        api("/v1/jobs/turn_taking").catch(() => null),
       ]);
       renderStatus(st);
       renderGatewayROI(gw);
       renderShelf(sh);
       renderTelemetry(tel);
       renderVault(vault);
+      renderTrackCJobs(jobs, tt);
     } catch (err) {
       $("health-dot").classList.add("err");
     }
   }
+
+  function renderTrackCJobs(jobsRes, ttRes) {
+    const box = $("trackc-jobs-list"), badge = $("trackc-tt-badge");
+    if (!box || !badge) return;
+    const g = (ttRes && ttRes.turn_taking_gate) || {};
+    const mode = g.presence_mode || "active";
+    const pend = Number((jobsRes && jobsRes.pending_notifications) ?? g.held_notifications ?? g.pending_count ?? 0);
+    badge.textContent = `${mode} · VAD=${g.vad_speaking ? "ON" : "OFF"} · pend=${pend}`;
+    const list = (jobsRes && Array.isArray(jobsRes.jobs)) ? jobsRes.jobs : [];
+    if (!list.length) {
+      box.innerHTML = '<span class="muted">実行中・待機中の非同期ジョブはありません。</span>';
+      return;
+    }
+    box.innerHTML = list.map((j) => {
+      const canCancel = ["queued", "running_step", "running", "pending"].includes(String(j.state || "").toLowerCase());
+      const prog = j.result_summary || (j.error_message ? `ERR: ${j.error_message}` : (j.current_step ? `${Math.round(Number(j.progress_pct || 0))}% · ${j.current_step}` : (j.title || "")));
+      return `<div class="vault-card" style="padding:5px 7px;"><div class="mod-top"><span class="mod-id">${esc(j.job_id)} · <b>${esc(j.state)}</b> (${esc(j.worker_lane || "-")})</span>${canCancel ? `<button class="xs danger" data-cancel-job="${esc(j.job_id)}">中止</button>` : ""}</div><div class="muted">${esc(String(prog).slice(0, 90))}</div></div>`;
+    }).join("");
+  }
+
+  $("btn-trackc-refresh")?.addEventListener("click", async () => {
+    try {
+      const [jobs, tt] = await Promise.all([api("/v1/jobs?limit=12"), api("/v1/jobs/turn_taking")]);
+      renderTrackCJobs(jobs, tt);
+    } catch (err) { toast("Jobs Error: " + err.message); }
+  });
+  $("btn-trackc-flush")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/jobs/ready_notifications?flush=1&consume=0");
+      toast(`Flushed ${(r.notifications || []).length} Track C notification(s)`);
+      refreshAll();
+    } catch (err) { toast("Flush Error: " + err.message); }
+  });
+  $("trackc-jobs-list")?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-cancel-job]");
+    if (!b) return;
+    const jid = b.getAttribute("data-cancel-job");
+    try {
+      await api(`/v1/jobs/${encodeURIComponent(jid)}/cancel`, "POST", {});
+      toast(`Cancelled job ${jid}`);
+      refreshAll();
+    } catch (err) { toast("Cancel Error: " + err.message); }
+  });
 
   $("sel-profile").addEventListener("change", async (e) => {
     try {
@@ -1663,6 +1760,35 @@
       toast(`Exported -> ${r.out_path}`);
       refreshAll();
     } catch (err) { toast("Export Error: " + err.message); }
+  });
+
+  $("btn-promote-vault").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/crystallized/promote", "POST", {
+        topics: $("exp-tag").value.trim() || "*",
+        mod_id: $("exp-id").value.trim() || null,
+        display_name: $("exp-name").value.trim() || null,
+        export_zip: true,
+        register_to_shelf: true,
+      });
+      const g = r.lint_report ? `${r.lint_report.gates_passed}/${r.lint_report.gates_total}` : "OK";
+      toast(`Promoted ${r.mod_id} (Lint ${g})`);
+      refreshAll();
+    } catch (err) { toast("Promote Error: " + err.message); }
+  });
+
+  $("btn-lint-mod").addEventListener("click", async () => {
+    const mid = $("lint-mod-id").value.trim();
+    if (!mid) { toast("mod_id を入力してください"); return; }
+    try {
+      const r = await api("/v1/mods/lint", "POST", { mod_id: mid });
+      const sha = (r.sha256_manifest && r.sha256_manifest.cartridge_sha256) ? r.sha256_manifest.cartridge_sha256.slice(0, 12) : "-";
+      $("lint-mod-out").textContent = `${r.passed ? "PASS" : "FAIL"} (${r.gates_passed}/${r.gates_total}) sha256:${sha}`;
+      toast(`Lint ${mid}: ${r.passed ? "PASS" : "FAIL"} (${r.gates_passed}/${r.gates_total})`);
+    } catch (err) {
+      $("lint-mod-out").textContent = "Lint Error: " + err.message;
+      toast("Lint Error: " + err.message);
+    }
   });
 
   async function sendChat() {

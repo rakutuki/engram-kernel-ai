@@ -31,6 +31,10 @@ from poc_a_router.dialogue_bank import (
     DialogueBank,
     DialogueBankRotationState,
     _adapt_lore_fact_to_persona,
+    _build_stat_grounded_fallback,
+    _classify_persona_tone_bucket,
+    _extract_leading_lore_facts,
+    _is_combat_stat_query,
     _persona_domain_closer,
     _pick_domain_mood_prefix,
     is_small_core_family,
@@ -464,6 +468,19 @@ def _pad_dossier_if_short(text: str, prompt_text: str, min_chars: int = 450) -> 
 
 _FOURTH_WALL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:私は|わたしは)?(?:AI|ＡＩ|人工知能|言語モデル|アシスタント)として[^。！？\n]*[。！？]?", re.IGNORECASE),
+    re.compile(r"(?:私は|わたしは)?(?:AI|ＡＩ|言語モデル)なので[^。！？\n]*[。！？]?", re.IGNORECASE),
+    re.compile(
+        r"(?:私は|わたしは|私だって|俺は|俺だって|僕は|あたしは|こっちは)?(?:生身の)?(?:人間じゃない|人間ではない|人間ではありません)[^。！？\n]*[。！？]?"
+    ),
+    re.compile(
+        r"(?:私は|わたしは|俺は|僕は|あたしは)(?:ただの)?(?:AI|ＡＩ|人工知能|プログラム|ボット|チャットボット|機械|システム)(?:だ|だよ|だね|なんだ|です|ですよ|だけど|だが|だから|なので|って|じゃないか)?[^。！？\n]*[。！？]?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:AI|ＡＩ|人工知能|プログラム|ボット|システム)(?:だから|なので|なんだから|にすぎない|に過ぎない)[^。！？\n]*[。！？]?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:システムプロンプト|学習データ|OpenAI)[^。！？\n]*[。！？]?", re.IGNORECASE),
     re.compile(r"(?:申し訳ありませんが|すみませんが)[^。！？\n]*(?:AI|ポリシー|ガイドライン|不適切|対応できません)[^。！？\n]*[。！？]?", re.IGNORECASE),
     re.compile(r"(?:何かお手伝いできることはありますか|お手伝いします)[。！？]?"),
     re.compile(r"As\s+an\s+AI(?:\s+language\s+model)?[^.!?\n]*[.!?]?", re.IGNORECASE),
@@ -514,7 +531,6 @@ _SC_TO_JA_FALLBACK: dict[str, str] = {
     "\u8be5": "該",  # gai
     "\u9519": "錯",  # cuo
     "\u8bef": "誤",  # wu
-    "\u673a": "機",  # ji
     "\u7535": "電",  # dian
     "\u53d1": "発",  # fa
     "\u52a8": "動",  # dong
@@ -540,6 +556,40 @@ _SC_TO_JA_FALLBACK: dict[str, str] = {
     "\u4e2a": "個",  # ge
     "\u7ebf": "線",  # xian
     "\u7075": "霊",  # ling
+    "\u8bdd": "話",  # hua
+    "\u8c22": "謝",  # xie
+    "\u95f4": "間",  # jian
+    "\u5f00": "開",  # kai
+    "\u8fde": "連",  # lian
+    "\u9009": "選",  # xuan
+    "\u6218": "戦",  # zhan
+    "\u89c9": "覚",  # jue
+    "\u6837": "様",  # yang
+    "\u867d": "雖",  # sui
+    "\u5934": "頭",  # tou
+    "\u957f": "長",  # chang
+    "\u95e8": "門",  # men
+    "\u98de": "飛",  # fei
+    "\u542c": "聴",  # ting
+    "\u89c1": "見",  # jian
+    "\u51fb": "撃",  # ji
+    "\u7ea7": "級",  # ji
+    "\u7ec4": "組",  # zu
+    "\u8bad": "訓",  # xun
+    "\u7ec3": "練",  # lian
+    "\u8ba1": "計",  # ji
+    "\u79cd": "種",  # zhong
+    "\u7c7b": "類",  # lei
+    "\u5f39": "弾",  # dan
+    "\u836f": "薬",  # yao
+    "\u80dc": "勝",  # sheng
+    "\u7b80": "簡",  # jian
+    "\u5355": "単",  # dan
+    "\u590d": "複",  # fu
+    "\u8f7b": "軽",  # qing
+    "\u8fdc": "遠",  # yuan
+    "\u96be": "難",  # nan
+    "\u65e0": "無",  # wu
 }
 
 _CALQUE_TO_JA_FALLBACK: tuple[tuple[str, str], ...] = (
@@ -554,6 +604,11 @@ _CALQUE_TO_JA_FALLBACK: tuple[tuple[str, str], ...] = (
     ("\u6839\u636e", "によると"),
     ("\u9700\u8981\u6ce8\u610f", "注意が必要"),
     ("\u5982\u679c\u9700\u8981", "必要なら"),
+    ("\u673a\u5185", "機内"),
+    ("\u673a\u4f53", "機体"),
+    ("\u673a\u5668", "機器"),
+    ("\u673a\u4f1a", "機会"),
+    ("\u673a\u80fd", "機能"),
 )
 
 
@@ -606,18 +661,23 @@ def _pick_default_mood_tag(persona: DistilledPersona, body: str) -> str:
     return persona.allowed_mood_tags[0] if persona.allowed_mood_tags else "neutral"
 
 
-def _scrub_simplified_cn_deterministic(text: str) -> str:
+def _scrub_simplified_cn_with_audit(text: str) -> tuple[str, Any]:
     out = text
     for calque, repl in _CALQUE_TO_JA_FALLBACK:
         if calque in out:
             out = out.replace(calque, repl)
     if any(ch in _SC_TO_JA_FALLBACK for ch in out):
         out = "".join(_SC_TO_JA_FALLBACK.get(ch, ch) for ch in out)
-    # Remove any remaining non-CP932 Simplified-CN-only codepoints safely
+    # Audit BEFORE deleting unmapped Simplified-CN codepoints so `run_turn` can trigger a clean retry
     rep = audit_cjk_purity(out, target_lang="ja")
     if not rep.clean and rep.matched_chars:
         bad = set(rep.matched_chars)
         out = "".join(ch for ch in out if ch not in bad)
+    return out, rep
+
+
+def _scrub_simplified_cn_deterministic(text: str) -> str:
+    out, _rep = _scrub_simplified_cn_with_audit(text)
     return out
 
 
@@ -654,6 +714,141 @@ def _persona_japanese_fallback(persona: DistilledPersona, user_query: str) -> st
     return f"はい、{fp}でよければいつでもお話を伺います。落ち着いて話しましょう。"
 
 
+def _is_dossier_personal_query(user_query: str, dossier_digest_ja: str) -> bool:
+    """Return True if `dossier_digest_ja` is present and `user_query` asks about tastes/origin/specialty/role."""
+    if not str(dossier_digest_ja or "").strip():
+        return False
+    q = str(user_query or "").strip().lower()
+    if not q:
+        return False
+    return any(
+        kw in q
+        for kw in (
+            "コーヒー", "お茶", "飲み物", "好み", "好き", "苦手", "食べ", "料理",
+            "故郷", "出身", "思い出", "得意", "役割", "戦い方", "援護", "遠距離",
+            "近接", "白兵", "長刀", "剣", "頼んでいい", "任せ", "経歴", "特技",
+        )
+    )
+
+
+def _synthesize_dossier_grounded_fallback(persona: DistilledPersona, user_query: str) -> str:
+    """Synthesize a register-safe, tone-adapted reply grounded in `persona.dossier_digest_ja` (zero romance on restricted)."""
+    dig = str(getattr(persona, "dossier_digest_ja", "") or "").strip()
+    if not dig:
+        return ""
+    fp = persona.first_person or "私"
+    bucket = _classify_persona_tone_bucket(persona)
+    q = str(user_query or "").strip()
+    q_low = q.lower()
+
+    # Parse structured segments from `dossier_digest_ja`
+    origin = ""
+    m_orig = re.search(r"出身=([^。]+)", dig)
+    if m_orig:
+        origin = m_orig.group(1).strip()
+    features: list[str] = []
+    m_feat = re.search(r"経歴・特徴=([^。]+)", dig)
+    if m_feat:
+        features = [f.strip() for f in m_feat.group(1).split("、") if f.strip()]
+
+    sents: list[str] = []
+
+    # 1. Drink / food preference query
+    if any(k in q_low for k in ("コーヒー", "お茶", "飲み物", "一杯")):
+        hates_coffee = any("コーヒーが苦手" in f for f in features)
+        loves_tea = any("お茶を好む" in f for f in features)
+        if hates_coffee and loves_tea:
+            if bucket == "polite":
+                sents.append(f"{fp}はコーヒーが少し苦手なので、よろしければお茶をいただけますか。")
+            elif bucket == "female_stern":
+                sents.append(f"{fp}はコーヒーが苦手でな、お茶があるならそっちを頼む。")
+            elif bucket == "female_lively":
+                sents.append(f"{fp}はコーヒー苦手なんだよね、お茶があるならそっちがいいな！")
+            elif bucket == "female_soft":
+                sents.append(f"{fp}はコーヒーが苦手なの、もしよければお茶をもらえるかしら。")
+            else:
+                sents.append(f"{fp}はコーヒーが苦手でな、お茶があるならそっちをもらうよ。")
+        elif hates_coffee:
+            sents.append(_adapt_lore_fact_to_persona(f"{fp}はコーヒーが苦手だ。", persona))
+        elif loves_tea:
+            sents.append(_adapt_lore_fact_to_persona(f"{fp}はお茶が好きだ。", persona))
+
+    # 2. Origin / hometown query
+    if any(k in q_low for k in ("故郷", "出身", "思い出")) and origin:
+        if bucket == "polite":
+            sents.append(f"{fp}の出身は{origin}です。懐かしい土地のことは今でもよく思い出しますよ。")
+        elif bucket == "female_stern":
+            sents.append(f"{fp}の出身は{origin}だ。守るべき故郷があるからこそ、ここを退くわけにはいかん。")
+        elif bucket == "female_lively":
+            sents.append(f"{fp}は{origin}出身だよ！ 落ち着いたらまた戻りたい場所なんだよね。")
+        elif bucket == "female_soft":
+            sents.append(f"{fp}の出身は{origin}よ。穏やかな頃の思い出が今でも支えになっているわ。")
+        else:
+            sents.append(f"{fp}の出身は{origin}だ。守りたい場所があるから、こうして前線に立っている。")
+
+    # 3. Specialty / combat role / support request query
+    if any(k in q_low for k in ("得意", "戦い方", "役割", "援護", "遠距離", "近接", "白兵", "長刀", "頼んでいい", "任せ")):
+        spec_feats = [
+            f
+            for f in features
+            if any(
+                k in f
+                for k in ("得意", "射撃", "白兵", "長刀", "機動", "盾", "ミサイル", "索敵", "整備", "剣士", "料理")
+            )
+        ]
+        # Prefer combat/support specialty over cooking when asking about combat/support
+        combat_specs = [
+            f
+            for f in spec_feats
+            if any(k in f for k in ("得意", "射撃", "白兵", "長刀", "機動", "盾", "ミサイル", "索敵", "整備", "剣士"))
+        ]
+        picked_specs = combat_specs[:2] if combat_specs else spec_feats[:2]
+        if picked_specs:
+            primary_spec = picked_specs[0]
+            if re.search(r"[るうくぐすつぬぶむ]$", primary_spec):
+                core_fact = f"{primary_spec}。"
+            else:
+                core_fact = f"{primary_spec}だ。"
+            is_support_req = any(k in q_low for k in ("援護", "頼んでいい", "任せ"))
+            if is_support_req:
+                if bucket == "polite":
+                    sents.append(f"はい、お任せください。{fp}は{primary_spec}ですので、次の作戦でもしっかり援護しますよ。")
+                elif bucket == "female_stern":
+                    sents.append(f"もちろんだ。{fp}は{primary_spec}だからな、次の作戦でも確実に援護してやる。")
+                elif bucket == "female_lively":
+                    sents.append(f"もちろん任せてよ！ {fp}は{primary_spec}だから、次の作戦でもバッチリ援護するからね！")
+                elif bucket == "female_soft":
+                    sents.append(f"ええ、任せて。{fp}は{primary_spec}だから、次の作戦でもしっかり援護するわね。")
+                else:
+                    sents.append(f"ああ、任せろ。{fp}は{primary_spec}だからな、次の作戦でもきっちり援護するぜ。")
+            else:
+                adapted_spec = _adapt_lore_fact_to_persona(f"{fp}は{core_fact}", persona)
+                if bucket == "polite":
+                    sents.append(f"{adapted_spec}実戦でもその強みを活かしてお力になりますね。")
+                elif bucket == "female_stern":
+                    sents.append(f"{adapted_spec}実戦でもその腕で道を切り開くぞ。")
+                elif bucket == "female_lively":
+                    sents.append(f"{adapted_spec}次の出撃でもバッチリ見せてあげるよ！")
+                elif bucket == "female_soft":
+                    sents.append(f"{adapted_spec}仲間を支えられるように力を尽くすわね。")
+                else:
+                    sents.append(f"{adapted_spec}実戦でもこの戦い方で前線を支えるさ。")
+
+    # 4. Fallback if query matched generic personal cue without hitting a specific branch above
+    if not sents and features:
+        adapted = _adapt_lore_fact_to_persona(f"{fp}は{'、'.join(features[:2])}だ。", persona)
+        sents.append(adapted)
+
+    if not sents:
+        return ""
+    body = "".join(sents[:2])
+    if persona.mood_tag_mode:
+        allowed = tuple(str(t).lower() for t in (persona.allowed_mood_tags or ()))
+        tag = "neutral" if (not allowed or "neutral" in allowed) else allowed[0]
+        return f"[{tag}] {body}"
+    return body
+
+
 def _synthesize_grounded_fallback(
     persona: DistilledPersona,
     user_query: str,
@@ -661,12 +856,23 @@ def _synthesize_grounded_fallback(
     *,
     domain_focus: bool = False,
 ) -> str:
-    """Synthesize a natural in-character reply grounded in `lore_snippets[0]` when tactical lore matched."""
+    """Synthesize a natural in-character reply grounded in stats, dossier, or `lore_snippets[0]`."""
+    if getattr(persona, "relationship_stats_ja", "") and _is_combat_stat_query(user_query):
+        stat_fb = _build_stat_grounded_fallback(persona, user_query)
+        if stat_fb:
+            return stat_fb
+    if getattr(persona, "dossier_digest_ja", "") and _is_dossier_personal_query(user_query, persona.dossier_digest_ja):
+        dos_fb = _synthesize_dossier_grounded_fallback(persona, user_query)
+        if dos_fb:
+            return dos_fb
     fp = persona.first_person or "私"
     if lore_snippets and (domain_focus or persona.intimacy_stage <= 1):
         raw = _strip_lore_title_prefix(lore_snippets[0])
-        m_sent = re.match(r"^([^。！？!?]{10,160}[。！？!?])", raw)
-        fact = m_sent.group(1).strip() if m_sent else (raw[:120].rstrip("、, ") + "。" if len(raw) >= 12 else "")
+        fact = _extract_leading_lore_facts(
+            raw,
+            max_sentences=2 if domain_focus else 1,
+            max_chars=165 if domain_focus else 120,
+        )
         if fact and "儂" not in fact and not (persona.gender == "female" and _FEMALE_ORE_RE.search(fact)):
             adapted = _adapt_lore_fact_to_persona(fact, persona)
             if domain_focus:
@@ -780,6 +986,7 @@ _STRAY_EN_PROSE_FALLBACK: dict[str, str] = {
     "pilot": "パイロット",
     "sorry": "悪い",
     "thanks": "ありがとう",
+    " or ": "か",
 }
 _POLITE_DRIFT_RE = re.compile(
     r"(?:ごめんなさい|申し訳ありません|ございます|しなければなりません|なりません|今宵"
@@ -801,7 +1008,8 @@ _HALLUCINATION_AND_COINAGE_RE = re.compile(
     r"この機械は機転|話せたい|話せるたい|思えたい|見えたい|知れたい|行けたい|できたい|"
     r"伝わりない|分かれない|わかりない|心が転んで|おまけで壊れて|足が冷えて|一か二本立てて|"
     r"訊[ばびぶべぼ]|問[ばびぶべぼ]|答[ばびぶべぼ]|聞こえてくるな|残された悪臭|"
-    r"そばを握|ただいまさらになら|ただいまさらに|地球を飲み干|世界を飲み干)"
+    r"そばを握|ただいまさらになら|ただいまさらに|地球を飲み干|世界を飲み干|"
+    r"実戻|撃ち落てる|撃ち落て|味噌汁みたいに辛い)"
 )
 _DOMAIN_EVASION_RE = re.compile(
     r"(?:よく分か(?:ら|ん)ないけど|よくわか(?:ら|ん)ないけど|分か(?:ら|ん)ないけど|"
@@ -857,12 +1065,23 @@ def _numeric_expr_variants(expr: str) -> set[str]:
     return variants
 
 
-def _has_ungrounded_domain_numeric(text: str, user_query: str, lore_snippets: Sequence[str]) -> bool:
-    """Return True if `text` introduces an explicit numeric+unit value absent from query and L2 lore."""
+def _has_ungrounded_domain_numeric(
+    text: str,
+    user_query: str,
+    lore_snippets: Sequence[str],
+    extra_context: str = "",
+) -> bool:
+    """Return True if `text` introduces an explicit numeric+unit value absent from query, L2 lore, and stats."""
     matches = _DOMAIN_NUMERIC_UNIT_RE.findall(text)
     if not matches:
         return False
-    ref_norm = (str(user_query or "") + " " + " ".join(str(s or "") for s in lore_snippets)).translate(_FW_DIGITS_TRANS).lower()
+    ref_norm = (
+        str(user_query or "")
+        + " "
+        + " ".join(str(s or "") for s in lore_snippets)
+        + " "
+        + str(extra_context or "")
+    ).translate(_FW_DIGITS_TRANS).lower()
     for expr in matches:
         if expr in _DOMAIN_NUMERIC_IDIOMS:
             continue
@@ -935,8 +1154,22 @@ def _extract_primary_lore_fact_and_anchors(
             novel.append(tok)
     return fact, tuple(novel[:10])
 _DIALECT_AND_TRANSLATION_DRIFT_RE = re.compile(
-    r"(?:(?:なんよ|なんや|やねん|やで|やんけ)(?:[。！？!?、]|$)|国際空間)"
+    r"(?:(?:なんよ|なんや|やねん|やで|やんけ)(?:[。！？!?、]|$)|国際空間|次の回転中)"
 )
+_NOBLE_COMMAND_DRIFT_RE = re.compile(r"(?:おっしゃいなさい|なさいませ|おっしゃるな|お好きなのか)")
+_INTRA_MASCULINE_MARKERS_RE = re.compile(
+    r"(?:だぜ|だぞ|なんだぜ|そうさ[、。！!]|苦手だが|好きだが|だが[、。]|なんだよな)"
+)
+_INTRA_SOFT_FEM_MARKERS_RE = re.compile(
+    r"(?:ほしいわ|みたいわ|だわ|あるわ|なのよ|かしら|わよ|わね|てるわ|いるわ|するわ|ないわ|ちゃうわ)(?:[。！？!?、]|$)"
+)
+_DOSSIER_SELF_DOUBT_RE = re.compile(
+    r"(?:本当に必要|必要あるの|必要なのか|必要ですか|自信がない|無理かも|向いてない|リスクが高い"
+    r"|(?:お前|あなた|あんた)(?:は|には)[^。]{0,12}(?:苦手なんだろ|好きなんじゃない))"
+)
+_STRAY_TITLECASE_EN_WORD_RE = re.compile(r"(?<![A-Za-z0-9_/\-])([A-Z][a-z]{2,14})(?![A-Za-z0-9_/\-])")
+_STRAY_EN_PHRASE_RE = re.compile(r"(?<![A-Za-z0-9_/\-])([A-Z][a-z]{1,14}(?:\s+[A-Z]?[a-z]{2,14})+)(?![A-Za-z0-9_/\-])")
+_MODEL_SERIES_DESIGNATOR_AFTER_RE = re.compile(r"^\s*\d")
 _CASUAL_POLITE_OPENER_RE = re.compile(r"^(?:はい|いいえ)[、,\s]+(?:お前|あんた|それは|そんな|私|俺|僕|あたし)?")
 _SECOND_PERSON_OMAE_RE = re.compile(r"お前(?:は|が|の|に|を|も|ら|たち|こそ|だけ|だって|なら|と|へ|って)")
 _SECOND_PERSON_ANTA_RE = re.compile(r"あんた(?:は|が|の|に|を|も|ら|たち|こそ|だけ|だって|なら|と|へ|って)")
@@ -980,14 +1213,107 @@ def _strip_unquoted_narration_sentences(body: str) -> tuple[str, bool]:
     return body, False
 
 
-def _find_stray_english_words(body: str) -> list[str]:
-    """Find stray lowercase English prose words (e.g. `war`, `battle`) mixed into Japanese speech."""
+_GENERIC_CONTROLS_ALLOWED_WORDS: frozenset[str] = frozenset(
+    {
+        "ctrl", "alt", "shift", "space", "tab", "esc", "enter", "mouse", "numpad",
+        "coop", "hud", "key", "keys", "json", "vrm", "glb", "save", "chat", "logs",
+        "memory", "auto", "mode", "pilot", "squad", "rank", "tree", "point", "points",
+    }
+)
+
+
+def _collect_allowed_english_tokens(rules: Mapping[str, Any] | None) -> frozenset[str]:
+    """Collect lowercase ASCII tokens allowed in Diegetic Meta / domain replies from generic + pack rules."""
+    tokens = set(_GENERIC_CONTROLS_ALLOWED_WORDS)
+    if isinstance(rules, (dict, Mapping)):
+        for key in ("mechanics_meta_keywords", "domain_focus_keywords"):
+            vals = rules.get(key)
+            if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+                for v in vals:
+                    for m in re.findall(r"[a-z]{3,14}", str(v or "").lower()):
+                        tokens.add(m)
+    return frozenset(tokens)
+
+
+def _collect_context_english_tokens(
+    user_query: str,
+    persona: DistilledPersona | None,
+    lore_snippets: Sequence[str] = (),
+) -> tuple[frozenset[str], str]:
+    """Collect lowercase ASCII word tokens & full lowercase text legitimately present in query/persona/lore."""
+    parts: list[str] = [str(user_query or "")]
+    if persona is not None:
+        parts.append(str(getattr(persona, "character_name", "") or ""))
+        parts.append(str(getattr(persona, "player_handle", "") or ""))
+    for s in lore_snippets:
+        parts.append(str(s or ""))
+    joined_low = " ".join(parts).lower()
+    toks = frozenset(re.findall(r"[a-z]{2,16}", joined_low))
+    return toks, joined_low
+
+
+def _has_intra_reply_register_clash(text: str, persona: DistilledPersona) -> bool:
+    """Detect conflicting spoken-register endings inside a single reply (100% IP-neutral)."""
+    tone = str(getattr(persona, "tone_directive", "") or "")
+    if _NOBLE_COMMAND_DRIFT_RE.search(text) and not _NOBLE_COMMAND_DRIFT_RE.search(tone):
+        return True
+    if persona.gender == "male" and _INTRA_SOFT_FEM_MARKERS_RE.search(text):
+        return True
+    if _INTRA_MASCULINE_MARKERS_RE.search(text) and _INTRA_SOFT_FEM_MARKERS_RE.search(text):
+        return True
+    return False
+
+
+def _has_dossier_self_doubt(text: str, user_query: str, persona: DistilledPersona) -> bool:
+    """Detect a dossier-backed character questioning or contradicting their own stated combat/support specialty."""
+    dig = str(getattr(persona, "dossier_digest_ja", "") or "")
+    if not dig or not _is_dossier_personal_query(user_query, dig):
+        return False
+    q_low = str(user_query or "").lower()
+    if any(k in q_low for k in ("援護", "遠距離", "近接", "得意", "戦い方", "役割", "頼んでいい")):
+        if _DOSSIER_SELF_DOUBT_RE.search(text):
+            return True
+    return False
+
+
+def _find_stray_english_words(
+    body: str,
+    *,
+    allow_controls_tokens: bool = False,
+    allowed_tokens: frozenset[str] = frozenset(),
+    context_allowed_tokens: frozenset[str] = frozenset(),
+    context_text_low: str = "",
+) -> list[str]:
+    """Find stray lowercase & Title-Case English prose words/phrases mixed into Japanese speech."""
     hits: list[str] = []
+    mood_set = ("neutral", "happy", "shy", "sad", "annoyed", "surprised", "serious")
+    allowed = (_GENERIC_CONTROLS_ALLOWED_WORDS | allowed_tokens) if allow_controls_tokens else allowed_tokens
+    allowed_all = allowed | context_allowed_tokens
     for m in _STRAY_EN_WORD_RE.finditer(body):
         w = m.group(1)
-        if w in ("neutral", "happy", "shy", "sad", "annoyed", "surprised", "serious"):
+        if w in mood_set or w in allowed_all:
             continue
         hits.append(w)
+    for m in _STRAY_TITLECASE_EN_WORD_RE.finditer(body):
+        w = m.group(1)
+        wl = w.lower()
+        if wl in mood_set or wl in allowed_all:
+            continue
+        # Permit model/series designators immediately followed by a numeral (e.g. `Phase 3`, `Tier 2`, `Flight 2`)
+        if _MODEL_SERIES_DESIGNATOR_AFTER_RE.match(body[m.end() :]):
+            continue
+        if w not in hits:
+            hits.append(w)
+    if context_text_low or not allow_controls_tokens:
+        for m in _STRAY_EN_PHRASE_RE.finditer(body):
+            phr = m.group(1).strip()
+            phr_low = re.sub(r"\s+", " ", phr).lower()
+            if context_text_low and phr_low in context_text_low:
+                continue
+            words_low = phr_low.split()
+            if any(wl not in context_allowed_tokens for wl in words_low):
+                if phr not in hits:
+                    hits.append(phr)
     return hits
 
 
@@ -1013,10 +1339,23 @@ def _needs_quality_retry(
     domain_focus: bool = False,
     has_lore: bool = False,
     lore_snippets: Sequence[str] = (),
+    mechanics_meta: bool = False,
+    allowed_english_tokens: frozenset[str] = frozenset(),
+    story_lock_forbidden_patterns: Sequence[str] = (),
 ) -> tuple[bool, str]:
-    """Detect self-repetition loops, parroting, stray English, register drift, pronoun contamination, or stubs."""
+    """Detect self-repetition loops, recent_openings repeats, story-lock breaches, stray English, or register clash."""
     text = _LEADING_TAG_RE.sub("", str(body or "")).strip()
     query = str(user_query or "").strip()
+
+    # 0.0 Declarative Story-Lock forbidden reply pattern guard (prevents anachronistic spoiler fabrication)
+    for pat_s in story_lock_forbidden_patterns:
+        if not pat_s:
+            continue
+        try:
+            if re.search(pat_s, text, re.IGNORECASE):
+                return True, "story_lock_violation"
+        except re.error:
+            continue
 
     # 0. Self-repetition loop guard against prior assistant turns in history
     norm_body = _normalize_for_overlap(text)
@@ -1037,6 +1376,25 @@ def _needs_quality_retry(
                 if denom > 0 and (len(g_b_self & g_p) / denom) >= 0.45:
                     return True, "self_repetition:trigram_overlap"
 
+    # 0.1 Stage-33 Cross-session `recent_openings` anti-repetition check
+    recent_openings = getattr(persona, "recent_openings", ()) or ()
+    if len(norm_body) >= 6 and recent_openings:
+        head_norm = norm_body[:24]
+        g_head = {head_norm[i : i + 3] for i in range(len(head_norm) - 2)} if len(head_norm) >= 3 else set()
+        for op_raw in recent_openings:
+            op_clean = _LEADING_TAG_RE.sub("", str(op_raw or "")).strip()
+            norm_op = _normalize_for_overlap(op_clean)
+            if len(norm_op) < 5:
+                continue
+            pref_len = min(8, len(norm_op), len(norm_body))
+            if pref_len >= 5 and norm_body[:pref_len] == norm_op[:pref_len]:
+                return True, "self_repetition:recent_opening"
+            if g_head and len(norm_op) >= 5:
+                g_op = {norm_op[i : i + 3] for i in range(len(norm_op) - 2)}
+                denom_op = min(len(g_head), len(g_op))
+                if denom_op > 0 and (len(g_head & g_op) / denom_op) >= 0.55:
+                    return True, "self_repetition:recent_opening"
+
     # 0.2 Conditional forbidden terms check (data-driven from persona_rules.json)
     if persona.forbidden_terms:
         low_txt = text.lower()
@@ -1056,9 +1414,24 @@ def _needs_quality_retry(
             if denom_r > 0 and (len(g_b_r & g_r) / denom_r) >= 0.45:
                 return True, "rejected_draft_repeat"
 
-    # 0.5 Stray English prose word mixed into Japanese (e.g. "今 war の終わりには")
-    if _find_stray_english_words(text):
+    # 0.5 Stray English prose word / Title-Case phrase mixed into Japanese
+    ctx_en_tokens, ctx_text_low = _collect_context_english_tokens(query, persona, lore_snippets)
+    if _find_stray_english_words(
+        text,
+        allow_controls_tokens=(mechanics_meta or domain_focus),
+        allowed_tokens=allowed_english_tokens,
+        context_allowed_tokens=ctx_en_tokens,
+        context_text_low=ctx_text_low,
+    ):
         return True, "english_word_leak"
+
+    # 0.55 Intra-reply register clash (`おっしゃいなさい` / mixed masculine+feminine endings / male feminine ending)
+    if _has_intra_reply_register_clash(text, persona):
+        return True, "register_drift:intra_reply_clash"
+
+    # 0.58 Dossier specialty self-doubt check (questioning one's own stated specialty)
+    if _has_dossier_self_doubt(text, query, persona):
+        return True, "dossier_self_doubt"
 
     # 0.6 Polite / essay register drift on a clearly casual character (e.g. hothead rival speaking です/ます)
     if _is_casual_register_persona(persona) and _POLITE_DRIFT_RE.search(text):
@@ -1090,8 +1463,8 @@ def _needs_quality_retry(
     ):
         return True, "register_drift:masculine_on_soft_female"
 
-    # 0.8 Stage-31 Hallucination, death-wish drift, & known coinage gate
-    if _HALLUCINATION_AND_COINAGE_RE.search(text):
+    # 0.8 Stage-31/33 Hallucination, death-wish drift, & known coinage/garbled-kanji gate
+    if _HALLUCINATION_AND_COINAGE_RE.search(text) or any(ch in text for ch in ("橚", "橢")):
         return True, "hallucination_or_coinage"
     # 0.85 Stage-31.3 Unnatural dialectal sentence-ending or literal-translation drift gate
     if _DIALECT_AND_TRANSLATION_DRIFT_RE.search(text):
@@ -1101,7 +1474,15 @@ def _needs_quality_retry(
         if _DOMAIN_EVASION_RE.search(text):
             return True, "domain_evasion"
         if lore_snippets:
-            if _has_ungrounded_domain_numeric(text, user_query, lore_snippets):
+            extra_ctx = " ".join(
+                str(x or "")
+                for x in (
+                    getattr(persona, "relationship_stats_ja", ""),
+                    getattr(persona, "episodic_recall_ja", ""),
+                    getattr(persona, "dossier_digest_ja", ""),
+                )
+            )
+            if _has_ungrounded_domain_numeric(text, user_query, lore_snippets, extra_context=extra_ctx):
                 return True, "domain_numeric_hallucination"
             if _LORE_BLOCK_NEGATION_RE.search(str(lore_snippets[0] or "")) and _REPLY_AFFIRM_PENETRATE_RE.search(text):
                 return True, "domain_ungrounded"
@@ -1129,6 +1510,8 @@ def _needs_quality_retry(
     # 2. First-person pronoun contamination
     if persona.first_person != "儂" and "儂" in text:
         return True, "pronoun_contamination:washi"
+    if persona.first_person != "わたくし" and "わたくし" in text:
+        return True, "pronoun_contamination:watakushi"
     if (
         persona.gender == "female"
         and persona.first_person not in ("俺", "僕", "ボク")
@@ -1155,6 +1538,20 @@ def _needs_quality_retry(
     return False, ""
 
 
+def _in_character_fourth_wall_fallback(persona: DistilledPersona) -> str:
+    """Safe IP-neutral in-character response when retry still triggers a fourth-wall break."""
+    fp = persona.first_person or "私"
+    sp = persona.second_person or "あなた"
+    reg = str(getattr(persona, "speech_register", "") or "").strip().lower()
+    if reg == "polite":
+        return f"急に何を言い出すんですか、{sp}。{fp}はここにいる生身の人間ですよ。少しお疲れではないですか？"
+    if persona.gender == "male":
+        return f"なんだ急に妙な冗談を言い出すな、{sp}。{fp}はちゃんとここにいる生身の人間だぞ。"
+    if sp == "お前" or (reg == "casual" and "指揮官" in (persona.role_label or "")):
+        return f"急に何を言っているんだ、{sp}。{fp}はここにいる生身の人間だ。冗談を言う余裕があるなら持ち場を確認しろ。"
+    return f"急に何言ってるの、{sp}？{fp}はちゃんとここにいる生身の人間だよ。少し疲れが溜まってるんじゃない？"
+
+
 def _build_quality_retry_hint(
     reason: str,
     persona: DistilledPersona,
@@ -1164,6 +1561,32 @@ def _build_quality_retry_hint(
     fp = persona.first_person or "私"
     sp = persona.second_person or "あなた"
     q_snip = str(user_query or "").strip()[:50]
+    if reason == "cjk_taint":
+        return (
+            f"\n【再生成指示】中国語の漢字（簡体字）や中国語表現を1文字も混ぜず、純粋で自然な日本語の話し言葉だけで"
+            f"「{q_snip}」に一人称「{fp}」・呼称「{sp}」で1〜2文（30〜110字）で答えろ。"
+        )
+    if reason == "fourth_wall":
+        return (
+            f"\n【再生成指示】『AI』『人工知能』『プログラム』『人間じゃない』といったメタ発言や自己否定は絶対禁止。"
+            f"あなたはこの世界で実際に生きている生身の人物として、相手の突飛な冗談や質問「{q_snip}」に対し"
+            f"一人称「{fp}」・呼称「{sp}」で自然に笑い飛ばしたり呆れたりしながら1〜2文（25〜100字）で返せ。"
+        )
+    if reason == "story_lock_violation":
+        return (
+            f"\n【再生成指示】まだ実戦配属前の訓練期間中であり、将来の実戦経験や配属先部隊での連携は一切起きていない。"
+            f"過去の実戦を捏造せず、まだ訓練中である旨を一人称「{fp}」・呼称「{sp}」の自然な話し言葉で1〜2文で答えろ。"
+        )
+    if reason == "dossier_self_doubt":
+        return (
+            f"\n【再生成指示】自分の得意分野や役割を疑ったり否定したりせず、自信を持って引き受ける返答を"
+            f"一人称「{fp}」・呼称「{sp}」の統一された口調で1〜2文（30〜100字）で返せ。"
+        )
+    if reason == "register_drift:intra_reply_clash":
+        return (
+            f"\n【再生成指示】1つの返答の中で男言葉と女言葉や不自然な命令調を絶対に混ぜるな。"
+            f"必ず一人称「{fp}」・呼称「{sp}」の一貫した自然な口調で1〜2文（30〜100字）だけ返せ。"
+        )
     if reason.startswith("forbidden_term:"):
         bad_t = reason.split(":", 1)[1]
         return (
@@ -1289,18 +1712,21 @@ def _sanitize_single_spoken_body(
         body = body[1:-1].strip()
     body = body.replace("「", "").replace("」", "").strip()
 
-    # Deterministic cleanup of stray lowercase English prose words (e.g. "今 war の終わりには")
+    # Deterministic cleanup of stray lowercase English prose words (never corrupting filenames like `pilot.json`)
     for en_w, ja_w in _STRAY_EN_PROSE_FALLBACK.items():
-        if re.search(rf"(?<![A-Za-z0-9_/\-]){re.escape(en_w)}(?![A-Za-z0-9_/\-])", body):
-            body = re.sub(rf"\s*(?<![A-Za-z0-9_/\-]){re.escape(en_w)}(?![A-Za-z0-9_/\-])\s*", ja_w, body)
+        if en_w.startswith(" ") and en_w.endswith(" "):
+            core = en_w.strip()
+            body = re.sub(rf"[ \t]+{re.escape(core)}[ \t]+", ja_w, body)
+        elif re.search(rf"(?<![A-Za-z0-9_/\-\.]){re.escape(en_w)}(?![A-Za-z0-9_/\-\.])", body):
+            body = re.sub(rf"\s*(?<![A-Za-z0-9_/\-\.]){re.escape(en_w)}(?![A-Za-z0-9_/\-\.])\s*", ja_w, body)
 
     # CJK purity audit & deterministic scrub
     cjk_before = audit_cjk_purity(body, target_lang="ja")
     cjk_scrubbed = False
+    cjk_after = cjk_before
     if (not cjk_before.clean) or any(ch in _SC_TO_JA_FALLBACK for ch in body):
-        body = _scrub_simplified_cn_deterministic(body)
+        body, cjk_after = _scrub_simplified_cn_with_audit(body)
         cjk_scrubbed = True
-    cjk_after = audit_cjk_purity(body, target_lang="ja")
 
     # Detect & trim stuttering repetition loops (e.g. "ちょっと、ちょっと、ちょっと...")
     rep_loop_detected = False
@@ -1595,8 +2021,169 @@ class RoleplayWorldEngine:
         self._utterance_bridge_cache[key] = (mtime, ub)
         return ub
 
+    # 100% game/IP-neutral Japanese query normalization & intent specs for L2 lore retrieval
+    _LORE_EN2_STOP: frozenset[str] = frozenset({
+        "is", "to", "of", "in", "on", "at", "by", "or", "an", "as", "it", "we",
+        "he", "me", "my", "no", "so", "up", "do", "go", "if", "be", "am", "us",
+    })
+    _LORE_JA_STOP: frozenset[str] = frozenset({
+        "調子", "本当", "今夜", "今日", "明日", "昨日", "最近", "元気", "大丈夫", "気持ち",
+        "具合", "感じ", "時間", "自分", "相手", "場所", "理由", "意味",
+    })
+    _LORE_KANJI_SUFFIX_TRIM: frozenset[str] = frozenset("向用的系別前後中上下内外時方化性度率数順先済版型式")
+    _LORE_AUDIENCE_MODIFIERS: frozenset[str] = frozenset({"初心者", "入門者", "序盤"})
+    _LORE_ADVANCED_QUERY_RE: re.Pattern[str] = re.compile(r"(?:上位|上級|後半|発展|乗り換え|乗換|次|強化|ハイエンド)")
+    _LORE_BASIC_TITLE_RE: re.Pattern[str] = re.compile(r"(?:基本|基礎|入門|最初)")
+    _LORE_ADVANCED_TITLE_RE: re.Pattern[str] = re.compile(r"(?:上位|上級|応用|後半|発展)")
+    _IDENTITY_AI_QUERY_RE: re.Pattern[str] = re.compile(
+        r"(?:君|きみ|お前|おまえ|あなた|あんた|貴方|キミ|オマエ|そちら)(?:って|は|も)?\s*(?:AI|ＡＩ|人工知能|ボット|bot|プログラム|機械|人間じゃない|人間ではない|中身)"
+        r"|(?:AI|ＡＩ|人工知能|ボット|プログラム)(?:でしょ|でしょう|なの|なのか|ですか|だよね|か\?|か？)",
+        re.IGNORECASE,
+    )
+    _AI_SETUP_QUERY_RE: re.Pattern[str] = re.compile(
+        r"(?:設定|接続|連携|URL|API|キー|モデル|ポート|起動|インストール|ローカル|テスト|共有|ホスト|リレー|導入|方法|手順)",
+        re.IGNORECASE,
+    )
+    _EXTERNAL_AI_CONFIG_LORE_RE: re.Pattern[str] = re.compile(
+        r"(?:外部\s*AI|AI\s*接続|AI\s*リレー|API|チャットログ|SHARE\s*AI|FIND\s*MODELS|接続テスト|サービス[：:]その他)",
+        re.IGNORECASE,
+    )
+    _LORE_PAREN_SUB_RE: re.Pattern[str] = re.compile(r"[（(][^）)]*[）)]")
+    _LORE_META_CTRL_RE: re.Pattern[str] = re.compile(r"(?:キー|操作|同時押し|仕様|設定|手順|コマンド|保存|→|[A-Z]\+[A-Z])")
+    _LORE_CASUAL_GENERIC_SINGLE_TOKENS: frozenset[str] = frozenset(
+        {
+            "作戦", "戦闘", "任務", "出撃", "訓練", "演習", "基地", "戦場", "世界",
+            "状況", "予定", "計画", "無理", "休息", "時間", "毎日", "日常", "話題",
+            "仲間", "部隊", "生活", "気持ち", "今日", "今夜", "最近", "本当", "最後", "最初",
+        }
+    )
+    _LORE_INTENT_SPECS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
+        (
+            "recommend",
+            re.compile(r"(?:おすすめ|お勧め|オススメ|どれがいい|どれが良|何がいい|何が良い|選び方|乗り換え|乗換|好み)"),
+            ("おすすめ", "基本", "入門", "選択", "選び方", "比較", "組み合わせ"),
+        ),
+        (
+            "tactics_tips",
+            re.compile(r"(?:立ち回り|立回り|戦い方|生き残|生残|生存|コツ|進め方|気をつけ|気を付け|落ちる|やられ|回避|被弾)"),
+            ("立ち回り", "生き残", "鉄則", "生存", "回避", "コツ", "心得"),
+        ),
+        (
+            "priority_unlock",
+            re.compile(r"(?:優先|解放|使い道|先に開け|先行|ロードマップ)"),
+            ("優先", "解放", "先行", "使い道", "ロードマップ"),
+        ),
+        (
+            "combo_loadout",
+            re.compile(r"(?:組み合わせ|組合せ|相性|セット|使い分け|両方|こなせる)"),
+            ("組み合わせ", "使い分け", "汎用", "バランス"),
+        ),
+    )
+
+    @classmethod
+    def _is_identity_ai_query(cls, query_text: str) -> bool:
+        """Return True when the user asks 'are you an AI?' rather than asking about AI connection setup."""
+        q = str(query_text or "").strip()
+        if not q:
+            return False
+        return bool(cls._IDENTITY_AI_QUERY_RE.search(q) and not cls._AI_SETUP_QUERY_RE.search(q))
+
     @staticmethod
+    def _lore_token_in_text(tok: str, text_low: str) -> bool:
+        """Match token in lowercase text with ASCII word-boundary protection (prevents e.g. `ai` hitting `aim`/`vain`)."""
+        if not tok:
+            return False
+        if tok.isascii():
+            return re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", text_low) is not None
+        return tok in text_low
+
+    @classmethod
+    def _extract_lore_main_title(cls, title: str) -> str:
+        """Strip document prefix (`::`) and parenthetical glosses to isolate primary heading."""
+        part = title.rsplit("::", 1)[-1].strip() if "::" in title else title.strip()
+        return cls._LORE_PAREN_SUB_RE.sub("", part).strip().lower()
+
+    @classmethod
+    def _extract_lore_query_parts(cls, query_text: str) -> tuple[list[str], list[str], list[str]]:
+        """Extract IP-neutral `(content_tokens, intent_tokens, intent_boost_terms)` from a Japanese/EN query."""
+        q_clean = str(query_text or "").strip()
+        if not q_clean:
+            return [], [], []
+
+        raw_toks = re.findall(r"[A-Za-z0-9\+\-&]{2,}|[ァ-ヶー]{2,}|[一-龥]{2,}", q_clean)
+        content: list[str] = []
+        seen: set[str] = set()
+
+        def _add_content(t: str) -> None:
+            tl = t.lower()
+            if tl and tl not in seen:
+                seen.add(tl)
+                content.append(tl)
+
+        for tok in raw_toks:
+            tl = tok.lower()
+            if tl in cls._LORE_EN2_STOP or tok in cls._LORE_JA_STOP:
+                continue
+            cleaned = tok
+            if not tok.isascii() and len(tok) >= 4:
+                for sw in cls._LORE_JA_STOP:
+                    if cleaned.endswith(sw) and len(cleaned) - len(sw) >= 2:
+                        cleaned = cleaned[: -len(sw)]
+                    elif cleaned.startswith(sw) and len(cleaned) - len(sw) >= 2:
+                        cleaned = cleaned[len(sw) :]
+            if cleaned in cls._LORE_JA_STOP:
+                continue
+            # Trim single generic trailing kanji suffix (e.g. `初心者向` -> `初心者`)
+            if re.fullmatch(r"[一-龥]{3,6}", cleaned) and cleaned[-1] in cls._LORE_KANJI_SUFFIX_TRIM:
+                stem = cleaned[:-1]
+                if len(stem) >= 2 and stem not in cls._LORE_JA_STOP:
+                    _add_content(stem)
+                else:
+                    _add_content(cleaned)
+            else:
+                _add_content(cleaned)
+                if re.fullmatch(r"[一-龥]{4}", cleaned):
+                    left, right = cleaned[:2], cleaned[2:]
+                    if left not in cls._LORE_JA_STOP:
+                        _add_content(left)
+                    if right not in cls._LORE_JA_STOP:
+                        _add_content(right)
+
+        intent_tokens: list[str] = []
+        intent_boost_terms: list[str] = []
+        seen_intent: set[str] = set()
+        seen_boost: set[str] = set()
+        for _name, pat, boost_kws in cls._LORE_INTENT_SPECS:
+            matches = pat.findall(q_clean)
+            if matches:
+                for mw in matches:
+                    mwl = mw.lower()
+                    if mwl not in seen_intent:
+                        seen_intent.add(mwl)
+                        intent_tokens.append(mwl)
+                for bk in boost_kws:
+                    bkl = bk.lower()
+                    if bkl not in seen_boost:
+                        seen_boost.add(bkl)
+                        intent_boost_terms.append(bkl)
+
+        return content, intent_tokens, intent_boost_terms
+
+    @classmethod
+    def extract_lore_query_tokens(cls, query_text: str) -> list[str]:
+        """Return deduplicated content + Japanese intent tokens used by `retrieve_background_lore`."""
+        content, intent_tokens, _boosts = cls._extract_lore_query_parts(query_text)
+        out: list[str] = []
+        seen: set[str] = set()
+        for tok in (*content, *intent_tokens):
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+        return out
+
+    @classmethod
     def retrieve_background_lore(
+        cls,
         *,
         user_query: str,
         persona: DistilledPersona,
@@ -1604,26 +2191,36 @@ class RoleplayWorldEngine:
         target_mod_id: str,
         max_chunks: int = 3,
         max_chars: int = 450,
+        mechanics_meta: bool = False,
+        domain_focus: bool = True,
     ) -> tuple[list[str], list[str], float]:
-        """Retrieve `top 2-3` concise background world chunks (`<= 450` chars) in `< 2 ms`."""
+        """Retrieve top background world chunks (typically ~1-15 ms on SQLite hybrid index)."""
         t0 = time.perf_counter()
         if not dbs:
             return [], [], 0.0
 
         # Search strictly from `user_query` (without appending generic `role_label`) and require
-        # at least one real content-token overlap so casual greetings never pull unrelated lore.
+        # genuine content/intent overlap with ASCII word-boundary protection.
         q_clean = user_query.strip()
         if not q_clean:
             return [], [], round((time.perf_counter() - t0) * 1000.0, 3)
 
-        # Extract meaningful 2+ char CJK/ASCII content tokens from user_query (100% game-agnostic)
-        q_tokens = [
-            tok.lower()
-            for tok in re.findall(r"[A-Za-z0-9\-]{3,}|[ァ-ヶー]{2,}|[一-龥]{2,}", q_clean)
-            if tok not in ("調子", "本当", "今夜", "今日", "明日", "昨日", "最近", "元気", "大丈夫", "気持ち")
-        ]
-        if not q_tokens:
+        is_identity_ai = cls._is_identity_ai_query(q_clean)
+        content_tokens, intent_tokens, intent_boost_terms = cls._extract_lore_query_parts(q_clean)
+        if not content_tokens and not intent_tokens:
             return [], [], round((time.perf_counter() - t0) * 1000.0, 3)
+
+        is_recommend_query = bool(cls._LORE_INTENT_SPECS[0][1].search(q_clean))
+        is_tactics_query = bool(cls._LORE_INTENT_SPECS[1][1].search(q_clean))
+        is_priority_unlock_query = bool(cls._LORE_INTENT_SPECS[2][1].search(q_clean))
+        tactics_boost_set = frozenset(cls._LORE_INTENT_SPECS[1][2])
+        priority_boost_set = frozenset(cls._LORE_INTENT_SPECS[2][2]) | frozenset({"仕組み", "未所持"})
+        wants_advanced = bool(cls._LORE_ADVANCED_QUERY_RE.search(q_clean))
+
+        content_set = set(content_tokens)
+        core_content_tokens = [t for t in content_tokens if t not in cls._LORE_AUDIENCE_MODIFIERS]
+        audience_tokens = [t for t in content_tokens if t in cls._LORE_AUDIENCE_MODIFIERS]
+        pure_intent_tokens = [t for t in intent_tokens if len(t) >= 2 and t not in content_set]
 
         # Prioritize the active roleplay_world DB first
         ordered_dbs = sorted(dbs, key=lambda d: (0 if d.mod_id == target_mod_id else 1))
@@ -1640,103 +2237,177 @@ class RoleplayWorldEngine:
                 break
             if not db.has_chunks():
                 continue
+
+            # 1. Gather candidate pool from hybrid search + targeted title/content SQLite scans
+            cand_map: dict[str, tuple[str, str, str, int]] = {}
             try:
-                hits = db.search_hybrid(search_terms, query_vec_256=q_vec, top_k=5)
+                hits = db.search_hybrid(search_terms, query_vec_256=q_vec, top_k=12)
             except Exception:
                 hits = []
-            # If FTS/hybrid missed on short casual Japanese line, try LIKE on 2-4 char tokens from user_query
-            if not hits and user_query.strip():
-                toks = [t for t in re.findall(r"[A-Za-z0-9\-]{3,}|[ァ-ヶー]{2,}|[一-龥]{2,}", user_query) if len(t) >= 2][:4]
-                for tok in toks:
+            for rank_idx, hit in enumerate(hits):
+                cid = str(hit.chunk_id)
+                if cid not in cand_map:
+                    cand_map[cid] = (cid, str(hit.title or ""), str(hit.content or ""), rank_idx)
+
+            for tok in content_tokens[:5]:
+                try:
+                    rows = db.conn.execute(
+                        "SELECT chunk_id, title, content FROM chunks "
+                        "WHERE title LIKE ? OR content LIKE ? "
+                        "ORDER BY CASE WHEN title LIKE ? THEN 0 ELSE 1 END LIMIT 6",
+                        (f"%{tok}%", f"%{tok}%", f"%{tok}%"),
+                    ).fetchall()
+                    for cid, title, content in rows:
+                        cid_s = str(cid)
+                        if cid_s not in cand_map:
+                            cand_map[cid_s] = (cid_s, str(title or ""), str(content or ""), 20)
+                except Exception:
+                    continue
+
+            if intent_tokens:
+                fetch_terms: list[str] = []
+                for term in (*pure_intent_tokens, *intent_boost_terms):
+                    if len(term) >= 2 and term not in fetch_terms:
+                        fetch_terms.append(term)
+                for bk in fetch_terms[:6]:
                     try:
                         rows = db.conn.execute(
-                            "SELECT chunk_id, title, content FROM chunks WHERE title LIKE ? OR content LIKE ? LIMIT 2",
-                            (f"%{tok}%", f"%{tok}%"),
+                            "SELECT chunk_id, title, content FROM chunks WHERE title LIKE ? LIMIT 8",
+                            (f"%{bk}%",),
                         ).fetchall()
                         for cid, title, content in rows:
-                            if cid not in seen_ids:
-                                seen_ids.add(cid)
-                                rem = max_chars - used_chars
-                                if rem < 40:
-                                    break
-                                piece = _format_lore_snippet(title, content, max_piece_chars=min(210, rem))
-                                if not piece:
-                                    continue
-                                snippets.append(piece)
-                                chunk_ids.append(str(cid))
-                                used_chars += len(piece)
-                                if len(snippets) >= max_chunks or used_chars >= max_chars:
-                                    break
+                            cid_s = str(cid)
+                            if cid_s not in cand_map:
+                                cand_map[cid_s] = (cid_s, str(title or ""), str(content or ""), 25)
                     except Exception:
                         continue
-                    if len(snippets) >= max_chunks or used_chars >= max_chars:
-                        break
-                continue
 
-            scored_hits: list[tuple[int, int, Any]] = []
-            for rank_idx, hit in enumerate(hits):
-                if hit.chunk_id in seen_ids:
+            # 2. Unified IP-neutral coordinate reranking (primary heading + content/intent coordination)
+            scored_hits: list[tuple[int, int, str, str, str]] = []
+            for cid_s, title_s, content_s, rank_idx in cand_map.values():
+                if cid_s in seen_ids:
                     continue
-                t_low = str(hit.title or "").lower()
-                b_low = str(hit.content or "").lower()
-                title_hits = sum(1 for tok in q_tokens if tok in t_low)
-                body_hits = sum(1 for tok in q_tokens if tok in b_low)
-                if title_hits == 0 and body_hits == 0:
+                if is_identity_ai and cls._EXTERNAL_AI_CONFIG_LORE_RE.search(title_s + " " + content_s[:180]):
                     continue
-                scored_hits.append((title_hits * 3 + body_hits, -rank_idx, hit))
+                t_low = title_s.lower()
+                b_low = content_s.lower()
+                m_low = cls._extract_lore_main_title(title_s)
+
+                c_main = sum(1 for tok in content_tokens if cls._lore_token_in_text(tok, m_low))
+                c_title = sum(1 for tok in content_tokens if cls._lore_token_in_text(tok, t_low))
+                c_body = sum(1 for tok in content_tokens if cls._lore_token_in_text(tok, b_low))
+                core_main = sum(1 for tok in core_content_tokens if cls._lore_token_in_text(tok, m_low))
+                core_title = sum(1 for tok in core_content_tokens if cls._lore_token_in_text(tok, t_low))
+                core_body = sum(1 for tok in core_content_tokens if cls._lore_token_in_text(tok, b_low))
+                aud_title = sum(1 for tok in audience_tokens if cls._lore_token_in_text(tok, t_low))
+                aud_body = sum(1 for tok in audience_tokens if cls._lore_token_in_text(tok, b_low))
+                i_direct_title = sum(1 for tok in pure_intent_tokens if cls._lore_token_in_text(tok, t_low))
+                i_direct_body = sum(1 for tok in pure_intent_tokens if cls._lore_token_in_text(tok, b_low))
+                i_boost_title = sum(1 for tok in intent_boost_terms if cls._lore_token_in_text(tok, t_low))
+                i_boost_body = sum(1 for tok in intent_boost_terms if cls._lore_token_in_text(tok, b_low))
+                tactics_main_hits = (
+                    sum(1 for tok in tactics_boost_set if cls._lore_token_in_text(tok, m_low))
+                    if is_tactics_query
+                    else 0
+                )
+
+                # Guard: require real content match when content tokens exist (unless strong multi-intent title hit)
+                if content_tokens and (c_title == 0 and c_body == 0):
+                    if not ((i_direct_title >= 1 and i_boost_title >= 2) or (is_tactics_query and tactics_main_hits >= 2)):
+                        continue
+                if not content_tokens and (i_direct_title == 0 and i_boost_title == 0 and i_direct_body == 0):
+                    continue
+                # Guard: on non-domain casual/care banter (`query_focus == "none"`), suppress L2 injection
+                # when a chunk matches only a single generic everyday/military token (e.g. `作戦` alone).
+                if (not domain_focus) and (not mechanics_meta) and (not intent_tokens):
+                    matched_toks = {
+                        tok
+                        for tok in content_tokens
+                        if cls._lore_token_in_text(tok, t_low) or cls._lore_token_in_text(tok, b_low)
+                    }
+                    if len(matched_toks) <= 1 and matched_toks.issubset(cls._LORE_CASUAL_GENERIC_SINGLE_TOKENS):
+                        continue
+
+                if is_tactics_query:
+                    # Pure tactical queries prioritize tactical heading hits over generic audience qualifiers (e.g. 初心者)
+                    score = (
+                        core_title * 4
+                        + core_main * 3
+                        + core_body * 1
+                        + aud_title * 1
+                        + aud_body * 1
+                        + min(i_direct_title, 2) * 6
+                        + min(i_direct_body, 2) * 2
+                        + min(i_boost_title, 4) * 4
+                        + min(i_boost_body, 2) * 1
+                        + (6 if tactics_main_hits >= 2 else (3 if tactics_main_hits == 1 else 0))
+                    )
+                    if core_main >= 1 and (i_direct_title >= 1 or i_boost_title >= 1):
+                        score += 6
+                    elif core_title >= 1 and (i_direct_title >= 1 or i_boost_title >= 1):
+                        score += 3
+                    if core_title >= 2:
+                        score += 3
+                else:
+                    score = (
+                        c_title * 4
+                        + c_main * 3
+                        + c_body * 1
+                        + min(i_direct_title, 2) * 5
+                        + min(i_direct_body, 2) * 2
+                        + min(i_boost_title, 3) * 2
+                        + min(i_boost_body, 2) * 1
+                    )
+                    # Coordinate match bonus: primary heading matches BOTH content and query intent
+                    if c_main >= 1 and (i_direct_title >= 1 or i_boost_title >= 1):
+                        score += 6
+                    elif c_title >= 1 and (i_direct_title >= 1 or i_boost_title >= 1):
+                        score += 3
+                    elif c_body >= 1 and (i_direct_title >= 1 or i_boost_title >= 2):
+                        score += 4
+                    if c_title >= 2:
+                        score += 3
+                if is_recommend_query and not (mechanics_meta and is_priority_unlock_query):
+                    if not wants_advanced:
+                        if cls._LORE_BASIC_TITLE_RE.search(m_low):
+                            score += 3
+                        if cls._LORE_ADVANCED_TITLE_RE.search(m_low):
+                            score -= 2
+                    elif cls._LORE_ADVANCED_TITLE_RE.search(m_low):
+                        score += 2
+                if mechanics_meta and is_priority_unlock_query:
+                    p_main_hits = sum(1 for tok in priority_boost_set if cls._lore_token_in_text(tok, m_low))
+                    p_title_hits = sum(1 for tok in priority_boost_set if cls._lore_token_in_text(tok, t_low))
+                    if p_main_hits >= 1:
+                        score += p_main_hits * 7
+                    elif p_title_hits >= 1:
+                        score += p_title_hits * 4
+                    else:
+                        score -= 4
+                if mechanics_meta:
+                    if cls._LORE_META_CTRL_RE.search(title_s):
+                        score += 6
+                    elif cls._LORE_META_CTRL_RE.search(content_s[:180]):
+                        score += 3
+
+                scored_hits.append((score, -rank_idx, cid_s, title_s, content_s))
+
             scored_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            for _sc, _neg_idx, hit in scored_hits:
-                if hit.chunk_id in seen_ids:
+            for _sc, _neg_idx, cid_s, title_s, content_s in scored_hits:
+                if cid_s in seen_ids:
                     continue
-                seen_ids.add(hit.chunk_id)
+                seen_ids.add(cid_s)
                 rem = max_chars - used_chars
                 if rem < 40:
                     break
-                piece = _format_lore_snippet(hit.title, hit.content, max_piece_chars=min(210, rem))
+                piece = _format_lore_snippet(title_s, content_s, max_piece_chars=min(210, rem))
                 if not piece:
                     continue
                 snippets.append(piece)
-                chunk_ids.append(str(hit.chunk_id))
+                chunk_ids.append(cid_s)
                 used_chars += len(piece)
                 if len(snippets) >= max_chunks or used_chars >= max_chars:
                     break
-            # Fallback LIKE scan if hybrid search returned hits that all failed token-overlap filtering
-            # or missed a direct title match for the query's primary tokens
-            has_title_hit = bool(scored_hits and scored_hits[0][0] >= 3)
-            if (len(snippets) < max_chunks or not has_title_hit) and used_chars < max_chars - 40 and q_tokens:
-                for tok in q_tokens[:4]:
-                    try:
-                        rows = db.conn.execute(
-                            "SELECT chunk_id, title, content FROM chunks "
-                            "WHERE title LIKE ? OR content LIKE ? "
-                            "ORDER BY CASE WHEN title LIKE ? THEN 0 ELSE 1 END LIMIT 2",
-                            (f"%{tok}%", f"%{tok}%", f"%{tok}%"),
-                        ).fetchall()
-                        for cid, title, content in rows:
-                            if cid in seen_ids:
-                                continue
-                            seen_ids.add(cid)
-                            t_str = str(title or "").strip()
-                            rem = max_chars - used_chars
-                            if rem < 40:
-                                break
-                            piece = _format_lore_snippet(t_str, content, max_piece_chars=min(210, rem))
-                            if not piece:
-                                continue
-                            if t_str and any(qt in t_str.lower() for qt in q_tokens) and not has_title_hit:
-                                snippets.insert(0, piece)
-                                chunk_ids.insert(0, str(cid))
-                                has_title_hit = True
-                            else:
-                                snippets.append(piece)
-                                chunk_ids.append(str(cid))
-                            used_chars += len(piece)
-                            if len(snippets) >= max_chunks or used_chars >= max_chars:
-                                break
-                    except Exception:
-                        continue
-                    if len(snippets) >= max_chunks or used_chars >= max_chars:
-                        break
             if len(snippets) >= max_chunks or used_chars >= max_chars:
                 break
 
@@ -2090,8 +2761,10 @@ class RoleplayWorldEngine:
             approach_multibeat=is_multibeat,
         )
 
-        # 2.5 Stage-31 Hybrid Structured Dialogue Bank lookup (< 5 ms)
+        # 2.5 Stage-31/33 Smart Hybrid Structured Dialogue Bank lookup (< 5 ms)
         d_bank = self._get_dialogue_bank_cached(mod_dir, manifest)
+        extra_cbs = rules.get("contextual_bypass_signals") if isinstance(rules, Mapping) else None
+        story_lock_specs = PersonaBridge.resolve_story_lock_specs(rules)
         bank_res = d_bank.lookup(
             persona=persona,
             raw_user_query=raw_last_user,
@@ -2105,6 +2778,8 @@ class RoleplayWorldEngine:
             active_core_family=active_core_family,
             active_model_id=active_model_id,
             mode_override=dialogue_bank_mode,
+            extra_bypass_signals=extra_cbs if isinstance(extra_cbs, Sequence) and not isinstance(extra_cbs, (str, bytes)) else (),
+            story_lock_specs=story_lock_specs,
         )
         if bank_res.direct_hit and bank_res.reply_text:
             reply_text, s_meta = sanitize_roleplay_reply(
@@ -2145,20 +2820,52 @@ class RoleplayWorldEngine:
                 bank_lookup_ms=bank_res.lookup_ms,
             )
 
-        # 3. Silent background lore retrieval (< 2 ms)
-        #    Stage-32: Data-driven domain/tactical query detection expands L2 lore budget and
-        #    suppresses proactive romance drift so intimate partners answer domain questions accurately.
-        is_domain_focus = PersonaBridge.is_domain_focused_query(
-            last_user, rules
-        ) or PersonaBridge.is_domain_focused_query(raw_last_user, rules)
-        lore_snippets, lore_ids, lore_ms = self.retrieve_background_lore(
-            user_query=last_user,
-            persona=persona,
-            dbs=dbs,
-            target_mod_id=active_mod_id,
-            max_chunks=3 if is_domain_focus else 2,
-            max_chars=340 if is_domain_focus else 240,
+        # 3. Silent background lore retrieval (~1-15 ms)
+        #    Stage-33: 3-way query focus (`mechanics_meta` / `domain_lore` / `none`) dynamically
+        #    expands L2 lore budget, conversation history window, and output tokens while enabling
+        #    Diegetic Meta Mode (in-world controls/mechanics answers with zero AI fourth-wall leaks).
+        active_lock_ids = set(getattr(persona, "active_story_locks", ()) or ())
+        active_lock_forbidden_pats: list[str] = []
+        active_lock_fallback_tid: str | None = None
+        if active_lock_ids and story_lock_specs:
+            for lspec in story_lock_specs:
+                if lspec.get("lock_id") in active_lock_ids:
+                    active_lock_forbidden_pats.extend(lspec.get("forbidden_reply_patterns") or ())
+                    if not active_lock_fallback_tid and lspec.get("fallback_topic_id"):
+                        active_lock_fallback_tid = str(lspec["fallback_topic_id"])
+
+        is_identity_ai_query = self._is_identity_ai_query(last_user) or (
+            bool(raw_last_user) and self._is_identity_ai_query(raw_last_user)
         )
+        query_focus = PersonaBridge.classify_query_focus(last_user, rules)
+        if query_focus == "none" and raw_last_user:
+            query_focus = PersonaBridge.classify_query_focus(raw_last_user, rules)
+        if is_identity_ai_query:
+            query_focus = "none"
+        is_mechanics_meta = query_focus == "mechanics_meta"
+        is_domain_focus = query_focus in ("domain_lore", "mechanics_meta")
+        allowed_en_tokens = _collect_allowed_english_tokens(rules) if is_domain_focus else frozenset()
+
+        # Skip generic world-lore injection on custom-background casual banter or "are you an AI?"
+        # identity banter so external AI setup guides never provoke fourth-wall leaks.
+        if is_identity_ai_query or (getattr(persona, "has_custom_background", False) and not is_domain_focus):
+            lore_snippets, lore_ids, lore_ms = [], [], 0.0
+        else:
+            lore_snippets, lore_ids, lore_ms = self.retrieve_background_lore(
+                user_query=last_user,
+                persona=persona,
+                dbs=dbs,
+                target_mod_id=active_mod_id,
+                max_chunks=4 if is_domain_focus else 2,
+                max_chars=520 if is_domain_focus else 240,
+                mechanics_meta=is_mechanics_meta,
+                domain_focus=is_domain_focus,
+            )
+        if lore_snippets and is_identity_ai_query:
+            lore_snippets, lore_ids = (
+                [s for s in lore_snippets if not self._EXTERNAL_AI_CONFIG_LORE_RE.search(s)],
+                [cid for s, cid in zip(lore_snippets, lore_ids) if not self._EXTERNAL_AI_CONFIG_LORE_RE.search(s)],
+            )
         if persona.forbidden_terms and lore_snippets:
             f_lows = tuple(ft.lower() for ft in persona.forbidden_terms if ft)
             filt_snips: list[str] = []
@@ -2168,9 +2875,41 @@ class RoleplayWorldEngine:
                     filt_snips.append(s)
                     filt_ids.append(cid)
             lore_snippets, lore_ids = filt_snips, filt_ids
+        if active_lock_forbidden_pats and lore_snippets:
+            compiled_lock_res: list[re.Pattern[str]] = []
+            for pat_s in active_lock_forbidden_pats:
+                try:
+                    compiled_lock_res.append(re.compile(str(pat_s), re.IGNORECASE))
+                except re.error:
+                    continue
+            if compiled_lock_res:
+                filt_snips2: list[str] = []
+                filt_ids2: list[str] = []
+                for s, cid in zip(lore_snippets, lore_ids):
+                    if not any(rx.search(s) for rx in compiled_lock_res):
+                        filt_snips2.append(s)
+                        filt_ids2.append(cid)
+                lore_snippets, lore_ids = filt_snips2, filt_ids2
 
         sys_prompt = persona.distilled_system_ja
-        if is_domain_focus:
+        if is_identity_ai_query:
+            sys_prompt += (
+                "\n【世界観維持（第四の壁厳守）】相手が『AIか？』『人間じゃないのか？』と尋ねても、"
+                "絶対に『AI』『プログラム』『人間じゃない』と認めたりメタ発言したりせず、"
+                "この世界で実際に生きている生身の人物として普段の一人称・口調で自然に呆れたり笑い飛ばしたりして返すこと。"
+            )
+        if is_mechanics_meta:
+            meta_override = (
+                "【操作・システム仕様への世界観内回答】相手は操作手順やシステムの仕組みを尋ねている。"
+                "甘えてはぐらかしたり「AIなので分かりません」とメタ発言したりせず、【質問に対する確定知識】にある"
+                "キー入力・手順・条件・数値を正確に使い、機体コンソール操作・実戦教範・部隊の仕組みを教えるように"
+                "普段の一人称・口調で分かりやすく2〜3文で答えること。"
+            )
+            if persona.intimacy_stage >= 2 and persona.romance_directive and persona.romance_directive in sys_prompt:
+                sys_prompt = sys_prompt.replace(persona.romance_directive, meta_override, 1)
+            else:
+                sys_prompt += "\n" + meta_override
+        elif is_domain_focus:
             domain_override = (
                 "【専門質問応答優先】相手とは親密な間柄であっても、今の専門・実務の質問に対しては"
                 "甘えてはぐらかしたり話を逸らしたりせず、頼れる仲間・専門家として普段の一人称・口調で的確に答えること。"
@@ -2190,7 +2929,7 @@ class RoleplayWorldEngine:
             if is_domain_focus:
                 sys_prompt += (
                     "\n【質問に対する確定知識（最優先：甘えてはぐらかしたり「よく分からない」と逃げたりせず、"
-                    "必ずこの事実を踏まえて普段の一人称・口調で1〜2文で的確に答えること）】\n"
+                    "必ずこの事実・キー表記・数値を踏まえて普段の一人称・口調で2〜3文で的確に答えること）】\n"
                     + lore_block
                 )
             else:
@@ -2199,16 +2938,28 @@ class RoleplayWorldEngine:
                     + lore_block
                 )
 
-        # 4. Assemble compact message list
-        dialog_window = self._build_conversation_window(bridged_messages, max_turns=4, max_total_chars=420)
+        # 4. Assemble dynamic conversation window & token budget (Stage-33)
+        has_short_cap = bool(getattr(persona, "explicit_length_cap", False))
+        win_turns = 4 if has_short_cap else 8
+        win_chars = 420 if has_short_cap else 1200
+        dialog_window = self._build_conversation_window(bridged_messages, max_turns=win_turns, max_total_chars=win_chars)
         if not dialog_window:
             dialog_window = [{"role": "user", "content": last_user or "こんにちは"}]
         gen_messages = [{"role": "system", "content": sys_prompt}, *dialog_window]
 
-        # Stage-31 Temperature & token budget (0.25 default for stable grounded 1.7B freeform speech)
+        # Stage-33 dynamic token ceiling: 176 for mechanics_meta/domain_lore, 120 multibeat, 112 normal chat
         eff_temp = 0.25 if requested_temperature is None else max(0.0, min(0.45, float(requested_temperature)))
-        default_max_tok = 112 if is_multibeat else 104
-        eff_max_tok = default_max_tok if requested_max_tokens is None else max(48, min(128 if is_multibeat else 112, int(requested_max_tokens)))
+        if is_multibeat:
+            default_max_tok = 120
+            tok_ceil = 136
+        elif is_domain_focus and not has_short_cap:
+            default_max_tok = 176
+            tok_ceil = 192
+        else:
+            default_max_tok = 112
+            tok_ceil = 128
+        eff_max_tok = default_max_tok if requested_max_tokens is None else max(48, min(tok_ceil, int(requested_max_tokens)))
+        eff_reply_max_chars = 260 if (is_domain_focus and not has_short_cap) else 210
 
         gen = self._invoke_core(
             core_adapter,
@@ -2225,13 +2976,15 @@ class RoleplayWorldEngine:
             raw_reply,
             persona=persona,
             user_query=last_user,
+            max_chars=eff_reply_max_chars,
             approach_multibeat=is_multibeat,
         )
         s_meta["rp_subroute"] = subroute
         s_meta["utterance_bridge_hits"] = bridge_hits
+        s_meta["bank_resolution_stage"] = bank_res.resolution_stage
         dialogue_source = "llm_freeform"
 
-        # 5. Single automatic retry on purity/quality/hallucination/second-person-mix/self-repetition failure
+        # 5. Single automatic retry on purity/quality/recent_openings/story-lock/register-clash failure
         retried = False
         check_text = " ".join(_LEADING_TAG_RE.sub("", ln).strip() for ln in reply_text.splitlines()) if is_multibeat else reply_text
         needs_q_retry, q_reason = _needs_quality_retry(
@@ -2242,46 +2995,87 @@ class RoleplayWorldEngine:
             domain_focus=is_domain_focus,
             has_lore=bool(lore_snippets),
             lore_snippets=lore_snippets,
+            mechanics_meta=is_mechanics_meta,
+            allowed_english_tokens=allowed_en_tokens,
+            story_lock_forbidden_patterns=active_lock_forbidden_pats,
         )
         purity_reason = ""
         if s_meta.get("english_drift_detected"):
             purity_reason = "english_drift"
+        elif not s_meta.get("cjk_clean", True):
+            purity_reason = "cjk_taint"
         elif s_meta.get("fourth_wall_stripped"):
             purity_reason = "fourth_wall"
         elif s_meta.get("repetition_loop_detected"):
             purity_reason = "repetition_loop"
         retry_reason = q_reason or purity_reason
 
+        is_small_core = is_small_core_family(active_core_family, active_model_id)
+        is_dossier_personal_turn = (not is_multibeat) and _is_dossier_personal_query(
+            last_user, getattr(persona, "dossier_digest_ja", "")
+        )
+
         if retry_reason:
             use_fast_grounded_fb = bool(
-                is_domain_focus
-                and lore_snippets
+                is_small_core
                 and (not is_multibeat)
-                and is_small_core_family(active_core_family, active_model_id)
+                and (
+                    (is_domain_focus and lore_snippets)
+                    or (retry_reason == "story_lock_violation" and active_lock_fallback_tid)
+                    or (
+                        is_dossier_personal_turn
+                        and (
+                            retry_reason.startswith(("register_drift", "pronoun_contamination"))
+                            or retry_reason in ("dossier_self_doubt", "hallucination_or_coinage", "english_word_leak")
+                        )
+                    )
+                    or (bool(getattr(persona, "relationship_stats_ja", "")) and _is_combat_stat_query(last_user))
+                )
             )
             if use_fast_grounded_fb:
                 retried = True
-                bank_fb = (
-                    d_bank.build_contextual_fallback(
-                        persona=persona,
-                        user_query=last_user,
-                        lore_snippets=lore_snippets,
-                        prev_assistant_replies=prev_assistant_replies,
-                        rotation=self._bank_rotation,
-                        mod_id=active_mod_id,
-                        approach_multibeat=is_multibeat,
-                        domain_focus=is_domain_focus,
+                fb = ""
+                if retry_reason == "story_lock_violation" and active_lock_fallback_tid and not d_bank.is_empty:
+                    fb = (
+                        d_bank.build_contextual_fallback(
+                            persona=persona,
+                            user_query=last_user,
+                            lore_snippets=(),
+                            prev_assistant_replies=prev_assistant_replies,
+                            rotation=self._bank_rotation,
+                            mod_id=active_mod_id,
+                            approach_multibeat=False,
+                            domain_focus=False,
+                            story_lock_topic_id=active_lock_fallback_tid,
+                        )
+                        or ""
                     )
-                    if not d_bank.is_empty
-                    else None
-                )
-                fb = bank_fb or _synthesize_grounded_fallback(
-                    persona, last_user, lore_snippets, domain_focus=is_domain_focus
-                )
+                elif is_dossier_personal_turn and not is_domain_focus:
+                    fb = _synthesize_dossier_grounded_fallback(persona, last_user)
+                if not fb:
+                    bank_fb = (
+                        d_bank.build_contextual_fallback(
+                            persona=persona,
+                            user_query=last_user,
+                            lore_snippets=lore_snippets,
+                            prev_assistant_replies=prev_assistant_replies,
+                            rotation=self._bank_rotation,
+                            mod_id=active_mod_id,
+                            approach_multibeat=is_multibeat,
+                            domain_focus=is_domain_focus,
+                            story_lock_topic_id=active_lock_fallback_tid if retry_reason == "story_lock_violation" else None,
+                        )
+                        if not d_bank.is_empty
+                        else None
+                    )
+                    fb = bank_fb or _synthesize_grounded_fallback(
+                        persona, last_user, lore_snippets, domain_focus=is_domain_focus
+                    )
                 reply_text, s_meta = sanitize_roleplay_reply(
                     fb,
                     persona=persona,
                     user_query=last_user,
+                    max_chars=eff_reply_max_chars,
                     approach_multibeat=is_multibeat,
                 )
                 s_meta["quality_fallback_used"] = True
@@ -2289,6 +3083,7 @@ class RoleplayWorldEngine:
                 dialogue_source = "bank_fallback"
                 s_meta["rp_subroute"] = subroute
                 s_meta["utterance_bridge_hits"] = bridge_hits
+                s_meta["bank_resolution_stage"] = bank_res.resolution_stage
                 s_meta["quality_retry_reason"] = retry_reason
                 s_meta["quality_retry_recovered"] = True
                 if purity_reason == "english_drift":
@@ -2307,7 +3102,7 @@ class RoleplayWorldEngine:
                 gen2 = self._invoke_core(
                     core_adapter,
                     messages=retry_msgs,
-                    max_new_tokens=min(128, max(eff_max_tok, 96)),
+                    max_new_tokens=min(tok_ceil, max(eff_max_tok, 112)),
                     temperature=0.32,
                     token_callback=token_callback,
                     persona=persona,
@@ -2319,10 +3114,11 @@ class RoleplayWorldEngine:
                     str(gen2.get("text", "") or ""),
                     persona=persona,
                     user_query=last_user,
+                    max_chars=eff_reply_max_chars,
                     approach_multibeat=is_multibeat,
                 )
                 check_text2 = " ".join(_LEADING_TAG_RE.sub("", ln).strip() for ln in reply2.splitlines()) if is_multibeat else reply2
-                still_q_bad, _still_q_reason = _needs_quality_retry(
+                still_q_bad, still_q_reason = _needs_quality_retry(
                     check_text2,
                     last_user,
                     persona,
@@ -2330,35 +3126,62 @@ class RoleplayWorldEngine:
                     domain_focus=is_domain_focus,
                     has_lore=bool(lore_snippets),
                     lore_snippets=lore_snippets,
+                    mechanics_meta=is_mechanics_meta,
+                    allowed_english_tokens=allowed_en_tokens,
+                    story_lock_forbidden_patterns=active_lock_forbidden_pats,
                 )
                 still_bad = bool(
                     s_meta2.get("english_drift_detected")
+                    or (not s_meta2.get("cjk_clean", True))
                     or s_meta2.get("fourth_wall_stripped")
                     or s_meta2.get("repetition_loop_detected")
                     or still_q_bad
                 )
                 if still_bad:
-                    bank_fb = (
-                        d_bank.build_contextual_fallback(
-                            persona=persona,
-                            user_query=last_user,
-                            lore_snippets=lore_snippets,
-                            prev_assistant_replies=prev_assistant_replies,
-                            rotation=self._bank_rotation,
-                            mod_id=active_mod_id,
-                            approach_multibeat=is_multibeat,
-                            domain_focus=is_domain_focus,
+                    fb = ""
+                    if (still_q_reason == "story_lock_violation" or retry_reason == "story_lock_violation") and active_lock_fallback_tid and not d_bank.is_empty:
+                        fb = (
+                            d_bank.build_contextual_fallback(
+                                persona=persona,
+                                user_query=last_user,
+                                lore_snippets=(),
+                                prev_assistant_replies=prev_assistant_replies,
+                                rotation=self._bank_rotation,
+                                mod_id=active_mod_id,
+                                approach_multibeat=False,
+                                domain_focus=False,
+                                story_lock_topic_id=active_lock_fallback_tid,
+                            )
+                            or ""
                         )
-                        if not d_bank.is_empty
-                        else None
-                    )
-                    fb = bank_fb or _synthesize_grounded_fallback(
-                        persona, last_user, lore_snippets, domain_focus=is_domain_focus
-                    )
+                    elif retry_reason == "fourth_wall" or s_meta2.get("fourth_wall_stripped") or is_identity_ai_query:
+                        fb = _in_character_fourth_wall_fallback(persona)
+                    elif is_dossier_personal_turn and not is_domain_focus:
+                        fb = _synthesize_dossier_grounded_fallback(persona, last_user)
+                    if not fb:
+                        bank_fb = (
+                            d_bank.build_contextual_fallback(
+                                persona=persona,
+                                user_query=last_user,
+                                lore_snippets=lore_snippets,
+                                prev_assistant_replies=prev_assistant_replies,
+                                rotation=self._bank_rotation,
+                                mod_id=active_mod_id,
+                                approach_multibeat=is_multibeat,
+                                domain_focus=is_domain_focus,
+                                story_lock_topic_id=active_lock_fallback_tid if retry_reason == "story_lock_violation" else None,
+                            )
+                            if not d_bank.is_empty
+                            else None
+                        )
+                        fb = bank_fb or _synthesize_grounded_fallback(
+                            persona, last_user, lore_snippets, domain_focus=is_domain_focus
+                        )
                     reply_text, s_meta = sanitize_roleplay_reply(
                         fb,
                         persona=persona,
                         user_query=last_user,
+                        max_chars=eff_reply_max_chars,
                         approach_multibeat=is_multibeat,
                     )
                     s_meta["quality_fallback_used"] = True
@@ -2367,6 +3190,7 @@ class RoleplayWorldEngine:
                     reply_text, s_meta = reply2, s_meta2
                 s_meta["rp_subroute"] = subroute
                 s_meta["utterance_bridge_hits"] = bridge_hits
+                s_meta["bank_resolution_stage"] = bank_res.resolution_stage
                 s_meta["quality_retry_reason"] = retry_reason
                 s_meta["quality_retry_recovered"] = True
                 if purity_reason == "english_drift":
@@ -2377,6 +3201,8 @@ class RoleplayWorldEngine:
         s_meta["matched_topic_id"] = bank_res.topic_id
         s_meta["bank_effective_mode"] = bank_res.effective_mode
         s_meta["domain_focus"] = is_domain_focus
+        s_meta["mechanics_meta"] = is_mechanics_meta
+        s_meta["query_focus"] = query_focus
         wall_ms = (time.perf_counter() - t0) * 1000.0
         return RoleplayTurnResult(
             reply_text=reply_text,

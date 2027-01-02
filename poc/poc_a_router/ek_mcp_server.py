@@ -24,17 +24,19 @@ import io
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ek_core.aimod_loader import ModSecurityViolationError
 from ek_core.ek_compile_fast import compile_aimod_fast
+from poc_a_router.async_dual_brain_jobs import JobCapacityError
 from poc_a_router.ek_daemon import DAEMON_PRESET_POLICIES, ResidentKernelRuntime
 from poc_a_router.harness_gateway import GatewayRoute, is_abstention_answer
 
 MCP_SERVER_NAME = "engram-kernel-ai"
-MCP_SERVER_VERSION = "0.1.0"
+MCP_SERVER_VERSION = "1.0.0"
 DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_MCP_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 _MAX_CONTENT_LENGTH_BYTES = 8 * 1024 * 1024  # 8 MiB safety cap
@@ -84,6 +86,37 @@ class McpKernelBackend(Protocol):
         *,
         query: str,
         allow_upstream: bool = False,
+    ) -> dict[str, Any]: ...
+
+    def submit_job(
+        self,
+        *,
+        query: str,
+        title: str | None = None,
+        worker_lane: str | None = None,
+        persona: str | None = None,
+        npc_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def list_jobs(self, *, state: str | None = None, limit: int = 50) -> dict[str, Any]: ...
+
+    def get_job(self, *, job_id: str) -> dict[str, Any]: ...
+
+    def cancel_job(self, *, job_id: str) -> dict[str, Any]: ...
+
+    def ready_notifications(
+        self,
+        *,
+        flush: bool = True,
+        consume: bool = False,
+        presence_mode: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def introspect_mods(
+        self,
+        *,
+        mod_id: str | None = None,
+        include_shelf: bool = True,
     ) -> dict[str, Any]: ...
 
 
@@ -190,6 +223,63 @@ class DaemonHttpMcpBackend:
         resp = self._request_json("POST", "/v1/chat/completions", body)
         return _format_triage_result(resp, allow_upstream=bool(allow_upstream))
 
+    def submit_job(
+        self,
+        *,
+        query: str,
+        title: str | None = None,
+        worker_lane: str | None = None,
+        persona: str | None = None,
+        npc_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": query}
+        if title is not None:
+            body["title"] = title
+        if worker_lane is not None:
+            body["worker_lane"] = worker_lane
+        if persona is not None:
+            body["persona"] = persona
+        if npc_id is not None:
+            body["npc_id"] = npc_id
+        return self._request_json("POST", "/v1/jobs", body)
+
+    def list_jobs(self, *, state: str | None = None, limit: int = 50) -> dict[str, Any]:
+        qs = f"?limit={int(limit)}"
+        if state:
+            qs += f"&state={urllib.parse.quote(str(state), safe='')}"
+        return self._request_json("GET", f"/v1/jobs{qs}")
+
+    def get_job(self, *, job_id: str) -> dict[str, Any]:
+        jid = urllib.parse.quote(str(job_id).strip(), safe="")
+        return self._request_json("GET", f"/v1/jobs/{jid}")
+
+    def cancel_job(self, *, job_id: str) -> dict[str, Any]:
+        jid = urllib.parse.quote(str(job_id).strip(), safe="")
+        return self._request_json("POST", f"/v1/jobs/{jid}/cancel", {})
+
+    def ready_notifications(
+        self,
+        *,
+        flush: bool = True,
+        consume: bool = False,
+        presence_mode: str | None = None,
+    ) -> dict[str, Any]:
+        if presence_mode is not None:
+            self._request_json("POST", "/v1/jobs/turn_taking", {"presence_mode": presence_mode, "flush": False})
+        qs = f"?flush={'1' if flush else '0'}&consume={'1' if consume else '0'}"
+        return self._request_json("GET", f"/v1/jobs/ready_notifications{qs}")
+
+    def introspect_mods(
+        self,
+        *,
+        mod_id: str | None = None,
+        include_shelf: bool = True,
+    ) -> dict[str, Any]:
+        qs = f"?include_shelf={'1' if include_shelf else '0'}"
+        if mod_id:
+            qs += f"&mod_id={urllib.parse.quote(str(mod_id), safe='')}"
+        return self._request_json("GET", f"/v1/mods/introspect{qs}")
+
 
 class InProcessMcpBackend:
     """Executes MCP tool calls directly against an in-process `ResidentKernelRuntime`."""
@@ -214,6 +304,8 @@ class InProcessMcpBackend:
             payload["profile"] = profile
         try:
             resp = self.runtime.handle_chat_completion(payload)
+        except JobCapacityError as exc:
+            raise McpToolError("job_capacity_exceeded", str(exc), status_code=429) from exc
         except ValueError as exc:
             raise McpToolError("bad_request", str(exc), status_code=400) from exc
         return _format_ask_result(resp)
@@ -256,9 +348,79 @@ class InProcessMcpBackend:
             payload["profile"] = "gaming"
         try:
             resp = self.runtime.handle_chat_completion(payload)
+        except JobCapacityError as exc:
+            raise McpToolError("job_capacity_exceeded", str(exc), status_code=429) from exc
         except ValueError as exc:
             raise McpToolError("bad_request", str(exc), status_code=400) from exc
         return _format_triage_result(resp, allow_upstream=bool(allow_upstream))
+
+    def submit_job(
+        self,
+        *,
+        query: str,
+        title: str | None = None,
+        worker_lane: str | None = None,
+        persona: str | None = None,
+        npc_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": query}
+        if title is not None:
+            body["title"] = title
+        if worker_lane is not None:
+            body["worker_lane"] = worker_lane
+        if persona is not None:
+            body["persona"] = persona
+        if npc_id is not None:
+            body["npc_id"] = npc_id
+        try:
+            return self.runtime.submit_async_job(body)
+        except JobCapacityError as exc:
+            raise McpToolError("job_capacity_exceeded", str(exc), status_code=429) from exc
+        except ValueError as exc:
+            raise McpToolError("bad_request", str(exc), status_code=400) from exc
+
+    def list_jobs(self, *, state: str | None = None, limit: int = 50) -> dict[str, Any]:
+        try:
+            return self.runtime.list_async_jobs(state=state, limit=limit)
+        except ValueError as exc:
+            raise McpToolError("bad_request", str(exc), status_code=400) from exc
+
+    def get_job(self, *, job_id: str) -> dict[str, Any]:
+        try:
+            return self.runtime.get_async_job(job_id)
+        except KeyError as exc:
+            raise McpToolError("not_found", str(exc), status_code=404) from exc
+
+    def cancel_job(self, *, job_id: str) -> dict[str, Any]:
+        try:
+            return self.runtime.cancel_async_job(job_id)
+        except KeyError as exc:
+            raise McpToolError("not_found", str(exc), status_code=404) from exc
+
+    def ready_notifications(
+        self,
+        *,
+        flush: bool = True,
+        consume: bool = False,
+        presence_mode: str | None = None,
+    ) -> dict[str, Any]:
+        if presence_mode is not None:
+            try:
+                self.runtime.update_turn_taking_state({"presence_mode": presence_mode, "flush": False})
+            except ValueError as exc:
+                raise McpToolError("bad_request", str(exc), status_code=400) from exc
+        return self.runtime.get_ready_job_notifications(flush=flush, consume=consume)
+
+    def introspect_mods(
+        self,
+        *,
+        mod_id: str | None = None,
+        include_shelf: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            return self.runtime.introspect_mods(mod_id=mod_id, include_shelf=include_shelf)
+        except KeyError as exc:
+            raise McpToolError("not_found", str(exc), status_code=404) from exc
 
 
 def _format_ask_result(chat_resp: dict[str, Any]) -> dict[str, Any]:
@@ -495,6 +657,137 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "ek_submit_job",
+        "description": (
+            "Submit a Track C asynchronous dual-brain background job ticket (`/v1/jobs`). "
+            "Returns a fast acknowledgment (<650 ms) and `job_id` immediately while executing "
+            "1-hop background work with Tier3PIIScrubber protection."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Background research or deep analysis task description.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional short label for progress & HUD card display.",
+                },
+                "worker_lane": {
+                    "type": "string",
+                    "enum": ["auto", "lan_worker", "local_igpu", "npu_p2_slice", "ssd_deep_vault"],
+                    "default": "auto",
+                    "description": "Preferred background worker lane (game-safe 0%-GPU auto-demotion applies).",
+                },
+                "persona": {
+                    "type": "string",
+                    "description": "Optional persona ID for acknowledgment and completion summary.",
+                },
+                "npc_id": {
+                    "type": "string",
+                    "description": "Optional NPC or session identifier.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ek_job_status",
+        "description": (
+            "Inspect a specific Track C async job ticket by `job_id`, or list active/recent "
+            "background jobs with live 1-line progress summaries and Turn-Taking Gate state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Optional specific job_id to inspect; omit to list jobs.",
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["queued", "running_step", "completed", "failed", "cancelled"],
+                    "description": "Optional state filter when listing jobs.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 128,
+                    "default": 20,
+                    "description": "Maximum number of jobs to return when listing.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ek_cancel_job",
+        "description": "Cancel a queued or running Track C async background job by `job_id`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Identifier of the job to cancel.",
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ek_ready_notifications",
+        "description": (
+            "Evaluate the Track C Turn-Taking Gate and retrieve ready or held job completion "
+            "notifications (respecting VAD active speech, TTS playback, and strict_silence)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "flush": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Evaluate and flush newly deliverable notifications under the Turn-Taking Gate.",
+                },
+                "consume": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, clear returned delivered notifications from the buffer.",
+                },
+                "presence_mode": {
+                    "type": "string",
+                    "enum": ["active", "quiet", "strict_silence"],
+                    "description": "Optional presence_mode override before evaluating the gate.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ek_introspect_mods",
+        "description": (
+            "Introspect pure-data .aimod cartridges currently registered, mounted, or indexed on "
+            "the ModShelf (mod_kind, components, override_mode, active/pinned state; PII-scrubbed)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mod_id": {
+                    "type": "string",
+                    "description": "Optional specific mod_id to inspect; omit to inspect all mods.",
+                },
+                "include_shelf": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include unmounted ModShelf entries in the introspection result.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -621,6 +914,50 @@ class EngramKernelMcpServer:
                     raise McpToolError("invalid_arguments", "Field 'query' is required and must be non-empty")
                 allow_up = bool(args.get("allow_upstream", False))
                 data = self.backend.triage_query(query=query, allow_upstream=allow_up)
+                return self._tool_ok(data)
+
+            if tool_name == "ek_submit_job":
+                query = str(args.get("query") or "").strip()
+                if not query:
+                    raise McpToolError("invalid_arguments", "Field 'query' is required and must be non-empty")
+                data = self.backend.submit_job(
+                    query=query,
+                    title=str(args["title"]).strip() if args.get("title") is not None else None,
+                    worker_lane=str(args["worker_lane"]).strip() if args.get("worker_lane") is not None else None,
+                    persona=str(args["persona"]).strip() if args.get("persona") is not None else None,
+                    npc_id=str(args["npc_id"]).strip() if args.get("npc_id") is not None else None,
+                )
+                return self._tool_ok(data)
+
+            if tool_name == "ek_job_status":
+                jid = str(args.get("job_id") or "").strip()
+                if jid:
+                    data = self.backend.get_job(job_id=jid)
+                else:
+                    state = str(args["state"]).strip() if args.get("state") is not None else None
+                    limit = int(args.get("limit", 20))
+                    data = self.backend.list_jobs(state=state or None, limit=limit)
+                return self._tool_ok(data)
+
+            if tool_name == "ek_cancel_job":
+                jid = str(args.get("job_id") or "").strip()
+                if not jid:
+                    raise McpToolError("invalid_arguments", "Field 'job_id' is required and must be non-empty")
+                data = self.backend.cancel_job(job_id=jid)
+                return self._tool_ok(data)
+
+            if tool_name == "ek_ready_notifications":
+                data = self.backend.ready_notifications(
+                    flush=bool(args.get("flush", True)),
+                    consume=bool(args.get("consume", False)),
+                    presence_mode=str(args["presence_mode"]).strip() if args.get("presence_mode") is not None else None,
+                )
+                return self._tool_ok(data)
+
+            if tool_name == "ek_introspect_mods":
+                mid = str(args["mod_id"]).strip() if args.get("mod_id") is not None else None
+                inc_shelf = bool(args.get("include_shelf", True))
+                data = self.backend.introspect_mods(mod_id=mid or None, include_shelf=inc_shelf)
                 return self._tool_ok(data)
 
             raise McpToolError("unknown_tool", f"Unknown tool: {tool_name!r}")
